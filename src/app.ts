@@ -12,6 +12,15 @@ function profileFileName(profile: Profile) {
   const slug = profile.name.normalize('NFKC').replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'profile';
   return `${slug}-${profile.id.slice(0, 8)}.json`;
 }
+function normalizedProfileName(name: string) { return name.normalize('NFKC').trim().toLocaleLowerCase(); }
+
+export function validateOptions(value: any) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !value.optionsByProvider || typeof value.optionsByProvider !== 'object' || Array.isArray(value.optionsByProvider) ||
+      !value.departments || typeof value.departments !== 'object' || Array.isArray(value.departments)) {
+    throw new Error('ไฟล์ตัวเลือกต้องมี optionsByProvider และ departments');
+  }
+  return value;
+}
 
 export function duplicateChoice(items: Choice[]): boolean {
   const keys = items.map((item) => [item.provider, item.agent, item.model, item.effort].join('\0'));
@@ -63,7 +72,7 @@ export class Store {
   async saveSettings(settings: Settings) { await this.atomicWrite(this.file('settings.json'), JSON.stringify(settings, null, 2)); }
   async options() {
     const settings = await this.getSettings();
-    return JSON.parse(await fs.readFile(settings.optionsPath, 'utf8'));
+    return validateOptions(JSON.parse(await fs.readFile(settings.optionsPath, 'utf8')));
   }
   async listProfiles(): Promise<Profile[]> {
     const names = await fs.readdir(this.file('profiles')).catch(() => []);
@@ -76,10 +85,11 @@ export class Store {
       throw new Error('เลือกตัวเลือกซ้ำในแผนกเดียวกันไม่ได้');
     }
     if (!/^[a-f0-9-]{36}$/i.test(clean.id)) throw new Error('รหัสโปรไฟล์ไม่ถูกต้อง');
+    if (!clean.name?.trim()) throw new Error('กรุณาตั้งชื่อโปรไฟล์');
     const filename=profileFileName(clean); const files=await fs.readdir(this.file('profiles')).catch(()=>[] as string[]);
     for(const name of files.filter((entry)=>entry.endsWith('.json'))){
       const existing=JSON.parse(await fs.readFile(this.file('profiles',name),'utf8')) as Profile;
-      if(existing.id!==clean.id&&name===filename)throw new Error('มีชื่อโปรไฟล์นี้แล้ว');
+      if(existing.id!==clean.id&&normalizedProfileName(existing.name)===normalizedProfileName(clean.name))throw new Error('มีชื่อโปรไฟล์นี้แล้ว');
     }
     await this.atomicWrite(this.file('profiles', filename), JSON.stringify(clean, null, 2));
     for(const name of files.filter((entry)=>entry.endsWith('.json'))){

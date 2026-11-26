@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createAppServer } from './server';
@@ -34,6 +34,11 @@ test('บันทึก โหลด ทำสำเนา ลบ และต�
   await store.deleteProfile(saved.id);assert.equal((await store.listProfiles()).length,0);
 });
 
+test('ห้ามใช้ชื่อโปรไฟล์ซ้ำโดยไม่สนตัวพิมพ์', async () => {
+  const store=await tempStore();await store.saveProfile({...profile(),name:'Sunday'});
+  await assert.rejects(store.saveProfile({...profile(),id:'a42671eb-597d-4842-b913-7abe28f3a8f9',name:'sUnDaY'}),/มีชื่อโปรไฟล์นี้แล้ว/);
+});
+
 test('เตือนผู้ประสาน, ค่ายผู้ตรวจซ้ำกับคนทำ, และรุ่นโมเดลหรือ effort ที่หมดรายการ', () => {
   const p=profile();p.departments.dev={workers:[{provider:'claude',agent:'claude',model:'opus',effort:'high'}],reviewersEnabled:true,reviewers:[{provider:'claude',agent:'claude',model:'opus',effort:'old'}]};
   const result=warnings(p,{optionsPath:'',coordinatorProvider:'claude'},choices,{});
@@ -51,7 +56,7 @@ test('การยืนยันตัวตนต้องมีรหัส�
   assert.equal(verifyPassword('wrong',{...empty,...record}),false);
 });
 
-test('API ที่ต้องยืนยันตัวตนเข้าไม่ได้หากยังไม่มีรหัส และตั้งรหัสผ่านครั้งแรกได้', async (t) => {
+test('API ต้องมีรหัส, สร้าง id ฝั่ง server, และยังเปิดการตั้งค่าเมื่อไฟล์ตัวเลือกหาย', async (t) => {
   const store=await tempStore();const server=createAppServer(store);await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
   const address=server.address();assert.ok(address&&typeof address!=='string');const base=`http://127.0.0.1:${address.port}`;
@@ -60,4 +65,20 @@ test('API ที่ต้องยืนยันตัวตนเข้าไ�
   const setup=await fetch(base+'/api/setup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'secure-password'})});
   assert.equal(setup.status,200);const cookie=setup.headers.get('set-cookie');assert.ok(cookie);
   assert.equal((await fetch(base+'/api/auth-state',{headers:{cookie:cookie.split(';')[0]}})).status,200);
+  assert.match(cookie,/Max-Age=604800/);
+  const headers={'content-type':'application/json',cookie:cookie.split(';')[0]};
+  const newProfile=await fetch(base+'/api/profiles/new',{method:'POST',headers,body:JSON.stringify({name:'มือถือ'})});
+  const created=await newProfile.json();assert.match(created.profile.id,/^[a-f0-9-]{36}$/i);
+  const missingPath=path.join(dirs[0],'missing-options.json');
+  assert.equal((await fetch(base+'/api/settings',{method:'POST',headers,body:JSON.stringify({optionsPath:missingPath,coordinatorProvider:'claude'})})).status,200);
+  const state=await fetch(base+'/api/state',{headers});assert.equal(state.status,200);
+  const stateBody=await state.json();assert.equal(stateBody.settings.optionsPath,missingPath);assert.match(stateBody.optionsError,/อ่านไฟล์รายการตัวเลือกไม่ได้/);assert.equal(stateBody.optionsError.includes(missingPath),false);
+  const invalidPath=path.join(dirs[0],'invalid-options.json');await writeFile(invalidPath,'{}');
+  const invalid=await fetch(base+'/api/settings',{method:'POST',headers,body:JSON.stringify({optionsPath:invalidPath,coordinatorProvider:'claude'})});
+  assert.equal(invalid.status,400);const invalidBody=await invalid.json();assert.match(invalidBody.error,/optionsByProvider และ departments/);assert.equal(invalidBody.error.includes(invalidPath),false);
+  for(let i=0;i<4;i++)await fetch(base+'/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'wrong'})});
+  assert.equal((await fetch(base+'/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'wrong'})})).status,429);
+  const now=Date.now;Date.now=()=>now()+8*24*60*60*1000;
+  try{const expired=await fetch(base+'/api/auth-state',{headers});assert.equal((await expired.json()).authenticated,false);}
+  finally{Date.now=now;}
 });

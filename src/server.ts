@@ -2,9 +2,11 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { defaultProfile, passwordRecord, Store, verifyPassword, warnings, type Profile } from './app';
+import { defaultProfile, passwordRecord, Store, validateOptions, verifyPassword, warnings, type Profile } from './app';
 
-const sessions = new Set<string>();
+const SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const sessions = new Map<string, number>();
+const loginAttempts = new Map<string, { failures: number; lockedUntil: number; lastAttempt: number }>();
 const publicDir = path.resolve('public');
 const port = Number(process.env.PORT || 3000);
 
@@ -17,7 +19,28 @@ function send(res: any, status: number, data: unknown, headers: Record<string, s
   res.end(JSON.stringify(data));
 }
 function cookie(req: any) { return String(req.headers.cookie || '').split(';').map((s: string) => s.trim()).find((s: string) => s.startsWith('orca_session='))?.slice(13); }
-function isAuthed(req: any) { const token = cookie(req); return !!token && sessions.has(token); }
+function isAuthed(req: any) {
+  const now=Date.now();
+  for(const [token,expires] of sessions)if(expires<=now)sessions.delete(token);
+  const token=cookie(req);return !!token&&!!sessions.get(token)&&sessions.get(token)!>now;
+}
+function createSession() {
+  const token=randomBytes(32).toString('hex');sessions.set(token,Date.now()+SESSION_AGE_MS);
+  return { 'set-cookie': `orca_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_AGE_MS/1000}` };
+}
+function clientKey(req: any) { return req.socket.remoteAddress || 'unknown'; }
+function rateLimit(req: any) {
+  const now=Date.now();
+  for(const [key,attempt] of loginAttempts)if((attempt.lockedUntil&&attempt.lockedUntil<=now)||now-attempt.lastAttempt>15*60_000)loginAttempts.delete(key);
+  const attempt=loginAttempts.get(clientKey(req));
+  return !!attempt&&attempt.lockedUntil>now;
+}
+function noteLoginFailure(req: any) {
+  const key=clientKey(req);const attempt=loginAttempts.get(key)||{failures:0,lockedUntil:0,lastAttempt:0};
+  attempt.failures++;attempt.lastAttempt=Date.now();
+  if(attempt.failures>=5){attempt.failures=0;attempt.lockedUntil=Date.now()+60_000;}
+  loginAttempts.set(key,attempt);return attempt.lockedUntil>Date.now();
+}
 
 export function createAppServer(store: Store) { return createServer(async (req, res) => {
   try {
@@ -32,21 +55,29 @@ export function createAppServer(store: Store) { return createServer(async (req, 
       const { password } = await body(req);
       if (typeof password !== 'string' || password.length < 8) return send(res, 400, { error: 'รหัสผ่านต้องมีอย่างน้อย 8 ตัวอักษร' });
       await store.saveSettings({ ...settings, ...passwordRecord(password) });
-      const token = randomBytes(32).toString('hex'); sessions.add(token);
-      return send(res, 200, { ok: true }, { 'set-cookie': `orca_session=${token}; HttpOnly; SameSite=Strict; Path=/` });
+      return send(res, 200, { ok: true }, createSession());
     }
     if (req.method === 'POST' && url.pathname === '/api/login') {
+      if(rateLimit(req))return send(res,429,{error:'ลองรหัสผ่านผิดหลายครั้ง กรุณารอ 1 นาทีแล้วลองใหม่'});
       const settings = await store.getSettings(); const { password } = await body(req);
-      if (!verifyPassword(String(password || ''), settings)) return send(res, 401, { error: 'รหัสผ่านไม่ถูกต้อง' });
-      const token = randomBytes(32).toString('hex'); sessions.add(token);
-      return send(res, 200, { ok: true }, { 'set-cookie': `orca_session=${token}; HttpOnly; SameSite=Strict; Path=/` });
+      if (!verifyPassword(String(password || ''), settings)) {
+        const locked=noteLoginFailure(req);
+        return send(res, locked?429:401, { error: locked?'ลองรหัสผ่านผิดหลายครั้ง กรุณารอ 1 นาทีแล้วลองใหม่':'รหัสผ่านไม่ถูกต้อง' });
+      }
+      loginAttempts.delete(clientKey(req));
+      return send(res, 200, { ok: true }, createSession());
     }
     if (url.pathname.startsWith('/api/') && !isAuthed(req)) return send(res, 401, { error: 'กรุณาเข้าสู่ระบบ' });
+    if(req.method==='POST'&&url.pathname==='/api/profiles/new'){
+      const input=await body(req);let departments={};
+      try{departments=(await store.options()).departments;}catch{}
+      return send(res,200,{profile:defaultProfile(typeof input.name==='string'?input.name:'โปรไฟล์ใหม่',departments)});
+    }
     if (req.method === 'GET' && url.pathname === '/api/state') {
-      const [settings, profiles, active, options] = await Promise.all([
-        store.getSettings(), store.listProfiles(), store.activeProfile(), store.options()
-      ]);
-      return send(res, 200, { settings: { optionsPath: settings.optionsPath, coordinatorProvider: settings.coordinatorProvider }, profiles, active, options, warnings: active ? warnings(active, settings, options, options.departments) : [] });
+      const [settings, profiles, active] = await Promise.all([store.getSettings(), store.listProfiles(), store.activeProfile()]);
+      let options={optionsByProvider:{},departments:{}};let optionsError='';
+      try{options=await store.options();}catch(error){optionsError=error instanceof Error&&error.message.startsWith('ไฟล์ตัวเลือกต้องมี')?error.message:'อ่านไฟล์รายการตัวเลือกไม่ได้ กรุณาตรวจสอบ path และรูปแบบไฟล์';}
+      return send(res, 200, { settings: { optionsPath: settings.optionsPath, coordinatorProvider: settings.coordinatorProvider }, profiles, active, options, optionsError, warnings: active ? warnings(active, settings, options, options.departments) : [] });
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles') {
       const profile = await store.saveProfile(await body(req) as Profile);
@@ -67,7 +98,8 @@ export function createAppServer(store: Store) { return createServer(async (req, 
       const input = await body(req); const settings = await store.getSettings();
       if (typeof input.optionsPath !== 'string' || typeof input.coordinatorProvider !== 'string') return send(res, 400, { error: 'การตั้งค่าไม่ถูกต้อง' });
       const next = { ...settings, optionsPath: input.optionsPath, coordinatorProvider: input.coordinatorProvider };
-      JSON.parse(await fs.readFile(next.optionsPath, 'utf8')); // validate/read selected file only
+      try{validateOptions(JSON.parse(await fs.readFile(next.optionsPath,'utf8')));}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
       await store.saveSettings(next); return send(res, 200, { ok: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/logout') {
@@ -83,7 +115,10 @@ export function createAppServer(store: Store) { return createServer(async (req, 
       return res.end(content);
     }
     send(res, 404, { error: 'ไม่พบคำสั่ง' });
-  } catch (error) { send(res, 400, { error: error instanceof Error ? error.message : 'เกิดข้อผิดพลาด' }); }
+  } catch (error) {
+    const message=error instanceof Error&&/^[\u0E00-\u0E7F]/.test(error.message)?error.message:'เกิดข้อผิดพลาด กรุณาตรวจสอบข้อมูลและการตั้งค่า';
+    send(res, 400, { error: message });
+  }
 }); }
 
 if (require.main === module) {
