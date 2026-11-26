@@ -91,13 +91,18 @@ export function createAppServer(store: Store) { return createServer(async (req, 
       await store.setActive(profile); return send(res, 200, { ok: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/warnings') {
-      const settings = await store.getSettings(); const options = await store.options();
-      return send(res, 200, { warnings: warnings(await body(req) as Profile, settings, options, options.departments) });
+      const settings = await store.getSettings(); const profile = await body(req) as Profile;
+      try {
+        const options = await store.options();
+        return send(res, 200, { warnings: warnings(profile, settings, options, options.departments) });
+      } catch {
+        return send(res, 200, { warnings: ['อ่านไฟล์รายการตัวเลือกไม่ได้ จึงตรวจคำเตือนไม่ได้'] });
+      }
     }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const input = await body(req); const settings = await store.getSettings();
       if (typeof input.optionsPath !== 'string' || typeof input.coordinatorProvider !== 'string') return send(res, 400, { error: 'การตั้งค่าไม่ถูกต้อง' });
-      const next = { ...settings, optionsPath: input.optionsPath, coordinatorProvider: input.coordinatorProvider };
+      const next = { ...settings, optionsPath: input.optionsPath, coordinatorProvider: input.coordinatorProvider || settings.coordinatorProvider };
       try{validateOptions(JSON.parse(await fs.readFile(next.optionsPath,'utf8')));}
       catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
       await store.saveSettings(next); return send(res, 200, { ok: true });

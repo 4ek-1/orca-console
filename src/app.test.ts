@@ -72,7 +72,11 @@ test('API ต้องมีรหัส, สร้าง id ฝั่ง server
   const missingPath=path.join(dirs[0],'missing-options.json');
   assert.equal((await fetch(base+'/api/settings',{method:'POST',headers,body:JSON.stringify({optionsPath:missingPath,coordinatorProvider:'claude'})})).status,200);
   const state=await fetch(base+'/api/state',{headers});assert.equal(state.status,200);
-  const stateBody=await state.json();assert.equal(stateBody.settings.optionsPath,missingPath);assert.match(stateBody.optionsError,/อ่านไฟล์รายการตัวเลือกไม่ได้/);assert.equal(stateBody.optionsError.includes(missingPath),false);
+  const stateBody=await state.json();assert.equal(stateBody.settings.optionsPath,missingPath);assert.equal(stateBody.settings.coordinatorProvider,'claude');assert.match(stateBody.optionsError,/อ่านไฟล์รายการตัวเลือกไม่ได้/);assert.equal(stateBody.optionsError.includes(missingPath),false);
+  const savedMissingOptions=await fetch(base+'/api/settings',{method:'POST',headers,body:JSON.stringify({optionsPath:missingPath,coordinatorProvider:''})});assert.equal(savedMissingOptions.status,200);
+  const preservedSettings=await fetch(base+'/api/state',{headers});assert.equal((await preservedSettings.json()).settings.coordinatorProvider,'claude');
+  const warningResponse=await fetch(base+'/api/warnings',{method:'POST',headers,body:JSON.stringify(profile())});assert.equal(warningResponse.status,200);
+  const warningBody=await warningResponse.json();assert.match(warningBody.warnings[0],/อ่านไฟล์รายการตัวเลือกไม่ได้/);
   const invalidPath=path.join(dirs[0],'invalid-options.json');await writeFile(invalidPath,'{}');
   const invalid=await fetch(base+'/api/settings',{method:'POST',headers,body:JSON.stringify({optionsPath:invalidPath,coordinatorProvider:'claude'})});
   assert.equal(invalid.status,400);const invalidBody=await invalid.json();assert.match(invalidBody.error,/optionsByProvider และ departments/);assert.equal(invalidBody.error.includes(invalidPath),false);
