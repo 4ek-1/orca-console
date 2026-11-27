@@ -1,0 +1,466 @@
+import { afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import type { Server } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from './store';
+import { createServerV2, getClientKey, hasProxyHeaders, isLoopbackDirect, isRequestHttps } from './server-v2';
+import { InMemoryAuthRateLimiter } from './rate-limit';
+import type { CliRunner } from './adapters/orca-cli';
+
+const PASSWORD = 'correct-horse-battery';
+const dirs: string[] = [];
+const servers: Server[] = [];
+
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+const fakeRunner: CliRunner = async (file, args) => {
+  if (file === 'tailscale') {
+    if (args[0] === 'version') return { stdout: '1.104.7\n', stderr: '' };
+    if (args[0] === 'status') {
+      return {
+        stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'test-node.example.ts.net.' } }),
+        stderr: '',
+      };
+    }
+    if ((args[0] === 'serve' || args[0] === 'funnel') && args.includes('status')) {
+      return { stdout: '{}', stderr: '' };
+    }
+    return { stdout: '', stderr: '' };
+  }
+  if (file === 'cloudflared') throw new Error('cloudflared is not installed');
+  if (file === 'orca') return { stdout: JSON.stringify({ ok: true, result: { bots: [] } }), stderr: '' };
+  throw new Error(`unexpected command in test: ${file}`);
+};
+
+async function tempStore(): Promise<Store> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orca-console-w3-'));
+  dirs.push(dir);
+  const store = new Store(dir);
+  await store.init();
+  return store;
+}
+
+async function start(store: Store, options: { rateLimiter?: InMemoryAuthRateLimiter; now?: () => number } = {}): Promise<string> {
+  const server = createServerV2(store, {
+    publicDir: path.resolve('public'),
+    cliRunner: fakeRunner,
+    rateLimiter: options.rateLimiter,
+    now: options.now,
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  servers.push(server);
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+const jsonHeaders = { 'content-type': 'application/json' };
+const proxyHeaders = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10' };
+
+function post(base: string, route: string, body: unknown, headers: Record<string, string> = {}): Promise<Response> {
+  return fetch(`${base}${route}`, {
+    method: 'POST',
+    headers: { ...jsonHeaders, ...headers },
+    body: JSON.stringify(body ?? {}),
+  });
+}
+
+async function setupPassword(base: string, password = PASSWORD): Promise<string> {
+  const response = await post(base, '/api/setup', { password });
+  assert.equal(response.status, 200);
+  const cookie = response.headers.get('set-cookie');
+  assert.ok(cookie);
+  return cookie.split(';')[0];
+}
+
+async function login(base: string, password: string, headers: Record<string, string> = {}, extra: Record<string, unknown> = {}): Promise<Response> {
+  return post(base, '/api/login', { password, ...extra }, headers);
+}
+
+// ---------------------------------------------------------------------------
+// H3-1/H3-2 · bind address, health, zero unauthenticated endpoints
+// ---------------------------------------------------------------------------
+
+test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback และ /api/auth-state ไม่รั่วข้อมูล', async () => {
+  const store = await tempStore();
+  const server = createServerV2(store, { publicDir: path.resolve('public'), cliRunner: fakeRunner });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  servers.push(server);
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  assert.equal(address.address, '127.0.0.1');
+  const base = `http://127.0.0.1:${address.port}`;
+
+  const health = await fetch(`${base}/api/health`);
+  assert.equal(health.status, 200);
+  const healthBody = await health.json();
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.bindHost, '127.0.0.1');
+  assert.equal(typeof healthBody.version, 'string');
+  assert.equal(healthBody.mode, 'off');
+
+  assert.equal((await fetch(`${base}/api/health`, { headers: proxyHeaders })).status, 401);
+
+  const state = await fetch(`${base}/api/auth-state`, { headers: proxyHeaders });
+  assert.equal(state.status, 200);
+  assert.deepEqual(Object.keys(await state.json()).sort(), [
+    'authenticated',
+    'isLoopbackDirect',
+    'needsSetup',
+    'settingsError',
+  ]);
+
+  const loopbackState = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.deepEqual(loopbackState, {
+    authenticated: false,
+    needsSetup: true,
+    settingsError: false,
+    isLoopbackDirect: true,
+    setupRequiredOnPc: true,
+  });
+});
+
+test('zero unauthenticated endpoints ผ่าน proxy/Funnel และ loopback-only ต้องได้ 403', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  await setupPassword(base);
+  const endpoints: Array<[string, string]> = [
+    ['GET', '/api/state'],
+    ['GET', '/api/devices'],
+    ['GET', '/api/quota'],
+    ['GET', '/api/departments'],
+    ['GET', '/api/remote-access'],
+    ['GET', '/api/backup/export'],
+    ['POST', '/api/profiles'],
+    ['POST', '/api/settings'],
+  ];
+  for (const [method, route] of endpoints) {
+    const response = await fetch(`${base}${route}`, {
+      method,
+      headers: { ...jsonHeaders, ...proxyHeaders },
+      body: method === 'POST' ? '{}' : undefined,
+    });
+    assert.equal(response.status, 401, `${method} ${route} must be 401 without a session`);
+  }
+
+  assert.equal((await post(base, '/api/setup', { password: PASSWORD }, proxyHeaders)).status, 403);
+  assert.equal((await post(base, '/api/pairing/create', {}, proxyHeaders)).status, 403);
+  assert.equal((await fetch(`${base}/api/pairing/pending`, { method: 'DELETE', headers: proxyHeaders })).status, 403);
+  assert.equal((await post(base, '/api/devices/revoke-all', {}, proxyHeaders)).status, 403);
+});
+
+// ---------------------------------------------------------------------------
+// H3-3 · rate limit, progressive delay, lockout, global remote bucket
+// ---------------------------------------------------------------------------
+
+test('ล็อกอินผิด: หน่วง 1s/3s แล้วล็อก 15 นาที พร้อม Retry-After', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  await setupPassword(base);
+  const attacker = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.5' };
+
+  const times: number[] = [];
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const startedAt = Date.now();
+    const response = await login(base, 'wrong-password', attacker);
+    times.push(Date.now() - startedAt);
+    assert.equal(response.status, 401, `attempt ${attempt}`);
+  }
+  assert.ok(times[0] < 800, `attempt 1 should be fast, was ${times[0]}ms`);
+  assert.ok(times[1] < 800, `attempt 2 should be fast, was ${times[1]}ms`);
+  assert.ok(times[2] >= 900, `attempt 3 should be delayed ~1s, was ${times[2]}ms`);
+  assert.ok(times[3] >= 2900, `attempt 4 should be delayed ~3s, was ${times[3]}ms`);
+
+  const locked = await login(base, 'wrong-password', attacker);
+  assert.equal(locked.status, 429);
+  const retryAfter = Number(locked.headers.get('retry-after'));
+  assert.ok(retryAfter >= 890 && retryAfter <= 900, `Retry-After must be ~900s, was ${retryAfter}`);
+  const body = await locked.json();
+  assert.equal(body.retryAfterSec, retryAfter);
+  assert.equal((await login(base, PASSWORD, attacker)).status, 429);
+});
+
+test('การแลกรหัสจับคู่ก็ถูกล็อกด้วย และเพดานรวม remote ไม่ล็อกเครื่องคอมหลัก', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  await setupPassword(base);
+  const attacker = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.9' };
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const response = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, attacker);
+    assert.equal(response.status, 401, `redeem attempt ${attempt}`);
+  }
+  const locked = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, attacker);
+  assert.equal(locked.status, 429);
+  assert.ok(Number(locked.headers.get('retry-after')) >= 890);
+
+  // A different remote IP is still not blocked by the per-IP lock.
+  const other = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, {
+    'x-forwarded-proto': 'https',
+    'x-forwarded-for': '203.0.113.10',
+  });
+  assert.equal(other.status, 401);
+
+  // 15 failures across many remote IPs lock the whole remote side…
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-for': `198.51.100.${attempt + 1}`,
+    });
+  }
+  const remoteLogin = await login(base, PASSWORD, {
+    'x-forwarded-proto': 'https',
+    'x-forwarded-for': '198.51.100.200',
+  });
+  assert.equal(remoteLogin.status, 429);
+  // …but the main PC (direct loopback) still signs in normally.
+  assert.equal((await login(base, PASSWORD)).status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// H3-4 · pairing flow end to end + revoke
+// ---------------------------------------------------------------------------
+
+test('จับคู่มือถือ E2E: สร้างเฉพาะ loopback, redeem ใช้ครั้งเดียว, cookie Secure, เพิกถอนแล้ว 401', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  assert.equal((await post(base, '/api/pairing/create', {}, { ...proxyHeaders, cookie })).status, 403);
+
+  const created = await post(base, '/api/pairing/create', {}, { cookie });
+  assert.equal(created.status, 200);
+  const pairing = await created.json();
+  assert.match(pairing.code, /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){5}$/);
+  assert.ok(Date.parse(pairing.expiresAt) > Date.now());
+  assert.match(pairing.pairPath, /^\/#pair=/);
+  assert.ok(pairing.pairUrl.endsWith(pairing.pairPath));
+
+  const redeemHeaders = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.30', 'user-agent': 'TestPhone/1.0' };
+  const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือทดสอบ' }, redeemHeaders);
+  assert.equal(redeemed.status, 200);
+  const setCookie = redeemed.headers.get('set-cookie') || '';
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  assert.match(setCookie, /Path=\//);
+  assert.match(setCookie, /Secure/);
+  const redeemedBody = await redeemed.json();
+  assert.equal(redeemedBody.ok, true);
+  assert.equal(redeemedBody.device.name, 'มือถือทดสอบ');
+  assert.match(redeemedBody.token, /^[A-Za-z0-9_-]{40,}$/);
+
+  const second = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'ซ้ำ' }, redeemHeaders);
+  assert.equal(second.status, 401);
+
+  const bearer = { authorization: `Bearer ${redeemedBody.token}` };
+  const stateResponse = await fetch(`${base}/api/state`, { headers: bearer });
+  assert.equal(stateResponse.status, 200);
+  const stateBody = await stateResponse.json();
+  assert.equal('passwordHash' in stateBody.settings, false);
+  assert.equal('passwordSalt' in stateBody.settings, false);
+
+  const devices = await (await fetch(`${base}/api/devices`, { headers: bearer })).json();
+  assert.equal(devices.devices.length, 1);
+  assert.equal(devices.devices[0].name, 'มือถือทดสอบ');
+  assert.equal(typeof devices.devices[0].lastUsedAt, 'string');
+  assert.equal(devices.devices[0].isCurrent, true);
+  assert.equal('tokenHash' in devices.devices[0], false);
+
+  const revoked = await fetch(`${base}/api/devices/${devices.devices[0].id}`, { method: 'DELETE', headers: bearer });
+  assert.equal(revoked.status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer })).status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// H3-5 · remote access switching is loopback-only
+// ---------------------------------------------------------------------------
+
+test('สลับโหมดระยะไกลได้เฉพาะ loopback และปฏิเสธ Cloudflare ที่ยังไม่ตั้งค่า', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  const fromPhone = await post(base, '/api/remote-access/mode', { mode: 'tailscale-funnel' }, { ...proxyHeaders, cookie });
+  assert.equal(fromPhone.status, 403);
+
+  for (const mode of ['tailscale-funnel', 'tailscale-serve', 'off']) {
+    const response = await post(base, '/api/remote-access/mode', { mode }, { cookie });
+    assert.equal(response.status, 200, `switch to ${mode}`);
+    const body = await response.json();
+    assert.equal(body.ok, true);
+    const status = await (await fetch(`${base}/api/remote-access`, { headers: { cookie } })).json();
+    assert.equal(status.status.mode, mode);
+    assert.equal(status.canManageRemoteAccess, true);
+  }
+
+  const settingsFile = path.join(store.root, 'settings.json');
+  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode, 'off');
+
+  const cloudflare = await post(base, '/api/remote-access/mode', { mode: 'cloudflare-tunnel' }, { cookie });
+  assert.equal(cloudflare.status, 400);
+  const cloudflareBody = await cloudflare.json();
+  assert.match(cloudflareBody.error, /โดเมน|cloudflared|Named Tunnel/);
+
+  const quickTunnel = await post(base, '/api/remote-access/mode', {
+    mode: 'cloudflare-tunnel',
+    cloudflareTunnel: { configured: true, hostname: 'random.trycloudflare.com', tunnelName: 'x', accessConfigured: true },
+  }, { cookie });
+  assert.equal(quickTunnel.status, 400);
+  assert.match((await quickTunnel.json()).error, /Quick Tunnel/);
+});
+
+// ---------------------------------------------------------------------------
+// H3-6 · previous security requirements
+// ---------------------------------------------------------------------------
+
+test('ตั้งรหัสครั้งแรก atomic เฉพาะ loopback: ผ่าน proxy 403, พร้อมกันได้ 200 และ 409', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+
+  assert.equal((await post(base, '/api/setup', { password: PASSWORD }, proxyHeaders)).status, 403);
+
+  const [first, second] = await Promise.all([
+    post(base, '/api/setup', { password: PASSWORD }),
+    post(base, '/api/setup', { password: PASSWORD }),
+  ]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 409]);
+  assert.equal((await post(base, '/api/setup', { password: PASSWORD })).status, 409);
+});
+
+test('บอดี้เกิน 16 KB ได้ 413, scrypt เกิน 2 งานได้ 429, และ cookie เป็น Secure เฉพาะ HTTPS จาก loopback', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  await setupPassword(base);
+
+  const huge = await post(base, '/api/login', { password: 'x'.repeat(17 * 1024) });
+  assert.equal(huge.status, 413);
+
+  const [a, b, c] = await Promise.all([
+    login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.41', 'x-forwarded-proto': 'https' }),
+    login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.42', 'x-forwarded-proto': 'https' }),
+    login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.43', 'x-forwarded-proto': 'https' }),
+  ]);
+  const statuses = [a.status, b.status, c.status].sort();
+  assert.deepEqual(statuses, [200, 200, 429]);
+
+  const secure = await login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.44', 'x-forwarded-proto': 'https' }, { rememberMe: true });
+  assert.equal(secure.status, 200);
+  const secureCookie = secure.headers.get('set-cookie') || '';
+  assert.match(secureCookie, /Max-Age=2592000/);
+  assert.match(secureCookie, /Secure/);
+
+  const plain = await login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.45' });
+  assert.equal(plain.status, 200);
+  assert.equal(/Secure/.test(plain.headers.get('set-cookie') || ''), false);
+});
+
+test('Bearer, UNC 400, path traversal 404 และ fail-closed 503 เมื่อ settings เสีย', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  const login = await post(base, '/api/login', { password: PASSWORD });
+  assert.equal(login.status, 200);
+  const token = (await login.json()).token as string;
+  assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+
+  const unc = await post(base, '/api/settings', { optionsPath: '\\\\server\\share\\options.json' }, { cookie });
+  assert.equal(unc.status, 400);
+  assert.match((await unc.json()).error, /UNC|เครือข่าย|device path/);
+
+  assert.equal((await fetch(`${base}/%2e%2e%2f%2e%2e%2fpackage.json`)).status, 404);
+
+  const corruptStore = await tempStore();
+  await writeFile(path.join(corruptStore.root, 'settings.json'), '{ this is not json');
+  const corruptBase = await start(corruptStore);
+  const authState = await (await fetch(`${corruptBase}/api/auth-state`)).json();
+  assert.equal(authState.settingsError, true);
+  assert.equal(authState.needsSetup, false);
+  assert.equal((await post(corruptBase, '/api/setup', { password: PASSWORD })).status, 503);
+  assert.equal((await post(corruptBase, '/api/login', { password: PASSWORD })).status, 503);
+  assert.equal((await post(corruptBase, '/api/pairing/redeem', { code: 'x' })).status, 503);
+});
+
+test('เปลี่ยนรหัสผ่าน: ไม่เพิกถอนมือถือเมื่อไม่ติ๊ก และเพิกถอนทั้งหมดเมื่อติ๊ก', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  let cookie = await setupPassword(base);
+
+  const pairing = await (await post(base, '/api/pairing/create', {}, { cookie })).json();
+  const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือ' }, proxyHeaders);
+  assert.equal(redeemed.status, 200);
+  const deviceToken = (await redeemed.json()).token as string;
+
+  const firstChange = await post(base, '/api/change-password', {
+    currentPassword: PASSWORD,
+    newPassword: 'new-password-123',
+    signOutAllDevices: false,
+  }, { cookie });
+  assert.equal(firstChange.status, 200);
+  const refreshed = firstChange.headers.get('set-cookie');
+  assert.ok(refreshed);
+  cookie = refreshed.split(';')[0];
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie } })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${deviceToken}` } })).status, 200);
+
+  const secondChange = await post(base, '/api/change-password', {
+    currentPassword: 'new-password-123',
+    newPassword: 'another-password-123',
+    signOutAllDevices: true,
+  }, { cookie });
+  assert.equal(secondChange.status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${deviceToken}` } })).status, 401);
+  assert.equal((await login(base, PASSWORD)).status, 401);
+  assert.equal((await login(base, 'another-password-123')).status, 200);
+});
+
+test('แก้ remoteAccess ผ่าน POST /api/settings จากมือถือ/proxy ได้ 403', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  const response = await post(base, '/api/settings', { remoteAccess: { mode: 'off' } }, { ...proxyHeaders, cookie });
+  assert.equal(response.status, 403);
+});
+
+test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto และ client key', async () => {
+  const store = await tempStore();
+  const server = createServerV2(store, { publicDir: path.resolve('public'), cliRunner: fakeRunner });
+  const seen: Array<{ loopback: boolean; https: boolean; key: string; proxy: boolean }> = [];
+  server.on('request', (req) => {
+    seen.push({
+      loopback: isLoopbackDirect(req),
+      https: isRequestHttps(req),
+      key: getClientKey(req),
+      proxy: hasProxyHeaders(req),
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  servers.push(server);
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+
+  await fetch(`${base}/api/health`);
+  await fetch(`${base}/api/health`, { headers: { 'x-forwarded-for': '198.51.100.7', 'x-forwarded-proto': 'https' } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.equal(seen[0].loopback, true);
+  assert.equal(seen[0].https, false);
+  assert.equal(seen[0].key, 'loopback-direct');
+  assert.equal(seen[1].loopback, false);
+  assert.equal(seen[1].https, true);
+  assert.equal(seen[1].key, '198.51.100.7');
+});
