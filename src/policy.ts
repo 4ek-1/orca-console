@@ -31,6 +31,20 @@ function isInside(child: string, root: string): boolean {
   return normalizedChild.startsWith(prefix);
 }
 
+/**
+ * แปลง spelling ให้ตรงกับที่ Windows ใช้จริงก่อนจำแนกชนิด path:
+ * Win32 มอง `/` และ `\` เป็นตัวคั่นเดียวกัน ดังนั้น `\\`, `//`, `\/` และ `/\`
+ * ล้วนกลายเป็น UNC/device path หลัง normalize — ต้องจำแนกบน spelling นี้ก่อนแตะ filesystem
+ */
+function normalizedPathSpelling(value: string): string {
+  return process.platform === 'win32' ? value.replace(/\//g, '\\') : value;
+}
+
+function isUncOrDeviceSpelling(value: string): boolean {
+  if (process.platform === 'win32') return normalizedPathSpelling(value).startsWith('\\\\');
+  return value.startsWith('//');
+}
+
 function realRoot(root: string): string {
   try {
     return fs.realpathSync(root);
@@ -90,13 +104,18 @@ export function validateAllowedReadPath(
   if (candidate.includes('\0')) {
     throw new Error('พาธไฟล์ไม่ถูกต้อง');
   }
-  if (candidate.startsWith('\\\\') || candidate.startsWith('//')) {
+  // จำแนกบน spelling แบบ Windows (ตัดช่องว่าง + สลับ `/`→`\`) เพื่อกัน `\/` และ `/\` ที่ Win32 มองเป็น UNC
+  if (isUncOrDeviceSpelling(candidate)) {
     throw new Error('ไม่อนุญาตให้อ่านไฟล์จากเครือข่าย (UNC) หรือ device path');
   }
   if (!/\.json$/i.test(candidate)) {
     throw new Error('อนุญาตให้อ่านเฉพาะไฟล์ .json เท่านั้น');
   }
   const resolved = path.resolve(candidate);
+  // ตรวจ spelling ที่จะถูกนำไป resolve จริงอีกครั้ง (defense in depth) ก่อนเรียก realpath
+  if (isUncOrDeviceSpelling(resolved)) {
+    throw new Error('ไม่อนุญาตให้อ่านไฟล์จากเครือข่าย (UNC) หรือ device path');
+  }
   let real: string;
   if (opts.mustExist) {
     try {

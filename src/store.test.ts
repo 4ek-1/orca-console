@@ -665,3 +665,166 @@ test('migrateSettings/migrateProfile เป็น pure function และเต�
   const typed: Settings = settings;
   assert.equal(typed.schemaVersion, 2);
 });
+
+// R2-#1: setup บน settings ที่ credential เสียต้องตั้ง flag และ fail-closed เหมือน getSettings()
+test('setup บน settings ที่ credential เสียต้องตั้ง hasCorruptSettings และไม่เขียนทับ', async () => {
+  const cases = [
+    JSON.stringify({ ...migrateSettings({}), passwordHash: 'aa'.repeat(64) }),
+    JSON.stringify({ ...migrateSettings({}), passwordHash: 'aa'.repeat(64), passwordSalt: 'not-hex' }),
+    '[]',
+  ];
+  for (const content of cases) {
+    const dir = await tempDir();
+    const file = path.join(dir, 'settings.json');
+    await writeFile(file, content);
+    const store = new Store(dir);
+    await assert.rejects(store.setupPasswordAtomic('password-1234'), SettingsCorruptError);
+    assert.equal(store.hasCorruptSettings(), true, 'setup ต้องตั้ง flag เพื่อให้ API รายงาน settingsError');
+    assert.equal(await readFile(file, 'utf8'), content, 'ห้ามเขียนทับ settings ที่เสีย');
+  }
+});
+
+// R2-#2: `\/` และ `/\` ที่ Windows normalize เป็น UNC/device ต้องถูกปฏิเสธก่อนแตะ filesystem
+test('path ที่ผสมตัวคั่นและ Windows มองเป็น UNC/device ถูกปฏิเสธก่อนเรียก realpath', async () => {
+  const root = await tempDir();
+  const original = fs.realpathSync;
+  let lookups = 0;
+  (fs as any).realpathSync = (...args: any[]) => {
+    lookups += 1;
+    return (original as any)(...args);
+  };
+  try {
+    if (process.platform === 'win32') {
+      const variants = [
+        '\\/fileserver/share/a.json',
+        '/\\fileserver\\share\\a.json',
+        '//fileserver\\share\\a.json',
+        '/\\/fileserver/share/a.json',
+        '//?/C:/a.json',
+        '/\\?\\C:\\a.json',
+        '\\/\\.\\C:\\a.json',
+      ];
+      for (const variant of variants) {
+        assert.throws(() => validateAllowedReadPath(variant, [root]), /UNC|เครือข่าย/);
+      }
+    }
+    assert.equal(lookups, 0, 'ต้องไม่มีการเรียก realpath ก่อนปฏิเสธ');
+    assert.ok(validateAllowedReadPath(path.join(root, 'ok.json'), [root]));
+  } finally {
+    (fs as any).realpathSync = original;
+  }
+});
+
+// R2-#4: สอง Store instance ชี้โฟลเดอร์เดียวกันต้องใช้คิว session ร่วมกัน (ไม่ทำ token หาย)
+test('สอง Store บนโฟลเดอร์เดียวกันสร้าง session พร้อมกันต้องสำเร็จครบทุก token', async () => {
+  const dir = await tempDir();
+  const storeA = new Store(dir);
+  const storeB = new Store(dir);
+  await Promise.all([storeA.init(), storeB.init()]);
+  const created = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+    (index % 2 === 0 ? storeA : storeB).createSession(true, 'web', `shared-${index}`)));
+  assert.equal(created.length, 8);
+  const fresh = new Store(dir);
+  await fresh.init();
+  for (const session of created) {
+    assert.equal(await fresh.verifySession(session.token), true);
+  }
+  const saved = JSON.parse(await readFile(path.join(dir, 'sessions.json'), 'utf8'));
+  assert.equal(saved.sessions.length, 8);
+});
+
+// R2-#5: backup ที่มีเฉพาะ activeProfile ต้องตรวจ bounds ก่อน migrate และคง activation metadata
+test('importBackup ตรวจ bounds ของ activeProfile ก่อน migrate และคง metadata ไว้', async () => {
+  const { dir, store } = await newStore();
+  const optionsPath = path.join(dir, 'options.json');
+  const latestPath = path.join(dir, 'latest.json');
+  await writeFile(optionsPath, JSON.stringify(OPTIONS));
+  await writeFile(latestPath, '{}');
+  const profile = baseProfile(0, 'active-only');
+  await store.setActive(profile, {
+    departments: [{ key: 'dev', label: 'แผนกพัฒนา', botId: null, botName: 'Tuesday' }],
+    sources: { optionsPath, sundayLatestReadingPath: latestPath },
+  });
+  const backup = await store.exportBackup();
+  assert.ok(backup.activeProfile);
+
+  const target = await newStore();
+  await target.store.importBackup({ schemaVersion: 2, activeProfile: backup.activeProfile });
+  const restored = JSON.parse(await readFile(path.join(target.dir, 'active-profile.json'), 'utf8'));
+  assert.equal(restored.departments.dev.label, 'แผนกพัฒนา');
+  assert.equal(restored.departments.dev.botName, 'Tuesday');
+  assert.equal(restored.sources.optionsPath, optionsPath);
+  assert.equal(restored.sources.sundayLatestReadingPath, latestPath);
+
+  const bad = JSON.parse(JSON.stringify(backup.activeProfile));
+  bad.departments.dev.swarm.maxWorkers = 6;
+  const other = await newStore();
+  await assert.rejects(other.store.importBackup({ schemaVersion: 2, activeProfile: bad }), /2\.\.5/);
+  assert.equal(fs.existsSync(path.join(other.dir, 'active-profile.json')), false, 'ต้องไม่เขียน active ที่ไม่ผ่าน bounds');
+});
+
+// R2-#7: เปลี่ยน settings path แล้ว source provenance ของ active ต้องตาม settings ใหม่
+test('เปลี่ยน optionsPath แล้ว active-profile อัปเดต sources แต่คง metadata แผนก', async () => {
+  const { dir, store } = await newStore();
+  const firstPath = path.join(dir, 'options-a.json');
+  const secondPath = path.join(dir, 'options-b.json');
+  await writeFile(firstPath, JSON.stringify(OPTIONS));
+  await writeFile(secondPath, JSON.stringify(OPTIONS));
+  await store.saveSettings({ optionsPath: firstPath });
+  const profile = baseProfile(0, 'sources');
+  await store.setActive(profile, {
+    departments: [{ key: 'dev', label: 'แผนกพัฒนา', botId: null, botName: 'Tuesday' }],
+  });
+  let active = JSON.parse(await readFile(path.join(dir, 'active-profile.json'), 'utf8'));
+  assert.equal(active.sources.optionsPath, firstPath);
+
+  await store.saveSettings({ optionsPath: secondPath });
+  const settings = await store.getSettings();
+  active = JSON.parse(await readFile(path.join(dir, 'active-profile.json'), 'utf8'));
+  assert.equal(active.sources.optionsPath, secondPath, 'sources ต้องตาม settings ใหม่');
+  assert.equal(active.sources.sundayLatestReadingPath, settings.sundayLatestReadingPath);
+  assert.equal(active.departments.dev.label, 'แผนกพัฒนา');
+  assert.equal(active.departments.dev.botName, 'Tuesday');
+});
+
+// R2-#8: ติ๊กเพิกถอนอุปกรณ์แล้ว devices.json อ่านไม่ได้ ต้องไม่รายงานการเปลี่ยนรหัสสำเร็จ
+test('changePassword ที่ติ๊กเพิกถอนอุปกรณ์ต้องไม่สำเร็จเมื่ออ่าน devices.json ไม่ได้', async () => {
+  const { store } = await newStore();
+  await store.setupPasswordAtomic('old-password-1');
+  const caller = await store.createSession(true, 'web', 'caller');
+  const pairing = store.createPairingCode(1_000);
+  const redeemed = store.redeemPairingCodeAtomic(pairing.code, 'มือถือ', 'Android · Chrome', 1_000);
+  assert.equal(redeemed.ok, true);
+  const phoneToken = redeemed.ok ? redeemed.token : '';
+
+  const original = fs.readFileSync;
+  (fs as any).readFileSync = (file: any, ...args: any[]) => {
+    if (String(file).includes('devices.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return (original as any)(file, ...args);
+  };
+  try {
+    assert.throws(() => store.revokeAllPairedDevices(), /devices\.json/);
+    assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: caller.token,
+      revokeDevices: true,
+    }), false, 'ต้องไม่รายงานว่าสำเร็จเมื่อเพิกถอนมือถือไม่ได้');
+  } finally {
+    (fs as any).readFileSync = original;
+  }
+
+  // รหัสเดิมยังใช้ได้ = การเปลี่ยนรหัสไม่ถูกบันทึก และมือถือยังจับคู่อยู่
+  assert.equal(await store.changePassword('old-password-1', 'new-password-3', {
+    keepSessionToken: caller.token,
+  }), true);
+  assert.equal(await store.verifySession(caller.token), true);
+  assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'การเปลี่ยนที่ไม่สมบูรณ์ต้องไม่เพิกถอนมือถือ');
+  assert.equal(await store.changePassword('new-password-3', 'new-password-4', {
+    keepSessionToken: caller.token,
+    revokeDevices: true,
+  }), true);
+  assert.equal(store.verifyDeviceToken(phoneToken), null);
+});
