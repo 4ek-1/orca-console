@@ -1,0 +1,378 @@
+//! Orca Console — Windows Tauri v2 Shell
+//!
+//! ลำดับการทำงาน:
+//! 1. ตรวจ Node.js >= 22 (ไม่พบ -> Native Dialog ภาษาไทย + ลิงก์ nodejs.org แล้วปิดโปรแกรม)
+//! 2. spawn Backend ด้วย `HOST=127.0.0.1` และ `DATA_DIR=%USERPROFILE%\.orca\console-data`
+//! 3. poll `GET http://127.0.0.1:<port>/api/health` ทุก 200ms ไม่เกิน 10 วินาที
+//! 4. เปิด WebView2 ชี้ไปที่ Backend (เฉพาะ loopback) + System Tray ภาษาไทย
+//! 5. กด `X` -> ซ่อนลง Tray, "ออกจากโปรแกรม" จาก Tray -> ปิด node.exe ให้สะอาด
+
+pub mod server_manager;
+mod tray;
+
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_updater::UpdaterExt;
+
+/// สถานะร่วมของ Desktop Shell
+pub struct AppState {
+    /// child process ของ Node Backend (เก็บไว้เพื่อปิดให้สะอาด)
+    pub child: Mutex<Option<std::process::Child>>,
+    /// พอร์ตที่ Backend ใช้จริงบน loopback
+    pub port: AtomicU16,
+    /// เปิดโปรแกรมแบบซ่อนหน้าต่าง (autostart ใช้ `--minimized`)
+    pub start_minimized: bool,
+    /// กันการปิดซ้ำตอนกำลังออกจากโปรแกรม
+    pub exiting: AtomicBool,
+}
+
+fn show_dialog(app: &AppHandle, title: &str, message: &str, kind: MessageDialogKind) {
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(kind)
+        .buttons(MessageDialogButtons::Ok)
+        .show(|_| {});
+}
+
+fn show_node_missing_and_exit(app: &AppHandle) {
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    app.dialog()
+        .message(server_manager::NODE_MISSING_MESSAGE)
+        .title("Orca Console • ต้องติดตั้ง Node.js 22 LTS")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .show(move |_| {
+            let _ = sender.send(());
+        });
+    // รอให้ผู้ใช้อ่านข้อความก่อนปิดโปรแกรม (ห้ามปิดเงียบ)
+    let _ = receiver.recv_timeout(Duration::from_secs(600));
+    app.exit(1);
+}
+
+fn show_server_error_and_exit(app: &AppHandle) {
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    app.dialog()
+        .message(server_manager::SERVER_START_FAILED_MESSAGE)
+        .title("Orca Console • เริ่มเซิร์ฟเวอร์ไม่สำเร็จ")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .show(move |_| {
+            let _ = sender.send(());
+        });
+    let _ = receiver.recv_timeout(Duration::from_secs(600));
+    app.exit(1);
+}
+
+/// สร้างหน้าต่าง WebView2 หลัง Healthcheck ผ่านแล้วเท่านั้น
+fn open_main_window(app: AppHandle, port: u16) {
+    let start_minimized = app.state::<AppState>().start_minimized;
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let url_text = format!("http://127.0.0.1:{port}");
+        let Ok(url) = url_text.parse() else {
+            eprintln!("invalid loopback url: {url_text}");
+            show_dialog(
+                &handle,
+                "Orca Console",
+                "ที่อยู่ของเซิร์ฟเวอร์ภายในไม่ถูกต้อง กรุณาเปิดโปรแกรมใหม่อีกครั้ง",
+                MessageDialogKind::Error,
+            );
+            return;
+        };
+
+        let builder = tauri::WebviewWindowBuilder::new(
+            &handle,
+            "main",
+            tauri::WebviewUrl::External(url),
+        )
+        .title("Orca Console")
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(960.0, 640.0)
+        .visible(!start_minimized)
+        .center();
+
+        match builder.build() {
+            Ok(window) => {
+                if !start_minimized {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            Err(error) => {
+                eprintln!("failed to open main window: {error}");
+                show_dialog(
+                    &handle,
+                    "Orca Console",
+                    "ไม่สามารถเปิดหน้าต่างโปรแกรมได้ กรุณาเปิดโปรแกรมใหม่อีกครั้ง",
+                    MessageDialogKind::Error,
+                );
+            }
+        }
+    });
+}
+
+fn bootstrap(app: AppHandle) {
+    let node = match server_manager::find_node() {
+        Ok(node) => node,
+        Err(error) => {
+            eprintln!("{error}");
+            show_node_missing_and_exit(&app);
+            return;
+        }
+    };
+
+    let data_dir = server_manager::resolve_data_dir();
+    if let Err(error) = std::fs::create_dir_all(&data_dir) {
+        eprintln!("cannot create data dir: {error}");
+    }
+
+    let snapshot = server_manager::read_remote_access_snapshot(&data_dir);
+    let port = snapshot.port;
+
+    let resource_dir = app.path().resource_dir().ok();
+    let Some(entry) = server_manager::resolve_server_entry(resource_dir.as_deref()) else {
+        eprintln!("server entry (dist/server.js) not found");
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        app.dialog()
+            .message("ไม่พบไฟล์เซิร์ฟเวอร์ภายในของ Orca Console กรุณาติดตั้งโปรแกรมใหม่จาก GitHub Releases")
+            .title("Orca Console • ไม่พบไฟล์เซิร์ฟเวอร์")
+            .kind(MessageDialogKind::Error)
+            .buttons(MessageDialogButtons::Ok)
+            .show(move |_| {
+                let _ = sender.send(());
+            });
+        let _ = receiver.recv_timeout(Duration::from_secs(600));
+        app.exit(1);
+        return;
+    };
+
+    let child = match server_manager::spawn_server(&node, &entry, port, &data_dir) {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("cannot spawn node backend: {error}");
+            show_server_error_and_exit(&app);
+            return;
+        }
+    };
+
+    {
+        let state = app.state::<AppState>();
+        state.port.store(port, Ordering::SeqCst);
+        let mut guard = state
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(child);
+    }
+
+    if !server_manager::wait_for_health(port, server_manager::HEALTH_TIMEOUT) {
+        {
+            let state = app.state::<AppState>();
+            let mut guard = state
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            server_manager::stop_child(&mut guard);
+        }
+        eprintln!("backend healthcheck failed on 127.0.0.1:{port}");
+        show_server_error_and_exit(&app);
+        return;
+    }
+
+    tray::refresh(&app);
+    open_main_window(app.clone(), port);
+}
+
+#[tauri::command]
+fn desktop_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn desktop_autostart_get(app: AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+#[tauri::command]
+fn desktop_autostart_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let result = if enabled {
+        app.autolaunch().enable()
+    } else {
+        app.autolaunch().disable()
+    };
+    result.map_err(|error| format!("ปรับ autostart ไม่สำเร็จ: {error}"))?;
+    Ok(app.autolaunch().is_enabled().unwrap_or(enabled))
+}
+
+#[tauri::command]
+async fn desktop_check_update(app: AppHandle) -> Result<Option<String>, String> {
+    let updater = app
+        .updater()
+        .map_err(|error| format!("เตรียมตัวอัปเดตไม่สำเร็จ: {error}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|error| format!("ตรวจหาอัปเดตไม่สำเร็จ: {error}"))?;
+    Ok(update.map(|update| update.version))
+}
+
+#[tauri::command]
+async fn desktop_install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app
+        .updater()
+        .map_err(|error| format!("เตรียมตัวอัปเดตไม่สำเร็จ: {error}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|error| format!("ตรวจหาอัปเดตไม่สำเร็จ: {error}"))?
+    else {
+        return Ok(());
+    };
+
+    update
+        .download_and_install(|_chunk, _total| {}, || {})
+        .await
+        .map_err(|error| format!("ติดตั้งอัปเดตไม่สำเร็จ: {error}"))?;
+
+    app.restart();
+}
+
+/// ตรวจหาอัปเดตแบบมี Dialog ภาษาไทย (ใช้จากเมนู System Tray)
+pub fn prompt_update_check(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let updater = match app.updater() {
+            Ok(updater) => updater,
+            Err(error) => {
+                eprintln!("updater init failed: {error}");
+                show_dialog(
+                    &app,
+                    "Orca Console • อัปเดตโปรแกรม",
+                    "ตรวจหาอัปเดตไม่สำเร็จ กรุณาลองใหม่อีกครั้งภายหลัง",
+                    MessageDialogKind::Error,
+                );
+                return;
+            }
+        };
+
+        match updater.check().await {
+            Ok(Some(update)) => {
+                let version = update.version.clone();
+                let dialog_app = app.clone();
+                let confirmed = tauri::async_runtime::spawn_blocking(move || {
+                    dialog_app
+                        .dialog()
+                        .message(format!(
+                            "มี Orca Console รุ่น v{version} พร้อมอัปเดต ต้องการอัปเดตและรีสตาร์ทตอนนี้หรือไม่?"
+                        ))
+                        .title("Orca Console • อัปเดตโปรแกรม")
+                        .buttons(MessageDialogButtons::YesNo)
+                        .blocking_show()
+                })
+                .await
+                .unwrap_or(false);
+
+                if !confirmed {
+                    return;
+                }
+
+                if let Err(error) = update.download_and_install(|_chunk, _total| {}, || {}).await {
+                    eprintln!("update install failed: {error}");
+                    show_dialog(
+                        &app,
+                        "Orca Console • อัปเดตโปรแกรม",
+                        "ติดตั้งอัปเดตไม่สำเร็จ กรุณาลองใหม่อีกครั้งภายหลัง",
+                        MessageDialogKind::Error,
+                    );
+                    return;
+                }
+
+                app.restart();
+            }
+            Ok(None) => {
+                show_dialog(
+                    &app,
+                    "Orca Console • อัปเดตโปรแกรม",
+                    &format!(
+                        "คุณใช้ Orca Console รุ่นล่าสุดแล้ว (v{})",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    MessageDialogKind::Info,
+                );
+            }
+            Err(error) => {
+                eprintln!("update check failed: {error}");
+                show_dialog(
+                    &app,
+                    "Orca Console • อัปเดตโปรแกรม",
+                    "ตรวจหาอัปเดตไม่สำเร็จ กรุณาลองใหม่อีกครั้งภายหลัง",
+                    MessageDialogKind::Error,
+                );
+            }
+        }
+    });
+}
+
+/// ปิด Backend ให้สะอาด (เรียกครั้งเดียว)
+pub fn shutdown_backend(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.exiting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut guard = state
+        .child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    server_manager::stop_child(&mut guard);
+}
+
+pub fn run() {
+    let start_minimized = std::env::args().any(|argument| argument == "--minimized");
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .manage(AppState {
+            child: Mutex::new(None),
+            port: AtomicU16::new(server_manager::DEFAULT_PORT),
+            start_minimized,
+            exiting: AtomicBool::new(false),
+        })
+        .invoke_handler(tauri::generate_handler![
+            desktop_version,
+            desktop_autostart_get,
+            desktop_autostart_set,
+            desktop_check_update,
+            desktop_install_update
+        ])
+        .setup(|app| {
+            tray::create_tray(app.handle())?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || bootstrap(handle));
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // กด X -> ซ่อนลง System Tray (Backend ยังทำงานต่อ)
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Orca Console")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                shutdown_backend(app);
+            }
+        });
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "สิทธิ์ขั้นต่ำของ Orca Console: autostart, updater, dialog, opener, clipboard และรองรับ WebView ที่โหลด UI จาก Backend บน loopback",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:3000/*"]
+  },
+  "permissions": [
+    "core:default",
+    "autostart:default",
+    "updater:default",
+    "dialog:default",
+    "opener:default",
+    "clipboard-manager:allow-write-text"
+  ]
+}
