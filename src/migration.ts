@@ -7,6 +7,7 @@ import {
   SWARM_MAX,
   SWARM_MIN,
   SWARM_QUOTA_GUARD_DEFAULT,
+  SettingsCorruptError,
   type AutoPickConfig,
   type BlockedRule,
   type Choice,
@@ -234,7 +235,24 @@ export function defaultSettings(): Settings {
   };
 }
 
+/**
+ * ตรวจคู่รหัสผ่านที่เก็บไว้ก่อน migrate/ใช้งาน — fail-closed:
+ * ถ้ามีฟิลด์ใดฟิลด์หนึ่งหรือรูปแบบ hash/salt ไม่ถูกต้อง ให้ถือว่า settings เสีย (ไม่ใช่ "ยังไม่ตั้งรหัส")
+ */
+export function validateStoredCredentials(raw: unknown): void {
+  if (!isObject(raw)) return;
+  const hash = raw.passwordHash;
+  const salt = raw.passwordSalt;
+  const hasHash = hash !== undefined;
+  const hasSalt = salt !== undefined;
+  if (!hasHash && !hasSalt) return;
+  if (!hasHash || !hasSalt) throw new SettingsCorruptError();
+  if (typeof hash !== 'string' || !/^[a-f0-9]{128}$/i.test(hash)) throw new SettingsCorruptError();
+  if (typeof salt !== 'string' || !/^[a-f0-9]{32}$/i.test(salt)) throw new SettingsCorruptError();
+}
+
 export function migrateSettings(raw: unknown): Settings {
+  validateStoredCredentials(raw);
   const source = isObject(raw) ? raw : {};
   const base = defaultSettings();
   const server = isObject(source.server) ? source.server : {};

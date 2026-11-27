@@ -85,16 +85,18 @@ export function validateAllowedReadPath(
   if (typeof inputPath !== 'string' || !inputPath.trim()) {
     throw new Error('พาธไฟล์ไม่ถูกต้อง');
   }
-  if (inputPath.includes('\0')) {
+  // Canonicalize spelling ก่อนจำแนกชนิด path: ช่องว่างหัว/ท้ายต้องไม่หลุดไปถึง filesystem lookup
+  const candidate = inputPath.trim();
+  if (candidate.includes('\0')) {
     throw new Error('พาธไฟล์ไม่ถูกต้อง');
   }
-  if (inputPath.startsWith('\\\\') || inputPath.startsWith('//')) {
+  if (candidate.startsWith('\\\\') || candidate.startsWith('//')) {
     throw new Error('ไม่อนุญาตให้อ่านไฟล์จากเครือข่าย (UNC) หรือ device path');
   }
-  if (!/\.json$/i.test(inputPath.trim())) {
+  if (!/\.json$/i.test(candidate)) {
     throw new Error('อนุญาตให้อ่านเฉพาะไฟล์ .json เท่านั้น');
   }
-  const resolved = path.resolve(inputPath.trim());
+  const resolved = path.resolve(candidate);
   let real: string;
   if (opts.mustExist) {
     try {
@@ -204,8 +206,100 @@ function assertChoice(choice: Choice, label: string): void {
   }
 }
 
+function assertChoiceList(value: unknown, label: string): asserts value is Choice[] {
+  if (!Array.isArray(value)) throw new Error(`รายการ ${label} ไม่ถูกต้อง`);
+  if (value.length > MAX_BACKUPS + 1) {
+    throw new Error('เลือกตัวเลือกได้สูงสุด 11 รายการ (หลัก 1 + สำรอง 10)');
+  }
+  for (const choice of value) assertChoice(choice, label);
+  if (duplicateChoice(value)) throw new Error('เลือกตัวเลือกซ้ำในแผนกเดียวกันไม่ได้');
+}
+
+/**
+ * ตรวจค่าที่ **ระบุมาชัดเจน** ก่อน migrate/default (กันค่าเกินขอบเขตถูกแทนที่ด้วยค่าเริ่มต้นเงียบๆ)
+ * ฟิลด์ที่ไม่มี (legacy) ปล่อยให้ migration เติมค่าเริ่มต้นตามปกติ
+ */
+export function validateProfileInput(raw: unknown): void {
+  if (!isObject(raw)) throw new Error('ข้อมูลโปรไฟล์ไม่ถูกต้อง');
+  if (raw.schemaVersion !== undefined && raw.schemaVersion !== 2) throw new Error('โปรไฟล์ต้องเป็น schemaVersion 2');
+  if (raw.id !== undefined && (typeof raw.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(raw.id))) {
+    throw new Error('รหัสโปรไฟล์ไม่ถูกต้อง');
+  }
+  if (raw.name !== undefined && (typeof raw.name !== 'string' || !raw.name.trim())) {
+    throw new Error('กรุณาตั้งชื่อโปรไฟล์');
+  }
+  if (!isObject(raw.departments)) throw new Error('ข้อมูลแผนกในโปรไฟล์ไม่ถูกต้อง');
+  if (raw.blocked !== undefined && !Array.isArray(raw.blocked)) throw new Error('รายการห้ามใช้ของโปรไฟล์ไม่ถูกต้อง');
+
+  for (const [key, dept] of Object.entries(raw.departments)) {
+    if (!isObject(dept)) throw new Error(`ข้อมูลแผนก ${key} ไม่ถูกต้อง`);
+    if (dept.workers !== undefined) assertChoiceList(dept.workers, `workers ของแผนก ${key}`);
+    if (dept.reviewers !== undefined) assertChoiceList(dept.reviewers, `reviewers ของแผนก ${key}`);
+    if (dept.reviewersEnabled !== undefined && typeof dept.reviewersEnabled !== 'boolean') {
+      throw new Error(`ค่า reviewersEnabled ของแผนก ${key} ไม่ถูกต้อง`);
+    }
+    if (dept.coordinatorFallback !== undefined && typeof dept.coordinatorFallback !== 'boolean') {
+      throw new Error(`ค่า coordinatorFallback ของแผนก ${key} ไม่ถูกต้อง`);
+    }
+
+    if (dept.escalation !== undefined) {
+      const escalation = dept.escalation;
+      if (!isObject(escalation)) throw new Error(`ข้อมูลการยกระดับของแผนก ${key} ไม่ถูกต้อง`);
+      if (escalation.enabled !== undefined && typeof escalation.enabled !== 'boolean') {
+        throw new Error('ค่าเปิด/ปิดการยกระดับไม่ถูกต้อง');
+      }
+      if (escalation.failThreshold !== undefined
+        && (!Number.isInteger(escalation.failThreshold) || escalation.failThreshold < 1 || escalation.failThreshold > 10)) {
+        throw new Error('จำนวนรอบก่อนยกระดับต้องเป็นจำนวนเต็ม 1..10');
+      }
+      if (escalation.strategy !== undefined && escalation.strategy !== 'increase_effort' && escalation.strategy !== 'fallback_list') {
+        throw new Error('กลยุทธ์การยกระดับไม่ถูกต้อง');
+      }
+      if (escalation.maxEffort !== undefined && typeof escalation.maxEffort !== 'string') {
+        throw new Error('ค่า effort สูงสุดไม่ถูกต้อง');
+      }
+      if (escalation.returnToDesignOnFailure !== undefined && typeof escalation.returnToDesignOnFailure !== 'boolean') {
+        throw new Error('ค่าส่งกลับแก้แบบเมื่อยกระดับไม่สำเร็จไม่ถูกต้อง');
+      }
+      if (escalation.escalationWorkers !== undefined) {
+        assertChoiceList(escalation.escalationWorkers, `escalation.escalationWorkers ของแผนก ${key}`);
+      }
+    }
+
+    if (dept.swarm !== undefined) {
+      const swarm = dept.swarm;
+      if (!isObject(swarm)) throw new Error(`ข้อมูล Swarm ของแผนก ${key} ไม่ถูกต้อง`);
+      if (swarm.enabled !== undefined && typeof swarm.enabled !== 'boolean') throw new Error('ค่าเปิด/ปิด Swarm ไม่ถูกต้อง');
+      if (swarm.maxWorkers !== undefined
+        && (!Number.isInteger(swarm.maxWorkers) || swarm.maxWorkers < SWARM_MIN || swarm.maxWorkers > SWARM_MAX)) {
+        throw new Error('จำนวน worker ของ Swarm ต้องเป็นจำนวนเต็ม 2..5');
+      }
+      if (swarm.reviewerRatio !== undefined && swarm.reviewerRatio !== '1:1') {
+        throw new Error('สัดส่วนคนตรวจต้องเป็น 1:1');
+      }
+      if (swarm.quotaGuardMinRemainingPercent !== undefined
+        && (!Number.isInteger(swarm.quotaGuardMinRemainingPercent)
+          || swarm.quotaGuardMinRemainingPercent < 0
+          || swarm.quotaGuardMinRemainingPercent > 90)) {
+        throw new Error('เกณฑ์กันโควตาต้องเป็นจำนวนเต็ม 0..90');
+      }
+    }
+
+    if (dept.autoPick !== undefined) {
+      if (!isObject(dept.autoPick)) throw new Error(`ข้อมูล Auto-pick ของแผนก ${key} ไม่ถูกต้อง`);
+      if (dept.autoPick.enabled !== undefined && typeof dept.autoPick.enabled !== 'boolean') {
+        throw new Error(`ค่า Auto-pick ของแผนก ${key} ไม่ถูกต้อง`);
+      }
+    }
+    if (dept.blocked !== undefined && !Array.isArray(dept.blocked)) {
+      throw new Error(`รายการห้ามใช้ของแผนก ${key} ไม่ถูกต้อง`);
+    }
+  }
+}
+
 /** ตรวจ Schema v2 + กฎ 11 ตัว/ห้ามซ้ำ + ขอบเขต escalation/swarm/quotaGuard */
 export function validateProfile(profile: Profile): void {
+  validateProfileInput(profile);
   if (!isObject(profile)) throw new Error('ข้อมูลโปรไฟล์ไม่ถูกต้อง');
   if (profile.schemaVersion !== 2) throw new Error('โปรไฟล์ต้องเป็น schemaVersion 2');
   if (typeof profile.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(profile.id)) throw new Error('รหัสโปรไฟล์ไม่ถูกต้อง');
