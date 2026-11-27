@@ -369,6 +369,9 @@ test('scrypt ทำงานแบบ async และบังคับควา
   assert.notEqual(record.hash, 'password-16chars');
   assert.equal(await verifyPasswordAsync('password-16chars', record.hash, record.salt), true);
   assert.equal(await verifyPasswordAsync('wrong-password', record.hash, record.salt), false);
+  // ตรวจความยาวก่อน scrypt เสมอ: รหัส 7/129 ตัวต้องไม่ถูกตรวจแบบหลุด bounds
+  assert.equal(await verifyPasswordAsync('1234567', record.hash, record.salt), false);
+  assert.equal(await verifyPasswordAsync('x'.repeat(129), record.hash, record.salt), false);
   await assert.rejects(hashPasswordAsync('1234567'), /8\.\.128/);
   await assert.rejects(hashPasswordAsync('x'.repeat(129)), /8\.\.128/);
 });
@@ -468,6 +471,179 @@ test('รหัสจับคู่ใหม่แทนรหัสเก่�
 
   assert.equal(store.revokeAllPairedDevices(), 1);
   assert.deepEqual(store.listPairedDevices(), []);
+});
+
+// R1-#1: credential ที่เสียต้อง fail-closed ไม่ใช่ "ยังไม่ตั้งรหัสผ่าน"
+test('settings ที่มี credential คู่ไม่ครบหรือรูปแบบผิดต้องเป็น SettingsCorruptError', async () => {
+  const cases = [
+    { passwordHash: 'aa'.repeat(64) },
+    { passwordSalt: 'bb'.repeat(16) },
+    { passwordHash: 'a'.repeat(129), passwordSalt: 'bb'.repeat(16) },
+    { passwordHash: 'aa'.repeat(64), passwordSalt: 'not-hex' },
+    { passwordHash: '', passwordSalt: 'bb'.repeat(16) },
+    { passwordHash: null, passwordSalt: null },
+  ];
+  for (const credentials of cases) {
+    const dir = await tempDir();
+    await writeFile(path.join(dir, 'settings.json'), JSON.stringify({ ...migrateSettings({}), ...credentials }));
+    const store = new Store(dir);
+    await assert.rejects(store.init(), SettingsCorruptError);
+    assert.equal(store.hasCorruptSettings(), true);
+    const probe = new Store(dir);
+    await assert.rejects(probe.getSettings(), SettingsCorruptError);
+    assert.equal(probe.hasCorruptSettings(), true);
+  }
+  // pure migration ต้องไม่กลืน credential ที่ผิดเช่นกัน
+  assert.throws(() => migrateSettings({ passwordHash: 'aa'.repeat(64) }), SettingsCorruptError);
+});
+
+test('อ่าน settings ไม่ได้ต้องตั้ง hasCorruptSettings และไม่คืนค่าเริ่มต้น', async () => {
+  const dir = await tempDir();
+  const store = new Store(dir);
+  await store.init();
+  const original = fs.promises.readFile;
+  (fs.promises as any).readFile = async (file: unknown, ...args: any[]) => {
+    if (String(file).endsWith('settings.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return (original as any)(file, ...args);
+  };
+  try {
+    await assert.rejects(store.getSettings(), SettingsCorruptError);
+    assert.equal(store.hasCorruptSettings(), true);
+  } finally {
+    (fs.promises as any).readFile = original;
+  }
+});
+
+// R1-#2: canonicalize spelling ก่อนจำแนกชนิด path (leading space UNC/device ต้องไม่แตะ filesystem)
+test('path ที่มีช่องว่างนำหน้าถูกปฏิเสธก่อนเรียก realpath', async () => {
+  const root = await tempDir();
+  const original = fs.realpathSync;
+  let lookups = 0;
+  (fs as any).realpathSync = (...args: any[]) => {
+    lookups += 1;
+    return (original as any)(...args);
+  };
+  try {
+    assert.throws(() => validateAllowedReadPath('  \\\\fileserver\\share\\a.json', [root]), /UNC|เครือข่าย/);
+    assert.throws(() => validateAllowedReadPath(' \\\\?\\C:\\a.json', [root]), /UNC|เครือข่าย|device/);
+    assert.throws(() => validateAllowedReadPath('\t//fileserver/share/a.json', [root]), /UNC|เครือข่าย/);
+    assert.equal(lookups, 0, 'ต้องไม่มีการเรียก realpath ก่อนปฏิเสธ');
+  } finally {
+    (fs as any).realpathSync = original;
+  }
+});
+
+// R1-#3: backup ล้มเหลวต้อง abort ก่อน migrate (ไม่เขียนทับข้อมูลเดิม)
+test('ถ้าสำรองก่อน migrate ไม่ได้ ต้องไม่เขียน settings ทับ', async () => {
+  const dir = await tempDir();
+  await mkdir(path.join(dir, 'profiles'), { recursive: true });
+  const v1 = { schemaVersion: 1, optionsPath: path.join(dir, 'options.json'), coordinatorProvider: 'claude' };
+  await writeFile(path.join(dir, 'settings.json'), JSON.stringify(v1));
+  // ขวางการสร้างโฟลเดอร์ backups ด้วยไฟล์ชื่อเดียวกัน
+  await writeFile(path.join(dir, 'backups'), 'not a directory');
+  const store = new Store(dir);
+  await assert.rejects(store.init());
+  const after = JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8'));
+  assert.equal(after.schemaVersion, 1);
+  assert.equal(after.remoteAccess, undefined);
+});
+
+// R1-#4: สร้าง session พร้อมกันหลายตัวต้องสำเร็จทั้งหมดและตรวจได้ทุก token
+test('สร้าง session พร้อมกัน 8 ตัวต้องไม่สูญหาย', async () => {
+  const { dir, store } = await newStore();
+  const created = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+    store.createSession(true, 'web', `session-${index}`)));
+  assert.equal(created.length, 8);
+  const fresh = new Store(dir);
+  await fresh.init();
+  for (const session of created) {
+    assert.equal(await fresh.verifySession(session.token), true);
+  }
+  const saved = JSON.parse(await readFile(path.join(dir, 'sessions.json'), 'utf8'));
+  assert.equal(saved.sessions.length, 8);
+});
+
+// R1-#5: ค่าเกินขอบเขตที่ระบุชัดเจนต้องถูกปฏิเสธก่อน migrate/default (แม้ payload ขาดฟิลด์อื่น)
+test('saveProfile/setActive/importBackup ปฏิเสธค่าเกินขอบเขตก่อนเติม default', async () => {
+  const { store } = await newStore();
+  const invalidWorkerCount = () => {
+    const profile = baseProfile(0, 'strict-swarm');
+    profile.departments.dev.swarm.maxWorkers = 6;
+    delete (profile.departments.dev as any).autoPick;
+    return profile;
+  };
+  await assert.rejects(store.saveProfile(invalidWorkerCount()), /2\.\.5/);
+  await assert.rejects(store.setActive(invalidWorkerCount()), /2\.\.5/);
+  await assert.rejects(store.importBackup({ schemaVersion: 2, profiles: [invalidWorkerCount()] }), /2\.\.5/);
+
+  const invalidGuard = () => {
+    const profile = baseProfile(1, 'strict-guard');
+    profile.departments.dev.swarm.quotaGuardMinRemainingPercent = 91;
+    delete (profile.departments.dev as any).autoPick;
+    return profile;
+  };
+  await assert.rejects(store.saveProfile(invalidGuard()), /0\.\.90/);
+
+  const invalidThreshold = () => {
+    const profile = baseProfile(2, 'strict-threshold');
+    profile.departments.dev.escalation.failThreshold = 11;
+    delete (profile.departments.dev as any).autoPick;
+    return profile;
+  };
+  await assert.rejects(store.saveProfile(invalidThreshold()), /1\.\.10/);
+  assert.equal((await store.listProfiles()).length, 0);
+});
+
+// R1-#7: resync จาก settings/profile ต้องไม่ทำ label/botName ของ active หาย
+test('saveSettings และ saveProfile คง metadata แผนกใน active-profile', async () => {
+  const { dir, store } = await newStore();
+  const profile = baseProfile(0, 'metadata');
+  await store.setActive(profile, {
+    departments: [{ key: 'dev', label: 'แผนกพัฒนา', botId: null, botName: 'Tuesday' }],
+  });
+
+  await store.saveSettings({ coordinatorProvider: 'codex' });
+  let active = JSON.parse(await readFile(path.join(dir, 'active-profile.json'), 'utf8'));
+  assert.equal(active.departments.dev.botName, 'Tuesday');
+  assert.equal(active.departments.dev.label, 'แผนกพัฒนา');
+  assert.equal(active.coordinatorProvider, 'codex');
+
+  await store.saveProfile({ ...profile, name: 'metadata-2' });
+  active = JSON.parse(await readFile(path.join(dir, 'active-profile.json'), 'utf8'));
+  assert.equal(active.name, 'metadata-2');
+  assert.equal(active.departments.dev.botName, 'Tuesday');
+  assert.equal(active.departments.dev.label, 'แผนกพัฒนา');
+});
+
+// R1-#8: ตัวเลือก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย" และการคงเซสชันผู้เรียก
+test('changePassword คงเซสชันผู้เรียก และเพิกถอนอุปกรณ์ตามตัวเลือก', async () => {
+  const { store } = await newStore();
+  await store.setupPasswordAtomic('old-password-1');
+  const caller = await store.createSession(true, 'web', 'caller');
+  const other = await store.createSession(true, 'web', 'other');
+
+  const pairing = store.createPairingCode(1_000);
+  const redeemed = store.redeemPairingCodeAtomic(pairing.code, 'มือถือ', 'Android · Chrome', 1_000);
+  assert.equal(redeemed.ok, true);
+  const phoneToken = redeemed.ok ? redeemed.token : '';
+
+  assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+    keepSessionToken: caller.token,
+  }), true);
+  assert.equal(await store.verifySession(caller.token), true);
+  assert.equal(await store.verifySession(other.token), false);
+  assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'ไม่ติ๊ก = มือถือที่จับคู่ยังใช้ได้');
+
+  assert.equal(await store.changePassword('new-password-2', 'new-password-3', {
+    keepSessionToken: caller.token,
+    revokeDevices: true,
+  }), true);
+  assert.equal(await store.verifySession(caller.token), true);
+  assert.equal(store.verifyDeviceToken(phoneToken), null, 'ติ๊ก = เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด');
 });
 
 test('migrateSettings/migrateProfile เป็น pure function และเติมค่าเริ่มต้นที่ปลอดภัย', () => {

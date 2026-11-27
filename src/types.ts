@@ -203,6 +203,16 @@ export interface SessionRecord {
   label: string;
 }
 
+/**
+ * ตัวเลือกตอนเปลี่ยนรหัสผ่าน (คำตัดสินเจ้าของ 28 พ.ย.):
+ * - `keepSessionToken`: รักษาเซสชันของผู้เรียกไว้ (ล้างเฉพาะเซสชันรหัสผ่านอื่น)
+ * - `revokeDevices`: ติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย" → เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด
+ */
+export interface ChangePasswordOptions {
+  keepSessionToken?: string;
+  revokeDevices?: boolean;
+}
+
 export interface SessionsFile {
   schemaVersion: 1;
   sessions: SessionRecord[];

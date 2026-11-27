@@ -28,6 +28,7 @@ import {
   type Settings,
   type OptionsPayload,
   type WarningItem,
+  type ChangePasswordOptions,
 } from './types';
 import {
   defaultProfile as buildDefaultProfile,
@@ -36,6 +37,7 @@ import {
   migrateProfile,
   migrateSettings,
   defaultSettings,
+  validateStoredCredentials,
 } from './migration';
 import {
   evaluateWarnings,
@@ -44,6 +46,7 @@ import {
   sanitizeOptionsPayload,
   validateAllowedReadPath,
   validateProfile,
+  validateProfileInput,
 } from './policy';
 
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -87,6 +90,8 @@ export async function hashPasswordAsync(password: string, saltHex?: string): Pro
 
 export async function verifyPasswordAsync(password: string, hashHex: string, saltHex: string): Promise<boolean> {
   if (typeof password !== 'string' || typeof hashHex !== 'string' || typeof saltHex !== 'string') return false;
+  // ตรวจขอบเขตรหัสผ่านก่อนเรียก scrypt ทุกครั้ง (architecture §1.1.1 ข้อ 4)
+  if (password.length < PASSWORD_MIN_LEN || password.length > PASSWORD_MAX_LEN) return false;
   if (!/^[a-f0-9]{128}$/i.test(hashHex) || !/^[a-f0-9]{32}$/i.test(saltHex)) return false;
   const derived = await scryptAsync(password, saltHex, 64);
   const expected = Buffer.from(hashHex, 'hex');
@@ -196,6 +201,7 @@ export class Store {
   readonly root: string;
   private settingsCorrupt = false;
   private setupQueue: Promise<unknown> = Promise.resolve();
+  private sessionQueue: Promise<unknown> = Promise.resolve();
   private pendingPairing: { codeHash: Buffer; expiresAt: number } | null = null;
 
   constructor(root: string = defaultDataDir()) {
@@ -239,6 +245,14 @@ export class Store {
       this.settingsCorrupt = true;
       throw new SettingsCorruptError();
     }
+    if (settingsExists) {
+      try {
+        validateStoredCredentials(rawSettings);
+      } catch {
+        this.settingsCorrupt = true;
+        throw new SettingsCorruptError();
+      }
+    }
 
     const profileNames = (await fsp.readdir(this.file('profiles')).catch(() => [] as string[]))
       .filter((name) => name.toLowerCase().endsWith('.json'));
@@ -266,14 +280,15 @@ export class Store {
     if (settingsNeedsMigration || profilesNeedMigration.length || activeNeedsMigration) {
       const backupDir = this.file('backups', `pre-v2-${timestampSlug(new Date())}`);
       await fsp.mkdir(path.join(backupDir, 'profiles'), { recursive: true });
-      if (settingsExists) await fsp.copyFile(settingsFile, path.join(backupDir, 'settings.json')).catch(() => undefined);
-      try {
-        await fsp.copyFile(activeFile, path.join(backupDir, 'active-profile.json'));
-      } catch {
-        // ไม่มี active-profile.json ก็ไม่เป็นไร
+      // สำรองทุกไฟล์ที่จะถูกเขียนทับ — ถ้าสำเนาล้มเหลวต้อง abort ก่อนแตะข้อมูลเดิม
+      if (settingsNeedsMigration) {
+        await fsp.copyFile(settingsFile, path.join(backupDir, 'settings.json'));
       }
-      for (const entry of profileEntries) {
-        await fsp.copyFile(this.file('profiles', entry.name), path.join(backupDir, 'profiles', entry.name)).catch(() => undefined);
+      for (const entry of profilesNeedMigration) {
+        await fsp.copyFile(this.file('profiles', entry.name), path.join(backupDir, 'profiles', entry.name));
+      }
+      if (activeNeedsMigration) {
+        await fsp.copyFile(activeFile, path.join(backupDir, 'active-profile.json'));
       }
     }
 
@@ -296,6 +311,7 @@ export class Store {
   async getSettings(): Promise<Settings> {
     const text = await fsp.readFile(this.file('settings.json'), 'utf8').catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return null;
+      this.settingsCorrupt = true;
       throw new SettingsCorruptError();
     });
     if (text === null) return defaultSettings();
@@ -307,6 +323,12 @@ export class Store {
       throw new SettingsCorruptError();
     }
     if (!isObject(parsed)) {
+      this.settingsCorrupt = true;
+      throw new SettingsCorruptError();
+    }
+    try {
+      validateStoredCredentials(parsed);
+    } catch {
       this.settingsCorrupt = true;
       throw new SettingsCorruptError();
     }
@@ -363,6 +385,7 @@ export class Store {
       let current: Settings;
       const text = await fsp.readFile(settingsFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') return null;
+        this.settingsCorrupt = true;
         throw new SettingsCorruptError();
       });
       if (text === null) {
@@ -375,6 +398,7 @@ export class Store {
           throw new SettingsCorruptError();
         }
         if (!isObject(parsed)) throw new SettingsCorruptError();
+        validateStoredCredentials(parsed);
         current = migrateSettings(parsed);
       }
       if (current.passwordHash) throw new SetupConflictError();
@@ -388,15 +412,23 @@ export class Store {
     }
   }
 
-  async changePassword(currentPassword: string, newPassword: string): Promise<boolean> {
+  /**
+   * เปลี่ยนรหัสผ่าน: async scrypt + ล้างเซสชันรหัสผ่านอื่น (คงเซสชันผู้เรียกถ้าระบุ)
+   * และเพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดเมื่อ `revokeDevices` (ติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
+   */
+  async changePassword(
+    currentPassword: string,
+    newPassword: string,
+    options: ChangePasswordOptions = {},
+  ): Promise<boolean> {
     const settings = await this.getSettings();
     if (!settings.passwordHash || !settings.passwordSalt) return false;
     if (!(await verifyPasswordAsync(currentPassword, settings.passwordHash, settings.passwordSalt))) return false;
     assertPasswordLength(newPassword);
     const { hash, salt } = await hashPasswordAsync(newPassword);
     await this.saveSettings({ passwordHash: hash, passwordSalt: salt });
-    // เปลี่ยนรหัสผ่าน = ล้างเฉพาะเซสชันรหัสผ่าน (อุปกรณ์ที่จับคู่ไว้ยังทำงานต่อ)
-    await this.revokeAllSessions();
+    await this.revokeAllSessionsExcept(options.keepSessionToken);
+    if (options.revokeDevices) this.revokeAllPairedDevices();
     return true;
   }
 
@@ -423,9 +455,9 @@ export class Store {
 
   async saveProfile(profile: Profile): Promise<Profile> {
     // ตรวจค่าที่ส่งเข้ามาก่อน (ห้าม clobber ค่าเกินขอบเขตด้วย default) แล้วค่อย migrate/normalize
-    const candidate = isV2Profile(profile) ? profile : migrateProfile(profile);
-    validateProfile(candidate);
-    const clean = migrateProfile({ ...candidate, savedAt: new Date().toISOString() });
+    validateProfileInput(profile);
+    const clean = migrateProfile({ ...profile, savedAt: new Date().toISOString() });
+    validateProfile(clean);
     const filename = profileFileName(clean);
     const files = await fsp.readdir(this.file('profiles')).catch(() => [] as string[]);
     for (const name of files.filter((entry) => entry.toLowerCase().endsWith('.json'))) {
@@ -449,8 +481,10 @@ export class Store {
         // ข้ามไฟล์ที่อ่านไม่ได้
       }
     }
-    const active = await this.activeProfile();
-    if (active?.id === clean.id) await this.setActive(clean);
+    const activeRaw = await this.readActiveRaw();
+    if (isObject(activeRaw) && activeRaw.id === clean.id) {
+      await this.setActive(clean, this.activeMetadata(activeRaw));
+    }
     return clean;
   }
 
@@ -469,17 +503,50 @@ export class Store {
     if (active?.id === id) await fsp.rm(this.file('active-profile.json'), { force: true });
   }
 
-  async activeProfile(): Promise<ActiveProfile | null> {
+  private async readActiveRaw(): Promise<unknown | null> {
     try {
-      const raw = JSON.parse(await fsp.readFile(this.file('active-profile.json'), 'utf8'));
-      return isV2ActiveProfile(raw) ? raw as ActiveProfile : null;
+      return JSON.parse(await fsp.readFile(this.file('active-profile.json'), 'utf8'));
     } catch {
       return null;
     }
   }
 
+  /** กู้ metadata แผนก (label/botName/sources) จาก active-profile.json เดิม เพื่อไม่ให้ resync ทำข้อมูลหาย */
+  private activeMetadata(raw: unknown): ActiveProfileMeta {
+    const meta: ActiveProfileMeta = {};
+    if (!isObject(raw)) return meta;
+    if (isObject(raw.departments)) {
+      const departments: DepartmentMeta[] = [];
+      for (const [key, value] of Object.entries(raw.departments)) {
+        if (!isObject(value)) continue;
+        departments.push({
+          key,
+          label: typeof value.label === 'string' ? value.label : key,
+          botId: null,
+          botName: typeof value.botName === 'string' ? value.botName : null,
+        });
+      }
+      meta.departments = departments;
+    }
+    if (isObject(raw.sources)) {
+      meta.sources = {
+        optionsPath: typeof raw.sources.optionsPath === 'string' ? raw.sources.optionsPath : undefined,
+        sundayLatestReadingPath: typeof raw.sources.sundayLatestReadingPath === 'string'
+          ? raw.sources.sundayLatestReadingPath
+          : undefined,
+      };
+    }
+    return meta;
+  }
+
+  async activeProfile(): Promise<ActiveProfile | null> {
+    const raw = await this.readActiveRaw();
+    return isV2ActiveProfile(raw) ? raw as ActiveProfile : null;
+  }
+
   /** เขียน active-profile.json แบบ atomic พร้อม resolvedSlug / effectiveStrategy */
   async setActive(profile: Profile, meta: ActiveProfileMeta = {}): Promise<ActiveProfile> {
+    validateProfileInput(profile);
     const clean = migrateProfile(profile);
     validateProfile(clean);
     const settings = await this.getSettings();
@@ -543,9 +610,10 @@ export class Store {
 
   private async syncActiveProfileBestEffort(): Promise<void> {
     try {
-      const raw = JSON.parse(await fsp.readFile(this.file('active-profile.json'), 'utf8'));
+      const raw = await this.readActiveRaw();
+      if (!isObject(raw)) return;
       const profile = migrateProfile(raw);
-      if (profile.id) await this.setActive(profile);
+      if (profile.id) await this.setActive(profile, this.activeMetadata(raw));
     } catch {
       // ไม่มี active-profile.json หรือไฟล์เสีย — ไม่ต้องซิงก์
     }
@@ -573,6 +641,13 @@ export class Store {
     await this.atomicWrite(this.file('sessions.json'), JSON.stringify(file, null, 2));
   }
 
+  /** Serialize การอ่าน-แก้-เขียน sessions.json ทั้งหมดกัน token ของ login ที่สำเร็จหายจาก race */
+  private serializeSessionMutation<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.sessionQueue.then(() => task(), () => task());
+    this.sessionQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /** สร้างเซสชันรหัสผ่านสำรอง — เก็บเฉพาะ SHA-256(token) ลง sessions.json */
   async createSession(
     rememberMe: boolean,
@@ -580,66 +655,81 @@ export class Store {
     label = '',
     nowMs: number = Date.now(),
   ): Promise<{ token: string; expiresAt: string; expiresAtMs: number }> {
-    const token = randomBytes(32).toString('base64url');
-    const expiresAtMs = nowMs + (rememberMe ? SESSION_REMEMBER_MS : SESSION_WEB_MS);
-    const file = await this.readSessions();
-    const tokenHash = sha256Hex(token);
-    file.sessions = file.sessions.filter((session) => session.expiresAt > nowMs);
-    file.sessions.push({
-      tokenHash,
-      createdAt: nowMs,
-      expiresAt: expiresAtMs,
-      rememberMe: Boolean(rememberMe),
-      clientType: String(clientType || 'web').slice(0, 40),
-      label: String(label || '').slice(0, 80),
+    return this.serializeSessionMutation(async () => {
+      const token = randomBytes(32).toString('base64url');
+      const expiresAtMs = nowMs + (rememberMe ? SESSION_REMEMBER_MS : SESSION_WEB_MS);
+      const file = await this.readSessions();
+      const tokenHash = sha256Hex(token);
+      file.sessions = file.sessions.filter((session) => session.expiresAt > nowMs);
+      file.sessions.push({
+        tokenHash,
+        createdAt: nowMs,
+        expiresAt: expiresAtMs,
+        rememberMe: Boolean(rememberMe),
+        clientType: String(clientType || 'web').slice(0, 40),
+        label: String(label || '').slice(0, 80),
+      });
+      await this.writeSessions(file);
+      return { token, expiresAt: new Date(expiresAtMs).toISOString(), expiresAtMs };
     });
-    await this.writeSessions(file);
-    return { token, expiresAt: new Date(expiresAtMs).toISOString(), expiresAtMs };
   }
 
   async verifySession(rawToken: string, nowMs: number = Date.now()): Promise<boolean> {
     if (typeof rawToken !== 'string' || !rawToken) return false;
-    const file = await this.readSessions();
-    const actual = Buffer.from(sha256Hex(rawToken), 'hex');
-    let matched = false;
-    let pruned = false;
-    const kept: SessionRecord[] = [];
-    for (const session of file.sessions) {
-      let equal = false;
-      try {
-        const expected = Buffer.from(session.tokenHash, 'hex');
-        equal = expected.length === actual.length && timingSafeEqual(actual, expected);
-      } catch {
-        equal = false;
+    return this.serializeSessionMutation(async () => {
+      const file = await this.readSessions();
+      const actual = Buffer.from(sha256Hex(rawToken), 'hex');
+      let matched = false;
+      let pruned = false;
+      const kept: SessionRecord[] = [];
+      for (const session of file.sessions) {
+        let equal = false;
+        try {
+          const expected = Buffer.from(session.tokenHash, 'hex');
+          equal = expected.length === actual.length && timingSafeEqual(actual, expected);
+        } catch {
+          equal = false;
+        }
+        if (session.expiresAt <= nowMs) {
+          pruned = true;
+          if (equal) matched = false;
+          continue;
+        }
+        if (equal) matched = true;
+        kept.push(session);
       }
-      if (session.expiresAt <= nowMs) {
-        pruned = true;
-        if (equal) matched = false;
-        continue;
-      }
-      if (equal) matched = true;
-      kept.push(session);
-    }
-    if (pruned) await this.writeSessions({ schemaVersion: 1, sessions: kept });
-    return matched;
+      if (pruned) await this.writeSessions({ schemaVersion: 1, sessions: kept });
+      return matched;
+    });
   }
 
   async revokeSession(rawToken: string): Promise<boolean> {
     if (typeof rawToken !== 'string' || !rawToken) return false;
-    const file = await this.readSessions();
-    const hash = sha256Hex(rawToken);
-    const before = file.sessions.length;
-    file.sessions = file.sessions.filter((session) => session.tokenHash !== hash);
-    if (file.sessions.length === before) return false;
-    await this.writeSessions(file);
-    return true;
+    return this.serializeSessionMutation(async () => {
+      const file = await this.readSessions();
+      const hash = sha256Hex(rawToken);
+      const before = file.sessions.length;
+      file.sessions = file.sessions.filter((session) => session.tokenHash !== hash);
+      if (file.sessions.length === before) return false;
+      await this.writeSessions(file);
+      return true;
+    });
+  }
+
+  /** ล้างเซสชันรหัสผ่านทั้งหมด ยกเว้น token ของผู้เรียก (ถ้าให้มา) */
+  async revokeAllSessionsExcept(rawToken?: string): Promise<number> {
+    return this.serializeSessionMutation(async () => {
+      const file = await this.readSessions();
+      const keepHash = typeof rawToken === 'string' && rawToken ? sha256Hex(rawToken) : null;
+      const kept = keepHash ? file.sessions.filter((session) => session.tokenHash === keepHash) : [];
+      const removed = file.sessions.length - kept.length;
+      if (removed > 0) await this.writeSessions({ schemaVersion: 1, sessions: kept });
+      return removed;
+    });
   }
 
   async revokeAllSessions(): Promise<number> {
-    const file = await this.readSessions();
-    const count = file.sessions.length;
-    if (count) await this.writeSessions({ schemaVersion: 1, sessions: [] });
-    return count;
+    return this.revokeAllSessionsExcept();
   }
 
   private readDevices(): DevicesFile {
@@ -809,6 +899,7 @@ export class Store {
     }
     if (Array.isArray(payload.profiles)) {
       for (const raw of payload.profiles) {
+        validateProfileInput(raw);
         const profile = migrateProfile(raw);
         validateProfile(profile);
         await this.atomicWrite(this.file('profiles', profileFileName(profile)), JSON.stringify(profile, null, 2));
