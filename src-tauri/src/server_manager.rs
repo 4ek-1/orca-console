@@ -44,28 +44,9 @@ pub fn parse_node_major(version: &str) -> Option<u32> {
 }
 
 fn candidate_node_paths() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    // 1) ใช้ node จาก PATH ก่อน (วิธีมาตรฐาน)
-    candidates.push(PathBuf::from("node"));
-
-    // 2) ตำแหน่งติดตั้งมาตรฐานของ Node.js บน Windows (อิงตัวแปรระบบ ไม่ใช่ path เครื่องจริง)
-    if let Some(program_files) = env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(program_files).join("nodejs").join("node.exe"));
-    }
-    if let Some(program_files_x86) = env::var_os("ProgramFiles(x86)") {
-        candidates.push(PathBuf::from(program_files_x86).join("nodejs").join("node.exe"));
-    }
-    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(local_app_data)
-                .join("Programs")
-                .join("nodejs")
-                .join("node.exe"),
-        );
-    }
-
-    candidates
+    // ตรวจจาก PATH เท่านั้น เพื่อให้พฤติกรรมตรงตามเกณฑ์ตรวจรับ H5-2
+    // (เครื่องที่ไม่มี Node.js หรือถอด Node ออกจาก PATH ต้องเห็น Dialog ภาษาไทยเสมอ)
+    vec![PathBuf::from("node")]
 }
 
 fn query_node_version(program: &Path) -> Option<String> {
