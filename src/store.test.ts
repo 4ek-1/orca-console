@@ -1,0 +1,491 @@
+import { afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  Store,
+  defaultProfile,
+  hashPasswordAsync,
+  normalizePairingCode,
+  sha256Hex,
+  verifyPasswordAsync,
+} from './store';
+import { evaluateWarnings, validateAllowedReadPath, validateProfile } from './policy';
+import { migrateProfile, migrateSettings } from './migration';
+import {
+  PAIRING_CODE_TTL_MS,
+  SESSION_REMEMBER_MS,
+  SettingsCorruptError,
+  SetupConflictError,
+  type Choice,
+  type Profile,
+  type Settings,
+} from './types';
+
+const dirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orca-w1-'));
+  dirs.push(dir);
+  return dir;
+}
+
+async function newStore(): Promise<{ dir: string; store: Store }> {
+  const dir = await tempDir();
+  const store = new Store(dir);
+  await store.init();
+  return { dir, store };
+}
+
+const IDS = [
+  '11111111-1111-4111-8111-111111111111',
+  '22222222-2222-4222-8222-222222222222',
+  '33333333-3333-4333-8333-333333333333',
+  '44444444-4444-4444-8444-444444444444',
+];
+
+const CLAUDE: Choice = { provider: 'claude', agent: 'claude', model: 'opus', effort: 'high' };
+
+function choice(model: string, provider = 'claude', agent = 'claude'): Choice {
+  return { provider, agent, model, effort: 'high' };
+}
+
+function baseProfile(index = 0, name = 'ทดสอบ'): Profile {
+  const profile = defaultProfile(name, ['dev']);
+  profile.id = IDS[index % IDS.length];
+  return profile;
+}
+
+const OPTIONS = {
+  optionsByProvider: {
+    claude: { label: 'Claude', agentIds: ['claude'], models: [{ id: 'opus', efforts: ['high'] }] },
+    codex: { label: 'Codex', agentIds: ['codex'], models: [{ id: 'gpt', efforts: ['low'], slugPattern: 'gpt-{effort}' }] },
+  },
+  departments: {
+    dev: { label: 'แผนกพัฒนา', bot: 'Tuesday', selected: { agent: 'claude', model: 'opus', effort: 'high' }, notes: '' },
+  },
+};
+
+// H1-1: migration v1→v2 + backups/pre-v2-* ก่อนเขียนทับ และไม่เสียข้อมูลเดิม
+test('migration v1→v2 สำรองข้อมูลและเติมฟิลด์ความปลอดภัยครบ', async () => {
+  const dir = await tempDir();
+  await mkdir(path.join(dir, 'profiles'), { recursive: true });
+  const v1Settings = {
+    schemaVersion: 1,
+    optionsPath: path.join(dir, 'options.json'),
+    coordinatorProvider: 'claude',
+    passwordHash: 'aa'.repeat(64),
+    passwordSalt: 'bb'.repeat(16),
+    server: { port: 3100, tailscaleUrl: 'https://demo-node.tailnet.invalid' },
+    desktop: { autoStart: false, minimizeToTray: true, autoCheckUpdates: false },
+    globalBlocked: [{ id: 'blk-1', provider: 'codex', model: '*', effort: 'ultra', reason: 'ห้ามใช้ ultra' }],
+  };
+  await writeFile(path.join(dir, 'settings.json'), JSON.stringify(v1Settings));
+  const v1Profile = {
+    id: IDS[0],
+    name: 'โปรไฟล์เดิม',
+    departments: {
+      dev: {
+        workers: [CLAUDE],
+        reviewersEnabled: true,
+        reviewers: [choice('opus')],
+      },
+    },
+  };
+  await writeFile(path.join(dir, 'profiles', 'legacy.json'), JSON.stringify(v1Profile));
+
+  const store = new Store(dir);
+  await store.init();
+
+  const settings = await store.getSettings();
+  assert.equal(settings.schemaVersion, 2);
+  assert.equal(settings.server.bindHost, '127.0.0.1');
+  assert.equal(settings.server.port, 3100);
+  assert.equal(settings.remoteAccess.mode, 'off');
+  assert.equal(settings.remoteAccess.preferredMode, 'tailscale-funnel');
+  assert.equal(settings.remoteAccess.tailscaleFunnel.url, 'https://demo-node.tailnet.invalid');
+  assert.ok(settings.sundayThresholdsPath.endsWith('thresholds.json'));
+  assert.ok(settings.sundayLatestReadingPath.endsWith(path.join('readings', 'latest.json')));
+  assert.equal(settings.desktop.autoStart, false);
+  assert.equal(settings.desktop.autoCheckUpdates, false);
+  assert.equal(settings.globalBlocked[0].id, 'blk-1');
+  assert.equal(settings.passwordHash, v1Settings.passwordHash);
+
+  const backups = await readdir(path.join(dir, 'backups'));
+  const backupName = backups.find((name) => name.startsWith('pre-v2-'));
+  assert.ok(backupName, 'ต้องมี backups/pre-v2-*');
+  const backupSettings = JSON.parse(await readFile(path.join(dir, 'backups', backupName, 'settings.json'), 'utf8'));
+  assert.equal(backupSettings.schemaVersion, 1, 'ไฟล์สำรองต้องเป็นของเดิมก่อน migrate');
+  const backupProfile = JSON.parse(await readFile(path.join(dir, 'backups', backupName, 'profiles', 'legacy.json'), 'utf8'));
+  assert.equal(backupProfile.schemaVersion, undefined);
+
+  const profiles = await store.listProfiles();
+  assert.equal(profiles.length, 1);
+  assert.equal(profiles[0].schemaVersion, 2);
+  assert.equal(profiles[0].departments.dev.escalation.failThreshold, 2);
+  assert.equal(profiles[0].departments.dev.escalation.enabled, true);
+  assert.equal(profiles[0].departments.dev.swarm.quotaGuardMinRemainingPercent, 30);
+  assert.equal(profiles[0].departments.dev.autoPick.enabled, false);
+  assert.deepEqual(profiles[0].departments.dev.blocked, []);
+  assert.deepEqual(profiles[0].departments.dev.workers, [CLAUDE]);
+
+  await store.init();
+  const backupsAfter = await readdir(path.join(dir, 'backups'));
+  assert.equal(backupsAfter.length, backups.length, 'init ซ้ำไม่ควรสำรองใหม่');
+});
+
+// H1-2: 11 ตัวผ่าน, 12 ตัวและตัวซ้ำปฏิเสธ (workers / reviewers / escalationWorkers)
+test('รับได้สูงสุด 11 ตัวและห้ามตัวเลือกซ้ำทุกรายการ', async () => {
+  const { store } = await newStore();
+  const eleven = Array.from({ length: 11 }, (_, index) => choice(`m${index}`));
+  const twelve = [...eleven, choice('m11')];
+
+  const ok = baseProfile(0, 'สิบเอ็ด');
+  ok.departments.dev.workers = eleven;
+  await store.saveProfile(ok);
+
+  const tooMany = baseProfile(1, 'สิบสอง');
+  tooMany.departments.dev.workers = twelve;
+  await assert.rejects(store.saveProfile(tooMany), /11 รายการ/);
+
+  const duplicateWorkers = baseProfile(2, 'ซ้ำคนทำ');
+  duplicateWorkers.departments.dev.workers = [CLAUDE, { ...CLAUDE }];
+  await assert.rejects(store.saveProfile(duplicateWorkers), /ซ้ำ/);
+
+  const duplicateReviewers = baseProfile(3, 'ซ้ำคนตรวจ');
+  duplicateReviewers.departments.dev.reviewers = [choice('opus'), choice('opus')];
+  await assert.rejects(store.saveProfile(duplicateReviewers), /ซ้ำ/);
+
+  const duplicateEscalation = baseProfile(4, 'ซ้ำยกระดับ');
+  duplicateEscalation.departments.dev.escalation.escalationWorkers = [choice('opus'), choice('opus')];
+  await assert.rejects(store.saveProfile(duplicateEscalation), /ซ้ำ/);
+});
+
+// H1-3: bounds ของ escalation / swarm / quotaGuard
+test('ตรวจขอบเขต escalation, swarm และ quota guard', async () => {
+  const { store } = await newStore();
+
+  for (const failThreshold of [0, 11]) {
+    const profile = baseProfile(0, 'ช่วงยกระดับ');
+    profile.departments.dev.escalation.failThreshold = failThreshold;
+    await assert.rejects(store.saveProfile(profile), /1\.\.10/);
+  }
+  for (const maxWorkers of [1, 6]) {
+    const profile = baseProfile(0, 'ช่วงswarm');
+    profile.departments.dev.swarm.maxWorkers = maxWorkers;
+    await assert.rejects(store.saveProfile(profile), /2\.\.5/);
+  }
+  for (const guard of [-1, 91]) {
+    const profile = baseProfile(0, 'ช่วงโควตา');
+    profile.departments.dev.swarm.quotaGuardMinRemainingPercent = guard;
+    await assert.rejects(store.saveProfile(profile), /0\.\.90/);
+  }
+  for (const guard of [0, 30]) {
+    const profile = baseProfile(0, 'โควตาผ่าน');
+    profile.departments.dev.swarm.quotaGuardMinRemainingPercent = guard;
+    await store.saveProfile(profile);
+  }
+  for (const maxWorkers of [2, 5]) {
+    const profile = baseProfile(0, 'swarm ผ่าน');
+    profile.departments.dev.swarm.maxWorkers = maxWorkers;
+    await store.saveProfile(profile);
+  }
+  assert.throws(() => validateProfile({ ...baseProfile(), name: '   ' } as Profile), /ชื่อโปรไฟล์/);
+});
+
+// H1-4: active-profile.json ครบทุกฟิลด์ที่บอทอ่าน
+test('setActive เขียน active-profile.json พร้อม resolvedSlug และ effectiveStrategy', async () => {
+  const { dir, store } = await newStore();
+  const optionsPath = path.join(dir, 'options.json');
+  await writeFile(optionsPath, JSON.stringify(OPTIONS));
+  await store.saveSettings({
+    optionsPath,
+    sundayThresholdsPath: path.join(dir, 'thresholds.json'),
+    sundayLatestReadingPath: path.join(dir, 'latest.json'),
+  });
+  const profile = baseProfile(0, 'โปรไฟล์ใช้งาน');
+  profile.departments.dev.workers = [{ provider: 'codex', agent: 'codex', model: 'gpt', effort: 'low' }];
+  profile.departments.dev.reviewersEnabled = true;
+  profile.departments.dev.reviewers = [CLAUDE];
+  profile.departments.dev.escalation.strategy = 'fallback_list';
+  profile.departments.dev.escalation.escalationWorkers = [{ provider: 'claude', agent: 'claude', model: 'opus', effort: 'high' }];
+
+  await store.setActive(profile, {
+    departments: [{ key: 'dev', label: 'แผนกพัฒนา', botId: null, botName: 'Tuesday' }],
+  });
+
+  const active = JSON.parse(await readFile(path.join(dir, 'active-profile.json'), 'utf8'));
+  assert.equal(active.schemaVersion, 2);
+  assert.equal(active.coordinatorProvider, 'claude');
+  assert.ok(Array.isArray(active.globalBlocked));
+  assert.ok(Array.isArray(active.departments.dev.blocked));
+  assert.equal(active.departments.dev.label, 'แผนกพัฒนา');
+  assert.equal(active.departments.dev.botName, 'Tuesday');
+  assert.equal(typeof active.departments.dev.workers[0].resolvedSlug, 'string');
+  assert.equal(active.departments.dev.escalation.effectiveStrategy, 'fallback_list');
+  assert.equal(active.departments.dev.swarm.reviewerRatio, '1:1');
+  assert.equal(active.departments.dev.swarm.quotaGuardMinRemainingPercent, 30);
+  assert.equal(active.departments.dev.escalation.escalationWorkers[0].resolvedSlug, 'opus-high');
+});
+
+// H1-5: session จำ 30 วันอยู่ข้ามการสร้าง Store ใหม่ และเก็บเฉพาะ hash
+test('persistent session 30 วันเก็บเฉพาะ SHA-256 และตรวจได้หลังรีสตาร์ท', async () => {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('password-1234');
+  const created = await store.createSession(true, 'mobile-web', 'มือถือ');
+  const age = created.expiresAtMs - Date.now();
+  assert.ok(Math.abs(age - SESSION_REMEMBER_MS) < 60_000, 'อายุควรใกล้ 30 วัน');
+
+  const fresh = new Store(dir);
+  await fresh.init();
+  assert.equal(await fresh.verifySession(created.token), true);
+
+  const sessions = JSON.parse(await readFile(path.join(dir, 'sessions.json'), 'utf8'));
+  assert.equal(sessions.schemaVersion, 1);
+  assert.equal(sessions.sessions.length, 1);
+  assert.match(sessions.sessions[0].tokenHash, /^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(sessions).includes(created.token), false, 'ห้ามเก็บ raw token');
+  assert.equal(await fresh.verifySession('not-a-real-token'), false);
+  assert.equal(await fresh.revokeSession(created.token), true);
+  assert.equal(await fresh.verifySession(created.token), false);
+});
+
+// H1-6: คำเตือน 5 กรณี แต่ saveProfile ยังผ่าน
+test('evaluateWarnings ครบ 5 กรณี และ saveProfile ไม่บล็อกจากคำเตือน', async () => {
+  const { store } = await newStore();
+  const settings = await store.getSettings();
+  settings.globalBlocked = [{ id: 'blk', provider: 'codex', model: 'gone', effort: '*', reason: 'ห้ามใช้' }];
+
+  const profile = baseProfile(0, 'คำเตือน');
+  profile.departments = {
+    dev: {
+      ...profile.departments.dev,
+      workers: [CLAUDE],
+      reviewersEnabled: true,
+      reviewers: [CLAUDE],
+    },
+    qa: {
+      ...migrateProfile(baseProfile()).departments.dev,
+      workers: [{ provider: 'codex', agent: 'codex', model: 'gone', effort: 'low' }],
+    },
+    ops: {
+      ...migrateProfile(baseProfile()).departments.dev,
+      swarm: { enabled: true, maxWorkers: 3, reviewerRatio: '1:1', quotaGuardMinRemainingPercent: 30 },
+      reviewersEnabled: false,
+    },
+  };
+
+  const warnings = evaluateWarnings(profile, settings, OPTIONS);
+  const codes = new Set(warnings.map((warning) => warning.code));
+  assert.ok(codes.has('coordinator-provider'));
+  assert.ok(codes.has('reviewer-same-provider'));
+  assert.ok(codes.has('missing-model'));
+  assert.ok(codes.has('blocked'));
+  assert.ok(codes.has('swarm-without-reviewers'));
+  assert.ok(warnings.every((warning) => typeof warning.message === 'string' && warning.message.length > 0));
+
+  await store.saveProfile(profile);
+  const unreadable = evaluateWarnings(profile, settings, null);
+  assert.equal(unreadable[0].code, 'options-unreadable');
+});
+
+// H1-7: fail-closed settings + atomic setup
+test('settings เสียหายต้อง fail-closed และ setup พร้อมกันสำเร็จเดียว', async () => {
+  const brokenDir = await tempDir();
+  const brokenFile = path.join(brokenDir, 'settings.json');
+  await writeFile(brokenFile, '{broken');
+  const broken = new Store(brokenDir);
+  await assert.rejects(broken.init(), SettingsCorruptError);
+  await assert.rejects(broken.getSettings(), SettingsCorruptError);
+  assert.equal(broken.hasCorruptSettings(), true);
+  assert.equal(await readFile(brokenFile, 'utf8'), '{broken', 'ห้ามเขียนทับ settings ที่เสีย');
+
+  const emptyDir = await tempDir();
+  const store = new Store(emptyDir);
+  await store.init();
+  const results = await Promise.allSettled([
+    store.setupPasswordAtomic('password-one'),
+    store.setupPasswordAtomic('password-two'),
+  ]);
+  const fulfilled = results.filter((result) => result.status === 'fulfilled');
+  const rejected = results.filter((result) => result.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.ok((rejected[0] as PromiseRejectedResult).reason instanceof SetupConflictError);
+  const settings = await store.getSettings();
+  assert.match(settings.passwordHash || '', /^[a-f0-9]{128}$/);
+
+  // สอง Store instance บนโฟลเดอร์เดียวกัน (จำลองสองโปรเซส) ต้องสำเร็จเดียวเช่นกัน
+  const sharedDir = await tempDir();
+  const storeA = new Store(sharedDir);
+  const storeB = new Store(sharedDir);
+  await Promise.all([storeA.init(), storeB.init()]);
+  const crossResults = await Promise.allSettled([
+    storeA.setupPasswordAtomic('password-a'),
+    storeB.setupPasswordAtomic('password-b'),
+  ]);
+  assert.equal(crossResults.filter((result) => result.status === 'fulfilled').length, 1);
+  const crossRejected = crossResults.filter((result) => result.status === 'rejected') as PromiseRejectedResult[];
+  assert.equal(crossRejected.length, 1);
+  assert.ok(crossRejected[0].reason instanceof SetupConflictError);
+});
+
+// H1-8: path guard (UNC/device/non-json/นอก root/symlink escape) + async scrypt
+test('path guard ปฏิเสธ UNC, device path, นอก root และ symlink escape', async () => {
+  const root = await tempDir();
+  const outside = await tempDir();
+  const valid = path.join(root, 'allowed.json');
+  await writeFile(valid, '{}');
+  await writeFile(path.join(outside, 'secret.json'), '{}');
+
+  assert.equal(validateAllowedReadPath(valid, [root]), fs.realpathSync(valid));
+  assert.throws(() => validateAllowedReadPath('\\\\fileserver\\share\\a.json', [root]), /UNC|เครือข่าย/);
+  assert.throws(() => validateAllowedReadPath('\\\\?\\C:\\a.json', [root]), /UNC|เครือข่าย|device/);
+  assert.throws(() => validateAllowedReadPath(path.join(root, 'a.txt'), [root]), /\.json/);
+  assert.throws(() => validateAllowedReadPath(path.join(root, 'a\0.json'), [root]), /ไม่ถูกต้อง/);
+  assert.throws(() => validateAllowedReadPath(path.join(outside, 'secret.json'), [root]), /นอกโฟลเดอร์/);
+  assert.throws(() => validateAllowedReadPath(path.join(root, 'missing.json'), [root], { mustExist: true }), /ไม่พบไฟล์/);
+
+  const link = path.join(root, 'link');
+  try {
+    await symlink(outside, link, 'junction');
+    assert.throws(() => validateAllowedReadPath(path.join(link, 'secret.json'), [root]), /นอกโฟลเดอร์/);
+  } finally {
+    await rm(link, { force: true, recursive: false }).catch(() => undefined);
+  }
+});
+
+test('scrypt ทำงานแบบ async และบังคับความยาวรหัสผ่าน 8..128', async () => {
+  const promise = hashPasswordAsync('password-16chars');
+  assert.ok(promise instanceof Promise);
+  const record = await promise;
+  assert.match(record.hash, /^[a-f0-9]{128}$/);
+  assert.match(record.salt, /^[a-f0-9]{32}$/);
+  assert.notEqual(record.hash, 'password-16chars');
+  assert.equal(await verifyPasswordAsync('password-16chars', record.hash, record.salt), true);
+  assert.equal(await verifyPasswordAsync('wrong-password', record.hash, record.salt), false);
+  await assert.rejects(hashPasswordAsync('1234567'), /8\.\.128/);
+  await assert.rejects(hashPasswordAsync('x'.repeat(129)), /8\.\.128/);
+});
+
+// H1-9: pairing single-use (ทั้งแบบลำดับและเรียกซ้อนในจังหวะเดียว)
+test('รหัสจับคู่ใช้ได้ครั้งเดียวและออก device token 256-bit', async () => {
+  const { store } = await newStore();
+  const created = store.createPairingCode(1_000);
+  assert.match(created.code, /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){5}$/);
+  assert.equal(new Date(created.expiresAt).getTime(), 1_000 + PAIRING_CODE_TTL_MS);
+
+  const first = store.redeemPairingCodeAtomic(created.code, 'มือถือ', 'Android · Chrome', 2_000);
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  assert.ok(first.token.length >= 43, 'token ควรมีอย่างน้อย 256-bit base64url');
+  assert.equal(first.device.name, 'มือถือ');
+  const second = store.redeemPairingCodeAtomic(created.code, 'มือถือสอง', 'iOS · Safari', 2_001);
+  assert.deepEqual(second, { ok: false, reason: 'invalid_or_expired' });
+
+  const next = store.createPairingCode(3_000);
+  const results = [
+    store.redeemPairingCodeAtomic(next.code, 'A', 'UA', 3_100),
+    store.redeemPairingCodeAtomic(next.code, 'B', 'UA', 3_100),
+  ];
+  assert.equal(results.filter((result) => result.ok).length, 1);
+  assert.equal(results.filter((result) => !result.ok).length, 1);
+  assert.equal(store.listPairedDevices().length, 2);
+});
+
+// H1-10: หมดอายุหลัง 10 นาที
+test('รหัสจับคู่หมดอายุที่ 10 นาที', async () => {
+  const { store } = await newStore();
+  const created = store.createPairingCode(10_000);
+  const expired = store.redeemPairingCodeAtomic(created.code, 'มือถือ', 'UA', 10_000 + PAIRING_CODE_TTL_MS + 1);
+  assert.deepEqual(expired, { ok: false, reason: 'invalid_or_expired' });
+  const later = store.createPairingCode(20_000);
+  assert.equal(store.redeemPairingCodeAtomic(later.code, 'มือถือ', 'UA', 20_000 + PAIRING_CODE_TTL_MS - 1).ok, true);
+});
+
+// H1-11: devices.json hash-only, lastUsedAt, revoke, backup ไม่มี devices/sessions
+test('devices.json เก็บเฉพาะ hash, revoke มีผลทันที และ backup ไม่มี devices/sessions', async () => {
+  const { dir, store } = await newStore();
+  const created = store.createPairingCode(5_000);
+  const redeemed = store.redeemPairingCodeAtomic(created.code, 'มือถือหลัก', 'Android · Chrome', 5_000);
+  assert.equal(redeemed.ok, true);
+  if (!redeemed.ok) return;
+
+  const devicesText = await readFile(path.join(dir, 'devices.json'), 'utf8');
+  assert.equal(devicesText.includes(redeemed.token), false, 'ห้ามเก็บ raw device token');
+  assert.equal(devicesText.includes(normalizePairingCode(created.code)), false, 'ห้ามเก็บ raw pairing code');
+  const devicesFile = JSON.parse(devicesText);
+  assert.match(devicesFile.devices[0].tokenHash, /^[a-f0-9]{64}$/);
+  assert.equal(devicesFile.devices[0].tokenHash, sha256Hex(redeemed.token));
+
+  const listed = store.listPairedDevices(redeemed.device.id);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].isCurrent, true);
+  assert.equal('tokenHash' in listed[0], false);
+
+  const firstLastUsed = devicesFile.devices[0].lastUsedAt;
+  const verified = store.verifyDeviceToken(redeemed.token, 5_000 + 6 * 60 * 1000);
+  assert.ok(verified);
+  assert.equal(verified?.id, redeemed.device.id);
+  const updated = JSON.parse(await readFile(path.join(dir, 'devices.json'), 'utf8'));
+  assert.notEqual(updated.devices[0].lastUsedAt, firstLastUsed);
+  assert.equal(updated.devices[0].createdAt, devicesFile.devices[0].createdAt);
+  assert.equal(store.verifyDeviceToken('wrong-token'), null);
+
+  assert.equal(store.revokePairedDevice(redeemed.device.id), true);
+  assert.equal(store.verifyDeviceToken(redeemed.token), null);
+
+  const other = store.createPairingCode(7_000);
+  const otherRedeem = store.redeemPairingCodeAtomic(other.code, 'มือถือสอง', 'iOS · Safari', 7_000);
+  assert.equal(otherRedeem.ok, true);
+  const backup = await store.exportBackup();
+  const backupText = JSON.stringify(backup);
+  assert.equal('devices' in backup, false);
+  assert.equal('sessions' in backup, false);
+  assert.equal(backupText.includes(normalizePairingCode(other.code)), false);
+  if (otherRedeem.ok) assert.equal(backupText.includes(otherRedeem.token), false);
+  assert.ok(Array.isArray(backup.profiles));
+  assert.equal(backup.schemaVersion, 2);
+});
+
+// เมธอดเสริมของ pairing: สร้างใหม่แทนรหัสเก่า, ยกเลิก, revoke-all
+test('รหัสจับคู่ใหม่แทนรหัสเก่า, ยกเลิกได้ และเพิกถอนทั้งหมดได้', async () => {
+  const { store } = await newStore();
+  const first = store.createPairingCode(1_000);
+  const second = store.createPairingCode(2_000);
+  assert.equal(store.redeemPairingCodeAtomic(first.code, 'A', 'UA', 2_100).ok, false);
+  const redeemed = store.redeemPairingCodeAtomic(second.code, 'B', 'UA', 2_100);
+  assert.equal(redeemed.ok, true);
+
+  const third = store.createPairingCode(3_000);
+  store.cancelPendingPairing();
+  assert.equal(store.redeemPairingCodeAtomic(third.code, 'C', 'UA', 3_100).ok, false);
+
+  assert.equal(store.revokeAllPairedDevices(), 1);
+  assert.deepEqual(store.listPairedDevices(), []);
+});
+
+test('migrateSettings/migrateProfile เป็น pure function และเติมค่าเริ่มต้นที่ปลอดภัย', () => {
+  const settings = migrateSettings({ optionsPath: path.join(os.tmpdir(), 'x.json') });
+  assert.equal(settings.server.bindHost, '127.0.0.1');
+  assert.equal(settings.remoteAccess.mode, 'off');
+  assert.equal(settings.remoteAccess.preferredMode, 'tailscale-funnel');
+  assert.equal(settings.desktop.autoStart, true);
+  assert.deepEqual(settings.globalBlocked, []);
+  const profile = migrateProfile({ name: 'x', departments: { dev: {} } });
+  assert.equal(profile.schemaVersion, 2);
+  assert.equal(profile.departments.dev.swarm.maxWorkers, 3);
+  assert.equal(profile.departments.dev.escalation.failThreshold, 2);
+  assert.deepEqual(profile.departments.dev.workers, []);
+  const settingsWithV1Bind = migrateSettings({ server: { bindHost: '0.0.0.0', port: 4000 } });
+  assert.equal(settingsWithV1Bind.server.bindHost, '127.0.0.1');
+  assert.equal(settingsWithV1Bind.server.port, 4000);
+  // doc example types are compatible with Settings
+  const typed: Settings = settings;
+  assert.equal(typed.schemaVersion, 2);
+});
