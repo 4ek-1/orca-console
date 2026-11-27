@@ -32,8 +32,10 @@ export interface ServerV2Options {
   cliRunner?: CliRunner;
   /** Injectable clock for the rate limiter and pairing codes. */
   now?: () => number;
-  /** Port used when no settings file exists yet (health / pairing links). */
-  defaultPort?: number;
+  /** Injectable progressive-delay timer (design §3.5 W3) so tests never sleep. */
+  delayFn?: (ms: number) => Promise<void>;
+  /** Backwards-compatible alias for `delayFn`. */
+  delay?: (ms: number) => Promise<void>;
 }
 
 const UNAUTHENTICATED: ApiAuth = { authenticated: false, token: null, method: null, deviceId: null };
@@ -221,6 +223,7 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
   const rateLimiter = options.rateLimiter ?? new InMemoryAuthRateLimiter();
   const cliRunner = options.cliRunner ?? defaultCliRunner;
   const now = options.now ?? (() => Date.now());
+  const delay = options.delayFn ?? options.delay ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   return createServer(async (req, res) => {
     try {
@@ -280,6 +283,8 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
         rateLimiter,
         cliRunner,
         now,
+        listenPort: req.socket.localPort ?? 0,
+        delay,
       };
       await route.handler(context, params);
       if (!res.headersSent) sendJson(res, 204, {});

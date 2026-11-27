@@ -5,7 +5,7 @@ import type { Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store';
-import { createServerV2, getClientKey, hasProxyHeaders, isLoopbackDirect, isRequestHttps } from './server-v2';
+import { createServerV2, getClientKey, hasProxyHeaders, isLoopbackDirect, isRequestHttps, startServerV2 } from './server-v2';
 import { InMemoryAuthRateLimiter } from './rate-limit';
 import type { CliRunner } from './adapters/orca-cli';
 
@@ -45,12 +45,16 @@ async function tempStore(): Promise<Store> {
   return store;
 }
 
-async function start(store: Store, options: { rateLimiter?: InMemoryAuthRateLimiter; now?: () => number } = {}): Promise<string> {
+async function start(
+  store: Store,
+  options: { rateLimiter?: InMemoryAuthRateLimiter; now?: () => number; delay?: (ms: number) => Promise<void> } = {},
+): Promise<string> {
   const server = createServerV2(store, {
     publicDir: path.resolve('public'),
     cliRunner: fakeRunner,
     rateLimiter: options.rateLimiter,
     now: options.now,
+    delay: options.delay,
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -91,15 +95,16 @@ async function login(base: string, password: string, headers: Record<string, str
 
 test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback และ /api/auth-state ไม่รั่วข้อมูล', async () => {
   const store = await tempStore();
-  const server = createServerV2(store, { publicDir: path.resolve('public'), cliRunner: fakeRunner });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
+  const started = await startServerV2(store, {
+    port: 0,
+    publicDir: path.resolve('public'),
+    cliRunner: fakeRunner,
   });
-  servers.push(server);
-  const address = server.address();
+  servers.push(started.server);
+  const address = started.server.address();
   assert.ok(address && typeof address !== 'string');
   assert.equal(address.address, '127.0.0.1');
+  assert.equal(address.port, started.port);
   const base = `http://127.0.0.1:${address.port}`;
 
   const health = await fetch(`${base}/api/health`);
@@ -109,17 +114,23 @@ test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback �
   assert.equal(healthBody.bindHost, '127.0.0.1');
   assert.equal(typeof healthBody.version, 'string');
   assert.equal(healthBody.mode, 'off');
+  // Defect 4: the REST health payload reports the listener's real port,
+  // even though settings.json still says 3000.
+  assert.equal(healthBody.port, address.port);
+  assert.equal(healthBody.port, started.port);
+  assert.notEqual(healthBody.port, 3000);
 
   assert.equal((await fetch(`${base}/api/health`, { headers: proxyHeaders })).status, 401);
 
-  const state = await fetch(`${base}/api/auth-state`, { headers: proxyHeaders });
-  assert.equal(state.status, 200);
-  assert.deepEqual(Object.keys(await state.json()).sort(), [
-    'authenticated',
-    'isLoopbackDirect',
-    'needsSetup',
-    'settingsError',
-  ]);
+  // Defect 1: a fresh install must not reveal `needsSetup: true` to the public.
+  const remoteState = await fetch(`${base}/api/auth-state`, { headers: proxyHeaders });
+  assert.equal(remoteState.status, 200);
+  assert.deepEqual(await remoteState.json(), {
+    authenticated: false,
+    needsSetup: false,
+    settingsError: false,
+    isLoopbackDirect: false,
+  });
 
   const loopbackState = await (await fetch(`${base}/api/auth-state`)).json();
   assert.deepEqual(loopbackState, {
@@ -128,6 +139,15 @@ test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback �
     settingsError: false,
     isLoopbackDirect: true,
     setupRequiredOnPc: true,
+  });
+
+  await setupPassword(base);
+  const initializedRemote = await (await fetch(`${base}/api/auth-state`, { headers: proxyHeaders })).json();
+  assert.deepEqual(initializedRemote, {
+    authenticated: false,
+    needsSetup: false,
+    settingsError: false,
+    isLoopbackDirect: false,
   });
 });
 
@@ -430,6 +450,83 @@ test('แก้ remoteAccess ผ่าน POST /api/settings จากมือ�
   const cookie = await setupPassword(base);
   const response = await post(base, '/api/settings', { remoteAccess: { mode: 'off' } }, { ...proxyHeaders, cookie });
   assert.equal(response.status, 403);
+});
+
+test('backup import จากมือถือไม่แก้ remoteAccess แต่ direct loopback กู้คืนได้', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  const settingsFile = path.join(store.root, 'settings.json');
+  const current = JSON.parse(await readFile(settingsFile, 'utf8'));
+  const backupSettings = {
+    ...current,
+    remoteAccess: {
+      ...current.remoteAccess,
+      mode: 'tailscale-funnel',
+      tailscaleFunnel: { url: 'https://test-node.example.ts.net' },
+    },
+  };
+
+  const remote = await post(base, '/api/backup/import', { settings: backupSettings }, { ...proxyHeaders, cookie });
+  assert.equal(remote.status, 200);
+  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode, 'off');
+
+  const desktop = await post(base, '/api/backup/import', { settings: backupSettings }, { cookie });
+  assert.equal(desktop.status, 200);
+  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode, 'tailscale-funnel');
+
+  const unc = await post(base, '/api/backup/import', {
+    settings: { ...current, optionsPath: '\\\\server\\share\\options.json' },
+  }, { cookie });
+  assert.equal(unc.status, 400);
+});
+
+test('logout allDevices จากมือถือไม่เพิกถอนอุปกรณ์ แต่ direct loopback เพิกถอนได้', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  const pairing = await (await post(base, '/api/pairing/create', {}, { cookie })).json();
+  const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือ' }, proxyHeaders);
+  assert.equal(redeemed.status, 200);
+  const deviceToken = (await redeemed.json()).token as string;
+  const deviceHeaders = { authorization: `Bearer ${deviceToken}` };
+
+  const remoteLogout = await post(base, '/api/logout', { allDevices: true }, { ...proxyHeaders, cookie });
+  assert.equal(remoteLogout.status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 200);
+
+  const relogin = await login(base, PASSWORD);
+  assert.equal(relogin.status, 200);
+  const freshCookie = (relogin.headers.get('set-cookie') || '').split(';')[0];
+  const desktopLogout = await post(base, '/api/logout', { allDevices: true }, { cookie: freshCookie });
+  assert.equal(desktopLogout.status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 401);
+});
+
+test('delayFn ถูกฉีดเข้าทั้ง login และ pairing redeem โดยไม่ต้องรอเวลาจริง', async () => {
+  const delays: number[] = [];
+  const base = await start(await tempStore(), {
+    delay: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  await setupPassword(base);
+  const startedAt = Date.now();
+
+  const loginHeaders = { 'x-forwarded-for': '203.0.113.71', 'x-forwarded-proto': 'https' };
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    assert.equal((await login(base, 'wrong-password', loginHeaders)).status, 401);
+  }
+  assert.deepEqual(delays.splice(0), [1000, 3000]);
+
+  const redeemHeaders = { 'x-forwarded-for': '203.0.113.72', 'x-forwarded-proto': 'https' };
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const response = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, redeemHeaders);
+    assert.equal(response.status, 401);
+  }
+  assert.deepEqual(delays, [1000, 3000]);
+  assert.ok(Date.now() - startedAt < 2000, 'injected delays must not wait real seconds');
 });
 
 test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto และ client key', async () => {

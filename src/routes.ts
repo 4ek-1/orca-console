@@ -75,6 +75,10 @@ export interface ApiRouteContext {
   rateLimiter: AuthRateLimiter;
   cliRunner: CliRunner;
   now: () => number;
+  /** Port the HTTP listener actually bound to (may differ from settings.json). */
+  listenPort: number;
+  /** Injectable progressive-delay timer so tests never wait real seconds. */
+  delay: (ms: number) => Promise<void>;
 }
 
 export interface ApiRoute {
@@ -156,10 +160,6 @@ function asRecord(value: unknown): Record<string, any> | null {
 
 function stringValue(value: unknown, max = 400): string {
   return typeof value === 'string' ? value.slice(0, max) : '';
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function sendRateLimited(res: ServerResponse, retryAfterSec: number, message: string): void {
@@ -289,14 +289,14 @@ function warningMessages(profile: Profile | null, settings: Settings, options: u
   }
 }
 
-function activeBaseUrl(settings: Settings): string {
+function activeBaseUrl(settings: Settings, listenPort: number): string {
   const remote = settings.remoteAccess;
   if (remote.mode === 'tailscale-funnel' && remote.tailscaleFunnel.url) return remote.tailscaleFunnel.url;
   if (remote.mode === 'tailscale-serve' && remote.tailscaleServe.url) return remote.tailscaleServe.url;
   if (remote.mode === 'cloudflare-tunnel' && remote.cloudflareTunnel.hostname) {
     return `https://${remote.cloudflareTunnel.hostname}`;
   }
-  return `http://${DEFAULT_BIND_HOST}:${settings.server.port}`;
+  return `http://${DEFAULT_BIND_HOST}:${listenPort || settings.server.port}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +309,7 @@ async function handleHealth(ctx: ApiRouteContext): Promise<void> {
     ok: true,
     version: appVersion(),
     mode: settings.remoteAccess.mode,
-    port: settings.server.port,
+    port: ctx.listenPort || settings.server.port,
     bindHost: DEFAULT_BIND_HOST,
   });
 }
@@ -325,9 +325,13 @@ async function handleAuthState(ctx: ApiRouteContext): Promise<void> {
     settingsError = true;
     needsSetup = false;
   }
+  // Architecture §1.1.1 item 2: a public request learns only the four minimal
+  // fields, and `needsSetup` must be false there even on a fresh install.
+  // The true first-run state is exposed to the desktop (direct loopback) only.
+  const exposeSetupState = ctx.loopbackDirect || ctx.auth.authenticated;
   const payload: Record<string, unknown> = {
     authenticated: ctx.auth.authenticated,
-    needsSetup,
+    needsSetup: exposeSetupState ? needsSetup : false,
     settingsError,
     isLoopbackDirect: ctx.loopbackDirect,
   };
@@ -396,7 +400,7 @@ async function handleLogin(ctx: ApiRouteContext): Promise<void> {
 
   if (!valid) {
     const after = ctx.rateLimiter.recordFailure(ctx.clientKey, ctx.isRemote, ctx.now());
-    if (after.delayMs > 0) await sleep(after.delayMs);
+    if (after.delayMs > 0) await ctx.delay(after.delayMs);
     if (!after.allowed) {
       sendRateLimited(ctx.res, after.retryAfterSec, 'ลองรหัสผิดหลายครั้งเกินกำหนด กรุณารอแล้วลองใหม่');
       return;
@@ -433,7 +437,7 @@ async function handlePairingRedeem(ctx: ApiRouteContext): Promise<void> {
   const result = ctx.store.redeemPairingCodeAtomic(code, deviceName, userAgent, ctx.now());
   if (!result.ok) {
     const after = ctx.rateLimiter.recordFailure(ctx.clientKey, ctx.isRemote, ctx.now());
-    if (after.delayMs > 0) await sleep(after.delayMs);
+    if (after.delayMs > 0) await ctx.delay(after.delayMs);
     if (!after.allowed) {
       sendRateLimited(ctx.res, after.retryAfterSec, 'ลองรหัสผิดหลายครั้งเกินกำหนด กรุณารอแล้วลองใหม่');
       return;
@@ -455,7 +459,7 @@ async function handlePairingCreate(ctx: ApiRouteContext): Promise<void> {
   const settings = await ctx.store.getSettings();
   const pairing = ctx.store.createPairingCode(ctx.now());
   const pairPath = `/#pair=${encodeURIComponent(pairing.code)}`;
-  const base = activeBaseUrl(settings).replace(/\/+$/, '');
+  const base = activeBaseUrl(settings, ctx.listenPort).replace(/\/+$/, '');
   sendJson(ctx.res, 200, {
     code: pairing.code,
     pairPath,
@@ -551,7 +555,9 @@ async function handleLogout(ctx: ApiRouteContext): Promise<void> {
   }
   if (allDevices) {
     await ctx.store.revokeAllSessions();
-    ctx.store.revokeAllPairedDevices();
+    // Bulk paired-device revocation is a desktop-only action (architecture
+    // §1.1.1): a phone asking for it still logs out its own session only.
+    if (ctx.loopbackDirect) ctx.store.revokeAllPairedDevices();
   }
   sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
 }
@@ -747,7 +753,18 @@ async function handleBackupExport(ctx: ApiRouteContext): Promise<void> {
 async function handleBackupImport(ctx: ApiRouteContext): Promise<void> {
   const body = await readJsonBody(ctx.req, DATA_BODY_LIMIT);
   const record = asRecord(body);
-  const payload = record && record.payload !== undefined ? record.payload : body;
+  let payload = record && record.payload !== undefined ? record.payload : body;
+  const payloadRecord = asRecord(payload);
+  // Restoring a settings block would mutate remoteAccess, which architecture
+  // §1.1.1 keeps direct-loopback-only. A phone restore still succeeds, but the
+  // active remote-access doors are preserved exactly as they are on the PC.
+  if (!ctx.loopbackDirect && payloadRecord && asRecord(payloadRecord.settings)) {
+    const current = await ctx.store.getSettings();
+    payload = {
+      ...payloadRecord,
+      settings: { ...(payloadRecord.settings as Record<string, unknown>), remoteAccess: current.remoteAccess },
+    };
+  }
   const restored = await ctx.store.importBackup(payload);
   sendJson(ctx.res, 200, { ok: true, restored });
 }
