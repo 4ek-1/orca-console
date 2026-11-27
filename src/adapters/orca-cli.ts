@@ -11,9 +11,14 @@ export interface CliRunOptions {
   timeoutMs?: number;
   /**
    * Start a long-running command without waiting for it to finish.
-   * The returned `pid` can be used to stop the process later.
+   * The returned `stop`/`waitExit` controls the process lifetime.
    */
   background?: boolean;
+  /**
+   * How long a background command must stay alive before it is considered
+   * started. Exposed for tests; adapters never need to set it.
+   */
+  startupGraceMs?: number;
 }
 
 export interface CliRunResult {
@@ -23,22 +28,71 @@ export interface CliRunResult {
   pid?: number;
   /** Stops a background command (present only when `background: true`). */
   stop?: () => void;
+  /** Resolves once a background command has exited (immediately if it already did). */
+  waitExit?: () => Promise<void>;
 }
 
 /** Every adapter accepts an injectable runner so tests never spawn processes. */
 export type CliRunner = (file: string, args: string[], options?: CliRunOptions) => Promise<CliRunResult>;
 
 export const CLI_TIMEOUT_MS = 10_000;
+/** A background door must survive this long before it counts as started. */
+export const BACKGROUND_STARTUP_GRACE_MS = 500;
 const CLI_MAX_BUFFER = 4 * 1024 * 1024;
 
 export const defaultCliRunner: CliRunner = (file, args, options = {}) =>
   new Promise<CliRunResult>((resolve, reject) => {
     if (options.background) {
       const child = execFile(file, args, { windowsHide: true, encoding: 'utf8' });
-      // A background door is allowed to fail later; never crash the server.
-      child.on('error', () => undefined);
-      child.unref();
-      resolve({ stdout: '', stderr: '', pid: child.pid, stop: () => child.kill() });
+      let stderrText = '';
+      child.stderr?.on('data', (chunk: unknown) => {
+        if (stderrText.length < 2000) stderrText += String(chunk);
+      });
+      let exited = false;
+      const exitWaiters: Array<() => void> = [];
+      child.on('exit', () => {
+        exited = true;
+        for (const waiter of exitWaiters.splice(0)) waiter();
+      });
+      const waitExit = (): Promise<void> =>
+        exited ? Promise.resolve() : new Promise<void>((done) => exitWaiters.push(done));
+
+      let settled = false;
+      const graceMs = Math.min(
+        options.startupGraceMs ?? BACKGROUND_STARTUP_GRACE_MS,
+        options.timeoutMs ?? CLI_TIMEOUT_MS,
+      );
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        child.removeListener('exit', onExit);
+        child.removeListener('error', onError);
+        child.unref();
+        resolve({ stdout: '', stderr: stderrText, pid: child.pid, stop: () => child.kill(), waitExit });
+      }, graceMs);
+      // A door that dies during the grace window did not start: report it.
+      const onError = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.removeListener('exit', onExit);
+        reject(Object.assign(error, { stdout: '', stderr: stderrText }));
+      };
+      const onExit = (code: number | null): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.removeListener('error', onError);
+        reject(
+          Object.assign(new Error('คำสั่งพื้นหลังจบการทำงานทันทีหลังเริ่ม'), {
+            stdout: '',
+            stderr: stderrText,
+            exitCode: code,
+          }),
+        );
+      };
+      child.on('error', onError);
+      child.on('exit', onExit);
       return;
     }
     execFile(

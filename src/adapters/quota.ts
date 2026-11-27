@@ -6,7 +6,9 @@
 // falls back to `orca account list --json` (cached for 60s).
 
 import { promises as fs, readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Settings, SundayThresholds } from '../types';
+import { getAllowedReadRoots, validateAllowedReadPath } from '../policy';
 import {
   defaultCliRunner,
   listAccountQuota,
@@ -53,13 +55,17 @@ export interface QuotaOptions {
   pathValidator?: (path: string) => string;
 }
 
+/** Default guard: W1's allowed-root validation rooted at `~/.orca` and DATA_DIR. */
+function defaultPathValidator(value: string): string {
+  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve('data');
+  return validateAllowedReadPath(value, getAllowedReadRoots(dataDir));
+}
+
 export const SUPPORTED_PROVIDERS: QuotaProvider[] = ['claude', 'codex', 'opencodeGo', 'antigravity'];
 
 /** A window at (or above) 100% is exhausted by definition. */
 export const EXHAUSTED_PERCENT = 100;
 export const CLI_QUOTA_CACHE_MS = 60_000;
-
-const identityPath = (value: string): string => value;
 
 let cliQuotaCache: { at: number; units: CliQuotaUnit[] } | null = null;
 
@@ -139,7 +145,7 @@ function normalizeThresholds(raw: unknown): SundayThresholds | null {
  */
 export function loadSundayThresholds(
   settings: Settings,
-  pathValidator: (path: string) => string = identityPath,
+  pathValidator: (path: string) => string = defaultPathValidator,
 ): SundayThresholds | null {
   try {
     const file = pathValidator(settings.sundayThresholdsPath);
@@ -186,9 +192,6 @@ export function evaluateQuotaUnit(unit: RawUnit, thresholds: SundayThresholds): 
   const windows = [unit.fiveHour, unit.weekly, unit.monthly].filter(
     (window): window is QuotaWindowReading => window !== null,
   );
-  const suspiciousZero =
-    thresholds.zeroPercentWithoutResetIsUnknown &&
-    windows.some((window) => window.usedPercent === 0 && window.resetsAt === null);
   const base = {
     provider: unit.provider,
     pool: unit.pool,
@@ -196,9 +199,11 @@ export function evaluateQuotaUnit(unit: RawUnit, thresholds: SundayThresholds): 
     weekly: unit.weekly,
     monthly: unit.monthly,
   };
-  if (unit.error || windows.length === 0 || suspiciousZero) {
+  if (unit.error || windows.length === 0) {
     return { ...base, status: 'unreadable', critical: false, workerBlockedByReserve: false };
   }
+  // The mandatory stop gate runs on every usable window first: a known
+  // exhausted window must stop all use even if another window looks unknown.
   const stop = thresholds.gates.stop;
   const exhausted = exhaustedValue(thresholds);
   const atStop =
@@ -209,6 +214,14 @@ export function evaluateQuotaUnit(unit: RawUnit, thresholds: SundayThresholds): 
     windows.some((window) => window.usedPercent >= EXHAUSTED_PERCENT);
   if (atStop) {
     return { ...base, status: 'stop', critical: true, workerBlockedByReserve: false };
+  }
+  // Only after the stop gate: a 0% window without a reset time is an unknown
+  // reading, not a real 0%.
+  const suspiciousZero =
+    thresholds.zeroPercentWithoutResetIsUnknown &&
+    windows.some((window) => window.usedPercent === 0 && window.resetsAt === null);
+  if (suspiciousZero) {
+    return { ...base, status: 'unreadable', critical: false, workerBlockedByReserve: false };
   }
   const reserve = thresholds.gates.reserve;
   const atReserve =
@@ -231,10 +244,9 @@ function supportedProvider(value: unknown): QuotaProvider | null {
 interface LatestFile {
   units: RawUnit[];
   runAt: number | null;
-  thresholds: SundayThresholds | null;
 }
 
-function parseLatestFile(payload: unknown, thresholds: SundayThresholds | null): LatestFile | null {
+function parseLatestFile(payload: unknown, thresholds: SundayThresholds): LatestFile | null {
   const record = asRecord(payload);
   if (!record) return null;
   const providers = Array.isArray(record.providers) ? record.providers : [];
@@ -296,7 +308,7 @@ function parseLatestFile(payload: unknown, thresholds: SundayThresholds | null):
   }
   const runAtRaw = asString(record.runAtUtc);
   const runAt = runAtRaw ? Date.parse(runAtRaw) : NaN;
-  return { units, runAt: Number.isFinite(runAt) ? runAt : null, thresholds: normalizeThresholds(record.thresholds) };
+  return { units, runAt: Number.isFinite(runAt) ? runAt : null };
 }
 
 function isStale(runAt: number | null, thresholds: SundayThresholds, nowMs: number): boolean {
@@ -308,7 +320,7 @@ function isStale(runAt: number | null, thresholds: SundayThresholds, nowMs: numb
 async function readLatestFile(
   settings: Settings,
   pathValidator: (path: string) => string,
-  thresholds: SundayThresholds | null,
+  thresholds: SundayThresholds,
 ): Promise<LatestFile | null> {
   try {
     const file = pathValidator(settings.sundayLatestReadingPath);
@@ -370,10 +382,10 @@ function sortUnits(units: RawUnit[]): RawUnit[] {
 export async function getQuotaSnapshot(settings: Settings, options: QuotaOptions = {}): Promise<QuotaSnapshot> {
   const nowMs = Date.now();
   const fetchedAt = new Date(nowMs).toISOString();
-  const pathValidator = options.pathValidator ?? identityPath;
-  const fileThresholds = loadSundayThresholds(settings, pathValidator);
-  const latest = await readLatestFile(settings, pathValidator, fileThresholds);
-  const thresholds = fileThresholds ?? latest?.thresholds ?? null;
+  const pathValidator = options.pathValidator ?? defaultPathValidator;
+  // Thresholds must come from the standalone Sunday file; the embedded copy
+  // inside latest.json is not used (see docs/design 03 §3.5 W2 step 4).
+  const thresholds = loadSundayThresholds(settings, pathValidator);
 
   if (!thresholds) {
     return {
@@ -387,6 +399,7 @@ export async function getQuotaSnapshot(settings: Settings, options: QuotaOptions
     };
   }
 
+  const latest = await readLatestFile(settings, pathValidator, thresholds);
   const stale = latest === null || isStale(latest.runAt, thresholds, nowMs);
   if (latest && !stale && latest.units.length > 0) {
     return {
@@ -411,25 +424,16 @@ export async function getQuotaSnapshot(settings: Settings, options: QuotaOptions
     };
   }
 
-  if (latest && latest.units.length > 0) {
-    return {
-      source: 'sunday-file',
-      fetchedAt,
-      stale: true,
-      thresholdsLoaded: true,
-      thresholds,
-      error: 'ผลอ่านโควตาของซันเดย์เก่าเกินกำหนด และเรียก orca account list ไม่สำเร็จ — Auto-pick จะคงลำดับเดิม',
-      units: sortUnits(latest.units).map((unit) => evaluateQuotaUnit(unit, thresholds)),
-    };
-  }
-
+  // A stale reading that the CLI cannot replace is not usable: report
+  // `unavailable` so Auto-pick keeps the owner's order.
   return {
     source: 'unavailable',
     fetchedAt,
     stale: true,
     thresholdsLoaded: true,
     thresholds,
-    error: 'อ่านผลโควตาล่าสุดไม่ได้ และเรียก orca account list ไม่สำเร็จ — Auto-pick จะคงลำดับเดิม',
+    error: 'ผลอ่านโควตาของซันเดย์เก่าเกินกำหนด และเรียก orca account list ไม่สำเร็จ — Auto-pick จะคงลำดับเดิม',
     units: [],
   };
 }
+
