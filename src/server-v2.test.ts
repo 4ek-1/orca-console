@@ -457,28 +457,111 @@ test('แก้ remoteAccess ผ่าน POST /api/settings จากมือ�
   assert.equal(response.status, 403);
 });
 
-test('backup import จากมือถือไม่แก้ remoteAccess แต่ direct loopback กู้คืนได้', async () => {
+test('เปลี่ยนรหัสผ่านจากมือถือที่จับคู่: ติ๊กแล้วผู้เรียกยังล็อกอิน แต่อุปกรณ์อื่นถูกเพิกถอน', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktopCookie = await setupPassword(base);
+
+  async function pair(name: string): Promise<string> {
+    const pairing = await (await post(base, '/api/pairing/create', {}, { cookie: desktopCookie })).json();
+    const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: name }, proxyHeaders);
+    assert.equal(redeemed.status, 200);
+    return (await redeemed.json()).token as string;
+  }
+  const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+  const initiatingToken = await pair('เบราว์เซอร์มือถือ');
+  const secondPhoneToken = await pair('มือถือเครื่องที่สอง');
+
+  // Unchecked: the change-time checkbox is off, so both phones keep working.
+  const unchecked = await post(base, '/api/change-password', {
+    currentPassword: PASSWORD,
+    newPassword: 'phone-change-123',
+    signOutAllDevices: false,
+  }, { ...proxyHeaders, ...bearer(initiatingToken) });
+  assert.equal(unchecked.status, 200);
+  assert.equal(unchecked.headers.get('set-cookie'), null);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(secondPhoneToken) })).status, 200);
+
+  // Checked: every pairing credential is revoked, including the caller's own
+  // old one. The initiating browser is handed a fresh password session so the
+  // owner stays signed in on the device they used.
+  const checked = await post(base, '/api/change-password', {
+    currentPassword: 'phone-change-123',
+    newPassword: 'phone-change-456',
+    revokePairedDevices: true,
+  }, { ...proxyHeaders, cookie: `orca_session=${initiatingToken}` });
+  assert.equal(checked.status, 200);
+  const setCookie = checked.headers.get('set-cookie') || '';
+  assert.match(setCookie, /orca_session=/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  assert.match(setCookie, /Secure/);
+  const issued = await checked.json();
+  assert.equal(issued.ok, true);
+  assert.equal(typeof issued.token, 'string');
+  const freshCookie = setCookie.split(';')[0];
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: freshCookie } })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(issued.token) })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: `orca_session=${initiatingToken}` } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: `orca_session=${secondPhoneToken}` } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktopCookie } })).status, 401);
+  assert.equal((await login(base, 'phone-change-456')).status, 200);
+  assert.equal((await login(base, 'phone-change-123')).status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// H3-5 · backup import must not race a desktop remoteAccess change
+// ---------------------------------------------------------------------------
+
+test('backup import จากมือถือ: ไฟล์ที่มีการตั้งค่าได้ 403 และไม่ทับโหมดที่เพิ่งเปลี่ยนบนคอม', async () => {
   const store = await tempStore();
   const base = await start(store);
   const cookie = await setupPassword(base);
   const settingsFile = path.join(store.root, 'settings.json');
   const current = JSON.parse(await readFile(settingsFile, 'utf8'));
-  const backupSettings = {
-    ...current,
-    remoteAccess: {
-      ...current.remoteAccess,
-      mode: 'tailscale-funnel',
-      tailscaleFunnel: { url: 'https://test-node.example.ts.net' },
+  const staleBackup = {
+    settings: {
+      ...current,
+      remoteAccess: {
+        ...current.remoteAccess,
+        mode: 'tailscale-funnel',
+        tailscaleFunnel: { url: 'https://test-node.example.ts.net' },
+      },
     },
   };
+  const persistedMode = async (): Promise<string> =>
+    JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode;
 
-  const remote = await post(base, '/api/backup/import', { settings: backupSettings }, { ...proxyHeaders, cookie });
-  assert.equal(remote.status, 200);
-  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode, 'off');
+  // The desktop switches mode while a phone still holds an older snapshot.
+  const desktopSwitch = await post(base, '/api/remote-access/mode', { mode: 'tailscale-serve' }, { cookie });
+  assert.equal(desktopSwitch.status, 200);
+  assert.equal(await persistedMode(), 'tailscale-serve');
 
-  const desktop = await post(base, '/api/backup/import', { settings: backupSettings }, { cookie });
+  const remote = await post(base, '/api/backup/import', staleBackup, { ...proxyHeaders, cookie });
+  assert.equal(remote.status, 403);
+  assert.match((await remote.json()).error, /เครื่องคอมหลัก/);
+  assert.equal(await persistedMode(), 'tailscale-serve');
+
+  // Even raced against a live desktop switch, the stale snapshot never lands.
+  const [racedRestore, racedSwitch] = await Promise.all([
+    post(base, '/api/backup/import', staleBackup, { ...proxyHeaders, cookie }),
+    post(base, '/api/remote-access/mode', { mode: 'off' }, { cookie }),
+  ]);
+  assert.equal(racedRestore.status, 403);
+  assert.equal(racedSwitch.status, 200);
+  assert.equal(await persistedMode(), 'off');
+
+  // Authenticated remote import still restores everything except settings.
+  const profilesOnly = await post(base, '/api/backup/import', { profiles: [] }, { ...proxyHeaders, cookie });
+  assert.equal(profilesOnly.status, 200);
+  assert.equal(await persistedMode(), 'off');
+
+  // Direct loopback restores the settings block as before.
+  const desktop = await post(base, '/api/backup/import', staleBackup, { cookie });
   assert.equal(desktop.status, 200);
-  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode, 'tailscale-funnel');
+  assert.equal(await persistedMode(), 'tailscale-funnel');
 
   const unc = await post(base, '/api/backup/import', {
     settings: { ...current, optionsPath: '\\\\server\\share\\options.json' },

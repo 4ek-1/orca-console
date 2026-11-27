@@ -571,6 +571,7 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   const revokeDevices = body?.signOutAllDevices === true
     || body?.revokePairedDevices === true
     || body?.allDevices === true;
+  const callerIsPairedDevice = ctx.auth.method === 'device';
 
   const changed = await ctx.store.changePassword(currentPassword, newPassword, {
     keepSessionToken: ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined,
@@ -582,6 +583,20 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   }
   // The caller's own password session is kept by the store; the session
   // cookie on this browser therefore stays valid without a new one.
+  if (callerIsPairedDevice && revokeDevices) {
+    // The checkbox revokes the caller's own per-device pass along with every
+    // other phone. The owner asked that the device making the change stays
+    // signed in (the design does not state it), so hand that browser a fresh
+    // password session instead of dropping it at the login screen.
+    const session = await ctx.store.createSession(false, 'web', 'เปลี่ยนรหัสผ่าน', ctx.now());
+    sendJson(
+      ctx.res,
+      200,
+      { ok: true, token: session.token, expiresAt: session.expiresAt },
+      { 'set-cookie': sessionCookie(session.token, SESSION_WEB_MS / 1000, ctx.https) },
+    );
+    return;
+  }
   sendJson(ctx.res, 200, { ok: true });
 }
 
@@ -754,17 +769,19 @@ async function handleBackupExport(ctx: ApiRouteContext): Promise<void> {
 async function handleBackupImport(ctx: ApiRouteContext): Promise<void> {
   const body = await readJsonBody(ctx.req, DATA_BODY_LIMIT);
   const record = asRecord(body);
-  let payload = record && record.payload !== undefined ? record.payload : body;
+  const payload = record && record.payload !== undefined ? record.payload : body;
   const payloadRecord = asRecord(payload);
-  // Restoring a settings block would mutate remoteAccess, which architecture
-  // §1.1.1 keeps direct-loopback-only. A phone restore still succeeds, but the
-  // active remote-access doors are preserved exactly as they are on the PC.
+  // A restored settings block always rewrites `remoteAccess`, which
+  // architecture §1.1.1 keeps direct-loopback-only. Preserving the current
+  // value at import time would race a concurrent desktop mode change (and no
+  // W3 route can serialize a store-level whole-file write), so a remote caller
+  // may restore profiles/active/departments only and is refused the settings
+  // block outright.
   if (!ctx.loopbackDirect && payloadRecord && asRecord(payloadRecord.settings)) {
-    const current = await ctx.store.getSettings();
-    payload = {
-      ...payloadRecord,
-      settings: { ...(payloadRecord.settings as Record<string, unknown>), remoteAccess: current.remoteAccess },
-    };
+    sendJson(ctx.res, 403, {
+      error: 'กู้คืนไฟล์สำรองที่มีการตั้งค่าทำได้เฉพาะบนเครื่องคอมหลักเท่านั้น',
+    });
+    return;
   }
   const restored = await ctx.store.importBackup(payload);
   sendJson(ctx.res, 200, { ok: true, restored });
