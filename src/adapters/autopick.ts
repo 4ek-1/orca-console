@@ -5,7 +5,7 @@
 // snapshot. When thresholds or a fresh reading are unavailable the owner's
 // order is returned untouched.
 
-import type { BlockedRule, Choice } from '../types';
+import type { BlockedRule, Choice, SundayThresholds } from '../types';
 import type { QuotaProvider, QuotaSnapshot, QuotaUnitSnapshot } from './quota';
 
 export interface AutoPickResult {
@@ -14,6 +14,11 @@ export interface AutoPickResult {
   ineligibleItems: Array<{ choice: Choice; status: 'reserve' | 'stop' | 'blocked'; reason: string }>;
   changed: boolean;
   reasons: string[];
+  /**
+   * Thresholds used for ordering (architecture §1.4.2 step 6). Added
+   * additively: §3.4.2 lists five fields, this is a sixth read-only field.
+   */
+  thresholdsUsed: SundayThresholds | null;
 }
 
 export interface ReorderOptions {
@@ -100,6 +105,7 @@ export function reorderByQuota(choices: Choice[], quota: QuotaSnapshot, opts: Re
     ineligibleItems: [],
     changed: false,
     reasons,
+    thresholdsUsed: quota.thresholds ?? null,
   });
 
   if (!quota.thresholdsLoaded || quota.source === 'unavailable' || quota.thresholds === null) {
@@ -158,5 +164,12 @@ export function reorderByQuota(choices: Choice[], quota: QuotaSnapshot, opts: Re
   if (changed) {
     reasons.push('Auto-pick จัดลำดับใหม่ตามโควตาที่อ่านจากไฟล์ของซันเดย์');
   }
-  return { ordered, eligibleCount: choices.length - ineligibleItems.length, ineligibleItems, changed, reasons };
+  return {
+    ordered,
+    eligibleCount: choices.length - ineligibleItems.length,
+    ineligibleItems,
+    changed,
+    reasons,
+    thresholdsUsed: thresholds,
+  };
 }

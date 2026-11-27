@@ -1,7 +1,8 @@
 // W2 · Remote access doors (4 modes).
 // Controls Tailscale Funnel / Tailscale Serve / Cloudflare Named Tunnel / off
 // through `execFile` only (no shell strings). The old door is always torn down
-// before a new one opens, and the Quick Tunnel (`trycloudflare.com`) is
+// and confirmed closed before a new one opens; switches are serialized so two
+// requests can never open two doors; the Quick Tunnel (`trycloudflare.com`) is
 // refused outright.
 
 import type { RemoteAccessMode, RemoteAccessSettings, Settings } from '../types';
@@ -48,9 +49,13 @@ export interface ApplyRemoteAccessResult {
   error?: string;
 }
 
+/** The app always listens on loopback, in every remote mode. */
+export const LOOPBACK_BIND_HOST = '127.0.0.1';
 export const TAILSCALE_INSTALL_URL = 'https://tailscale.com/download/windows';
 export const TAILSCALE_ACL_URL = 'https://login.tailscale.com/admin/acls';
 export const CLOUDFLARE_QUICK_TUNNEL_HOST = 'trycloudflare.com';
+/** How long a stopped cloudflared process may take to exit before teardown fails. */
+export const STOP_CONFIRM_TIMEOUT_MS = 3_000;
 
 const MODES: RemoteAccessMode[] = ['tailscale-funnel', 'tailscale-serve', 'cloudflare-tunnel', 'off'];
 
@@ -62,6 +67,9 @@ const CLOUDFLARE_SETUP_MESSAGE =
   'ต้องมีโดเมนส่วนตัว (~$11/ปี), ติดตั้ง cloudflared, สร้าง Named Tunnel และตั้ง Cloudflare Access Policy ' +
   'บนคอมก่อนเปิดใช้งาน (ไม่ใช้ Quick Tunnel ลิงก์สุ่ม)';
 
+const CLOUDFLARE_ACCESS_MESSAGE =
+  'ยังไม่ได้ตั้ง Cloudflare Access Policy — ต้องตั้ง Access ก่อนเปิด Cloudflare Tunnel เพื่อไม่ให้ลิงก์เปิดสาธารณะ';
+
 const CLOUDFLARE_SETUP_STEPS = [
   'ซื้อโดเมนส่วนตัวและย้าย nameserver ไปที่ Cloudflare (~$11/ปี)',
   'ติดตั้ง cloudflared สำหรับ Windows จาก https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/',
@@ -70,12 +78,22 @@ const CLOUDFLARE_SETUP_STEPS = [
   'กรอกชื่อโดเมนและชื่อ Tunnel ในหน้าตั้งค่า แล้วกลับมากด "ตรวจสถานะอีกครั้ง"',
 ];
 
-/** Stops the `cloudflared` process this app started, if any. */
-let managedCloudflareStop: (() => void) | null = null;
+interface ManagedTunnel {
+  stop: () => void;
+  waitExit?: () => Promise<void>;
+  running: boolean;
+}
+
+/** The `cloudflared` process this app started and controls, if any. */
+let managedTunnel: ManagedTunnel | null = null;
+
+/** Tail of the switch queue; serializes applyRemoteAccessMode calls. */
+let switchQueue: Promise<void> = Promise.resolve();
 
 /** Clears the in-memory door state (tests / graceful shutdown). */
 export function resetRemoteAccessState(): void {
-  managedCloudflareStop = null;
+  managedTunnel = null;
+  switchQueue = Promise.resolve();
 }
 
 function cloneRemoteAccess(value: RemoteAccessSettings): RemoteAccessSettings {
@@ -102,7 +120,13 @@ function hasEntries(value: unknown): boolean {
   return record !== null && Object.keys(record).length > 0;
 }
 
-async function tryRun(runner: CliRunner, file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+interface RunOutcome {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+async function tryRun(runner: CliRunner, file: string, args: string[]): Promise<RunOutcome> {
   try {
     const result = await runner(file, args, { timeoutMs: CLI_TIMEOUT_MS });
     return { ok: true, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
@@ -121,20 +145,21 @@ function stripTrailingDot(value: string): string {
   return value.replace(/\.+$/, '');
 }
 
-function normalizeMode(value: unknown): RemoteAccessMode {
-  return MODES.includes(value as RemoteAccessMode) ? (value as RemoteAccessMode) : 'off';
-}
-
-function urlForMode(mode: RemoteAccessMode, settings: RemoteAccessSettings): string | null {
-  if (mode === 'tailscale-funnel') return settings.tailscaleFunnel.url || null;
-  if (mode === 'tailscale-serve') return settings.tailscaleServe.url || null;
-  if (mode === 'cloudflare-tunnel') return settings.cloudflareTunnel.hostname ? `https://${settings.cloudflareTunnel.hostname}` : null;
+function urlForMode(mode: RemoteAccessMode, settings: RemoteAccessSettings, dnsName: string | null): string | null {
+  if (mode === 'tailscale-funnel') return dnsName ? `https://${dnsName}` : settings.tailscaleFunnel.url || null;
+  if (mode === 'tailscale-serve') return dnsName ? `https://${dnsName}` : settings.tailscaleServe.url || null;
+  if (mode === 'cloudflare-tunnel') {
+    return settings.cloudflareTunnel.hostname ? `https://${settings.cloudflareTunnel.hostname}` : null;
+  }
   return null;
 }
 
 /**
  * Reports the state of all four doors. Read-only: it only asks the CLIs for
  * their status and never opens or closes a door.
+ *
+ * `mode`/`preferredMode` are the saved configuration; `active`, `activeUrl`
+ * and `cloudflare.running` describe what is actually serving right now.
  */
 export async function getRemoteAccessStatus(
   settings: Settings,
@@ -142,7 +167,6 @@ export async function getRemoteAccessStatus(
 ): Promise<RemoteAccessStatus> {
   const remoteAccess = cloneRemoteAccess(settings.remoteAccess);
   const port = Number.isInteger(settings.server?.port) ? settings.server.port : 3000;
-  const bindHost = settings.server?.bindHost || '127.0.0.1';
 
   const versionResult = await tryRun(cliRunner, 'tailscale', ['version']);
   const installed = versionResult.ok && versionResult.stdout.trim() !== '';
@@ -180,52 +204,57 @@ export async function getRemoteAccessStatus(
   const cloudflaredVersion = await tryRun(cliRunner, 'cloudflared', ['--version']);
   const cloudflareInstalled = cloudflaredVersion.ok && cloudflaredVersion.stdout.trim() !== '';
   const cloudflareTunnel = remoteAccess.cloudflareTunnel;
-  const cloudflareConfigured =
-    cloudflareTunnel.configured && cloudflareTunnel.hostname.trim() !== '' && cloudflareTunnel.tunnelName.trim() !== '';
   const cloudflareHostname = cloudflareTunnel.hostname.trim();
+  const cloudflareQuickTunnel = cloudflareHostname.toLocaleLowerCase().includes(CLOUDFLARE_QUICK_TUNNEL_HOST);
+  const cloudflareConfigured =
+    cloudflareTunnel.configured && cloudflareHostname !== '' && cloudflareTunnel.tunnelName.trim() !== '';
+  const cloudflareAccessConfigured = cloudflareTunnel.accessConfigured;
+  const cloudflareRunning = managedTunnel?.running === true;
 
   const tailscaleReady = installed && loggedIn;
   const cloudflareAvailable =
-    cloudflareInstalled && cloudflareConfigured && !cloudflareHostname.toLocaleLowerCase().includes(CLOUDFLARE_QUICK_TUNNEL_HOST);
+    cloudflareInstalled && cloudflareConfigured && cloudflareAccessConfigured && !cloudflareQuickTunnel;
+
+  // What is actually serving now (not just what was selected).
+  const funnelLive = remoteAccess.mode === 'tailscale-funnel' && tailscaleReady && funnelEnabled;
+  const serveLive = remoteAccess.mode === 'tailscale-serve' && tailscaleReady && serveEnabled;
+  const cloudflareLive = remoteAccess.mode === 'cloudflare-tunnel' && cloudflareRunning && cloudflareHostname !== '';
+  const activeUrl = funnelLive || serveLive
+    ? urlForMode(remoteAccess.mode, remoteAccess, dnsName)
+    : cloudflareLive
+      ? refForCloudflare(remoteAccess)
+      : null;
+
+  const tailscaleReason = installed
+    ? TAILSCALE_LOGGED_OUT_MESSAGE
+    : `ยังไม่ได้ติดตั้ง Tailscale บนเครื่องนี้ — ติดตั้งจาก ${TAILSCALE_INSTALL_URL} แล้วล็อกอิน`;
+  let cloudflareReason: string | undefined;
+  if (!cloudflareInstalled) cloudflareReason = `ยังไม่ได้ติดตั้ง cloudflared — ${CLOUDFLARE_SETUP_MESSAGE}`;
+  else if (cloudflareQuickTunnel) cloudflareReason = 'ปฏิเสธลิงก์ Quick Tunnel — ต้องใช้ Named Tunnel ที่ผูกโดเมนส่วนตัวของเจ้าของ';
+  else if (!cloudflareConfigured) cloudflareReason = CLOUDFLARE_SETUP_MESSAGE;
+  else if (!cloudflareAccessConfigured) cloudflareReason = CLOUDFLARE_ACCESS_MESSAGE;
 
   const options: RemoteAccessOptionState[] = [
     {
       mode: 'tailscale-funnel',
       available: tailscaleReady,
-      active: remoteAccess.mode === 'tailscale-funnel',
-      url: dnsName ? `https://${dnsName}` : urlForMode('tailscale-funnel', remoteAccess),
-      ...(tailscaleReady
-        ? {}
-        : {
-            reason: installed ? TAILSCALE_LOGGED_OUT_MESSAGE : `ยังไม่ได้ติดตั้ง Tailscale บนเครื่องนี้ — ติดตั้งจาก ${TAILSCALE_INSTALL_URL} แล้วล็อกอิน`,
-            setupSteps: tailscaleSetupSteps(installed),
-          }),
+      active: funnelLive,
+      url: urlForMode('tailscale-funnel', remoteAccess, dnsName),
+      ...(tailscaleReady ? {} : { reason: tailscaleReason, setupSteps: tailscaleSetupSteps(installed) }),
     },
     {
       mode: 'tailscale-serve',
       available: tailscaleReady,
-      active: remoteAccess.mode === 'tailscale-serve',
-      url: dnsName ? `https://${dnsName}` : urlForMode('tailscale-serve', remoteAccess),
-      ...(tailscaleReady
-        ? {}
-        : {
-            reason: installed ? TAILSCALE_LOGGED_OUT_MESSAGE : `ยังไม่ได้ติดตั้ง Tailscale บนเครื่องนี้ — ติดตั้งจาก ${TAILSCALE_INSTALL_URL} แล้วล็อกอิน`,
-            setupSteps: tailscaleSetupSteps(installed),
-          }),
+      active: serveLive,
+      url: urlForMode('tailscale-serve', remoteAccess, dnsName),
+      ...(tailscaleReady ? {} : { reason: tailscaleReason, setupSteps: tailscaleSetupSteps(installed) }),
     },
     {
       mode: 'cloudflare-tunnel',
       available: cloudflareAvailable,
-      active: remoteAccess.mode === 'cloudflare-tunnel',
-      url: cloudflareHostname ? `https://${cloudflareHostname}` : null,
-      ...(cloudflareAvailable
-        ? {}
-        : {
-            reason: cloudflareInstalled
-              ? CLOUDFLARE_SETUP_MESSAGE
-              : `ยังไม่ได้ติดตั้ง cloudflared — ${CLOUDFLARE_SETUP_MESSAGE}`,
-            setupSteps: CLOUDFLARE_SETUP_STEPS,
-          }),
+      active: cloudflareLive,
+      url: cloudflareHostname && !cloudflareQuickTunnel ? `https://${cloudflareHostname}` : null,
+      ...(cloudflareAvailable ? {} : { reason: cloudflareReason, setupSteps: CLOUDFLARE_SETUP_STEPS }),
     },
     { mode: 'off', available: true, active: remoteAccess.mode === 'off', url: null },
   ];
@@ -233,20 +262,25 @@ export async function getRemoteAccessStatus(
   return {
     mode: remoteAccess.mode,
     preferredMode: remoteAccess.preferredMode,
-    bindHost,
+    bindHost: LOOPBACK_BIND_HOST,
     port,
-    activeUrl: urlForMode(remoteAccess.mode, remoteAccess),
+    activeUrl,
     tailscale: { installed, version, loggedIn, funnelEnabled, serveEnabled, dnsName },
     cloudflare: {
       installed: cloudflareInstalled,
       configured: cloudflareConfigured,
       hostname: cloudflareHostname,
       tunnelName: cloudflareTunnel.tunnelName,
-      accessConfigured: cloudflareTunnel.accessConfigured,
-      running: managedCloudflareStop !== null,
+      accessConfigured: cloudflareAccessConfigured,
+      running: cloudflareRunning,
     },
     options,
   };
+}
+
+function refForCloudflare(settings: RemoteAccessSettings): string | null {
+  const hostname = settings.cloudflareTunnel.hostname.trim();
+  return hostname ? `https://${hostname}` : null;
 }
 
 function tailscaleSetupSteps(installed: boolean): string[] {
@@ -259,29 +293,16 @@ function tailscaleSetupSteps(installed: boolean): string[] {
   return steps;
 }
 
-/** Closes every door the app may have opened (Tailscale resets + managed cloudflared). */
-async function teardownDoors(
-  runner: CliRunner,
-  settings: Settings,
-  status: RemoteAccessStatus,
-  targetMode: RemoteAccessMode,
-): Promise<void> {
-  const touchesTailscale = targetMode === 'tailscale-funnel' || targetMode === 'tailscale-serve' ||
-    settings.remoteAccess.mode === 'tailscale-funnel' || settings.remoteAccess.mode === 'tailscale-serve';
-  if (status.tailscale.installed && touchesTailscale) {
-    // Both resets are idempotent; running both guarantees no leftover door
-    // when switching between Funnel and Serve.
-    await tryRun(runner, 'tailscale', ['funnel', 'reset']);
-    await tryRun(runner, 'tailscale', ['serve', 'reset']);
-  }
-  if (managedCloudflareStop !== null) {
-    try {
-      managedCloudflareStop();
-    } catch {
-      // Process already exited.
-    }
-    managedCloudflareStop = null;
-  }
+/**
+ * Extracts the activation URL Tailscale prints on an ACL failure (e.g. the
+ * funnel enable link) so the owner can open the right page directly.
+ */
+export function tailscaleActivationUrl(text: string): string | null {
+  const matches = text.match(/https:\/\/[^\s"'<>]+/g);
+  if (!matches || matches.length === 0) return null;
+  const cleaned = matches.map((url) => url.replace(/[),.;]+$/, ''));
+  const preferred = cleaned.find((url) => /login\.tailscale\.com|tailscale\.com\/f\//i.test(url)) ?? cleaned[0];
+  return preferred || null;
 }
 
 function cleanErrorText(value: string): string {
@@ -296,25 +317,147 @@ function cleanErrorText(value: string): string {
     .slice(0, 300);
 }
 
+function waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    }, timeoutMs);
+    promise.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(false);
+      },
+    );
+  });
+}
+
 /**
- * Switches the active door. Requires the app to run on the main PC
- * (loopback-direct) — W3 enforces that before calling this function.
+ * Closes every door the app may have opened and confirms it. Returns a Thai
+ * error string when the old door could not be confirmed closed, in which case
+ * the caller must not open a new one.
  */
-export async function applyRemoteAccessMode(
+async function teardownDoors(
+  runner: CliRunner,
+  settings: Settings,
+  status: RemoteAccessStatus,
+  targetMode: RemoteAccessMode,
+): Promise<string | null> {
+  const errors: string[] = [];
+  const touchesTailscale =
+    targetMode === 'tailscale-funnel' ||
+    targetMode === 'tailscale-serve' ||
+    settings.remoteAccess.mode === 'tailscale-funnel' ||
+    settings.remoteAccess.mode === 'tailscale-serve';
+  if (status.tailscale.installed && touchesTailscale) {
+    // Both resets are idempotent; running both guarantees no leftover door
+    // when switching between Funnel and Serve.
+    const funnelReset = await tryRun(runner, 'tailscale', ['funnel', 'reset']);
+    if (!funnelReset.ok) {
+      errors.push(`ปิด Tailscale Funnel เดิมไม่สำเร็จ (${cleanErrorText(funnelReset.stderr || funnelReset.stdout) || 'ไม่ทราบสาเหตุ'})`);
+    }
+    const serveReset = await tryRun(runner, 'tailscale', ['serve', 'reset']);
+    if (!serveReset.ok) {
+      errors.push(`ปิด Tailscale Serve เดิมไม่สำเร็จ (${cleanErrorText(serveReset.stderr || serveReset.stdout) || 'ไม่ทราบสาเหตุ'})`);
+    }
+  }
+  if (managedTunnel !== null) {
+    const tunnel = managedTunnel;
+    // Register the exit listener before stopping so a fast exit is observed.
+    const exitPromise = tunnel.waitExit ? tunnel.waitExit() : null;
+    let stopped = true;
+    try {
+      tunnel.stop();
+    } catch (cause) {
+      stopped = false;
+      errors.push(`หยุด cloudflared ไม่สำเร็จ (${cleanErrorText(String(cause)) || 'ไม่ทราบสาเหตุ'})`);
+    }
+    if (stopped && exitPromise) {
+      const exited = await waitWithTimeout(exitPromise, STOP_CONFIRM_TIMEOUT_MS);
+      if (!exited) {
+        stopped = false;
+        errors.push('cloudflared ไม่ยอมหยุดภายในเวลาที่กำหนด');
+      }
+    }
+    if (stopped) {
+      tunnel.running = false;
+      managedTunnel = null;
+    }
+  }
+  return errors.length > 0 ? errors.join(' · ') : null;
+}
+
+async function openTailscaleDoor(
+  runner: CliRunner,
+  status: RemoteAccessStatus,
+  port: number,
+  mode: 'tailscale-funnel' | 'tailscale-serve',
+): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+  if (!status.tailscale.installed) {
+    return {
+      ok: false,
+      error: `ยังไม่ได้ติดตั้ง Tailscale บนเครื่องนี้ — ติดตั้งจาก ${TAILSCALE_INSTALL_URL} แล้วล็อกอิน ก่อนเปิดโหมดนี้`,
+    };
+  }
+  if (!status.tailscale.loggedIn) {
+    return { ok: false, error: TAILSCALE_LOGGED_OUT_MESSAGE };
+  }
+  const args =
+    mode === 'tailscale-funnel' ? ['funnel', '--bg', `http://127.0.0.1:${port}`] : ['serve', '--bg', `http://127.0.0.1:${port}`];
+  const result = await tryRun(runner, 'tailscale', args);
+  if (!result.ok) {
+    const raw = `${result.stderr}\n${result.stdout}`;
+    const detail = cleanErrorText(raw);
+    if (mode === 'tailscale-funnel') {
+      const activation = tailscaleActivationUrl(raw) ?? TAILSCALE_ACL_URL;
+      return {
+        ok: false,
+        error: `เปิด Tailscale Funnel ไม่สำเร็จ — ตรวจสิทธิ์ Funnel ที่ ${activation}${detail ? ` (${detail})` : ''}`,
+      };
+    }
+    return { ok: false, error: `เปิด Tailscale Serve ไม่สำเร็จ${detail ? ` (${detail})` : ''}` };
+  }
+  return { ok: true, url: status.tailscale.dnsName ? `https://${status.tailscale.dnsName}` : '' };
+}
+
+function cloudflareBlocker(status: RemoteAccessStatus, settings: RemoteAccessSettings): string | null {
+  const tunnel = settings.cloudflareTunnel;
+  const hostname = tunnel.hostname.trim();
+  if (hostname.toLocaleLowerCase().includes(CLOUDFLARE_QUICK_TUNNEL_HOST)) {
+    return 'ปฏิเสธลิงก์ Quick Tunnel (trycloudflare.com) — ต้องใช้ Named Tunnel ที่ผูกโดเมนส่วนตัวของเจ้าของเท่านั้น';
+  }
+  if (!status.cloudflare.installed) {
+    return `ยังไม่ได้ติดตั้ง cloudflared — ${CLOUDFLARE_SETUP_MESSAGE}`;
+  }
+  if (!tunnel.configured || hostname === '' || tunnel.tunnelName.trim() === '') {
+    return CLOUDFLARE_SETUP_MESSAGE;
+  }
+  if (!tunnel.accessConfigured) {
+    return CLOUDFLARE_ACCESS_MESSAGE;
+  }
+  return null;
+}
+
+async function applyRemoteAccessModeUnlocked(
   targetMode: RemoteAccessMode,
   settings: Settings,
-  cliRunner: CliRunner = defaultCliRunner,
+  cliRunner: CliRunner,
 ): Promise<ApplyRemoteAccessResult> {
   const updatedRemoteAccess = cloneRemoteAccess(settings.remoteAccess);
   const before = await getRemoteAccessStatus(settings, cliRunner);
 
   if (!MODES.includes(targetMode)) {
-    return {
-      ok: false,
-      status: before,
-      updatedRemoteAccess,
-      error: 'โหมดการเข้าถึงระยะไกลไม่ถูกต้อง',
-    };
+    return { ok: false, status: before, updatedRemoteAccess, error: 'โหมดการเข้าถึงระยะไกลไม่ถูกต้อง' };
   }
 
   const port = settings.server?.port;
@@ -322,61 +465,84 @@ export async function applyRemoteAccessMode(
     return { ok: false, status: before, updatedRemoteAccess, error: 'พอร์ตของเซิร์ฟเวอร์ไม่ถูกต้อง' };
   }
 
-  await teardownDoors(cliRunner, settings, before, targetMode);
+  const teardownError = await teardownDoors(cliRunner, settings, before, targetMode);
+  if (teardownError) {
+    const status = await getRemoteAccessStatus(settings, cliRunner);
+    return {
+      ok: false,
+      status,
+      updatedRemoteAccess,
+      error: `ปิดประตูเดิมไม่ครบถ้วน จึงยังไม่เปิดประตูใหม่: ${teardownError}`,
+    };
+  }
 
   let error: string | undefined;
   if (targetMode === 'off') {
     updatedRemoteAccess.mode = 'off';
   } else if (targetMode === 'tailscale-funnel' || targetMode === 'tailscale-serve') {
-    if (!before.tailscale.installed) {
-      error = `ยังไม่ได้ติดตั้ง Tailscale บนเครื่องนี้ — ติดตั้งจาก ${TAILSCALE_INSTALL_URL} แล้วล็อกอิน ก่อนเปิดโหมดนี้`;
-    } else if (!before.tailscale.loggedIn) {
-      error = TAILSCALE_LOGGED_OUT_MESSAGE;
+    const opened = await openTailscaleDoor(cliRunner, before, port, targetMode);
+    if (opened.ok) {
+      if (targetMode === 'tailscale-funnel') updatedRemoteAccess.tailscaleFunnel.url = opened.url;
+      else updatedRemoteAccess.tailscaleServe.url = opened.url;
+      updatedRemoteAccess.mode = targetMode;
     } else {
-      const args =
-        targetMode === 'tailscale-funnel'
-          ? ['funnel', '--bg', `http://127.0.0.1:${port}`]
-          : ['serve', '--bg', `http://127.0.0.1:${port}`];
-      const result = await tryRun(cliRunner, 'tailscale', args);
-      if (!result.ok) {
-        const detail = cleanErrorText(`${result.stderr} ${result.stdout}`);
-        const looksLikeAcl = /funnel|acl|nodeattr|permission|denied/i.test(detail);
-        error =
-          targetMode === 'tailscale-funnel'
-            ? `เปิด Tailscale Funnel ไม่สำเร็จ${looksLikeAcl ? ` — ตรวจสิทธิ์ Funnel ACL ที่ ${TAILSCALE_ACL_URL}` : ''}` +
-              `${detail ? ` (${detail})` : ''}`
-            : `เปิด Tailscale Serve ไม่สำเร็จ${detail ? ` (${detail})` : ''}`;
-      } else {
-        const url = before.tailscale.dnsName ? `https://${before.tailscale.dnsName}` : '';
-        if (targetMode === 'tailscale-funnel') updatedRemoteAccess.tailscaleFunnel.url = url;
-        else updatedRemoteAccess.tailscaleServe.url = url;
-        updatedRemoteAccess.mode = targetMode;
-      }
+      // Teardown succeeded, so no door is open now.
+      updatedRemoteAccess.mode = 'off';
+      error = opened.error;
     }
   } else {
-    const tunnel = updatedRemoteAccess.cloudflareTunnel;
-    const hostname = tunnel.hostname.trim();
-    if (hostname.toLocaleLowerCase().includes(CLOUDFLARE_QUICK_TUNNEL_HOST)) {
-      error = 'ปฏิเสธลิงก์ Quick Tunnel (trycloudflare.com) — ต้องใช้ Named Tunnel ที่ผูกโดเมนส่วนตัวของเจ้าของเท่านั้น';
-    } else if (!before.cloudflare.installed) {
-      error = `ยังไม่ได้ติดตั้ง cloudflared — ${CLOUDFLARE_SETUP_MESSAGE}`;
-    } else if (!before.cloudflare.configured) {
-      error = CLOUDFLARE_SETUP_MESSAGE;
+    const blocker = cloudflareBlocker(before, updatedRemoteAccess);
+    if (blocker) {
+      updatedRemoteAccess.mode = 'off';
+      error = blocker;
     } else {
       try {
-        const started = await cliRunner('cloudflared', ['tunnel', 'run', tunnel.tunnelName], {
+        const started = await cliRunner('cloudflared', ['tunnel', 'run', updatedRemoteAccess.cloudflareTunnel.tunnelName], {
           timeoutMs: CLI_TIMEOUT_MS,
           background: true,
         });
-        managedCloudflareStop = started.stop ?? managedCloudflareStop;
+        const handle: ManagedTunnel = { stop: started.stop ?? (() => undefined), waitExit: started.waitExit, running: true };
+        managedTunnel = handle;
+        if (handle.waitExit) {
+          void handle.waitExit().then(() => {
+            handle.running = false;
+            if (managedTunnel === handle) managedTunnel = null;
+          });
+        }
         updatedRemoteAccess.mode = 'cloudflare-tunnel';
       } catch (cause) {
-        error = `เริ่ม Cloudflare Tunnel ไม่สำเร็จ: ${cleanErrorText(String(cause))}`;
+        updatedRemoteAccess.mode = 'off';
+        const record = asRecord(cause);
+        const detail = cleanErrorText(String(record?.stderr ?? cause));
+        error = `เริ่ม Cloudflare Tunnel ไม่สำเร็จ${detail ? ` (${detail})` : ''}`;
       }
     }
   }
 
-  const statusSettings: Settings = { ...settings, remoteAccess: updatedRemoteAccess };
-  const status = await getRemoteAccessStatus(statusSettings, cliRunner);
+  const status = await getRemoteAccessStatus({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
   return { ok: error === undefined, status, updatedRemoteAccess, ...(error ? { error } : {}) };
+}
+
+/**
+ * Switches the active door. Requires the app to run on the main PC
+ * (loopback-direct) — W3 enforces that before calling this function.
+ * Calls are serialized: the next switch starts only after the previous one
+ * has fully torn down and reopened its door.
+ */
+export async function applyRemoteAccessMode(
+  targetMode: RemoteAccessMode,
+  settings: Settings,
+  cliRunner: CliRunner = defaultCliRunner,
+): Promise<ApplyRemoteAccessResult> {
+  const previous = switchQueue;
+  let release!: () => void;
+  switchQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await applyRemoteAccessModeUnlocked(targetMode, settings, cliRunner);
+  } finally {
+    release();
+  }
 }
