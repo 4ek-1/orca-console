@@ -566,22 +566,23 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   const body = asRecord(await readJsonBody(ctx.req, AUTH_BODY_LIMIT));
   const currentPassword = stringValue(body?.currentPassword, PASSWORD_MAX_LEN + 1);
   const newPassword = stringValue(body?.newPassword, PASSWORD_MAX_LEN + 1);
-  const signOutAllDevices = body?.signOutAllDevices === true || body?.allDevices === true;
+  // W4 sends `revokePairedDevices`; the design/owner wording uses
+  // `signOutAllDevices`. Both mean the same change-time checkbox.
+  const revokeDevices = body?.signOutAllDevices === true
+    || body?.revokePairedDevices === true
+    || body?.allDevices === true;
 
-  const changed = await ctx.store.changePassword(currentPassword, newPassword);
+  const changed = await ctx.store.changePassword(currentPassword, newPassword, {
+    keepSessionToken: ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined,
+    revokeDevices,
+  });
   if (!changed) {
     sendJson(ctx.res, 400, { error: 'รหัสผ่านปัจจุบันไม่ถูกต้อง' });
     return;
   }
-  if (signOutAllDevices) ctx.store.revokeAllPairedDevices();
-
-  const headers: Record<string, string> = {};
-  if (ctx.auth.method === 'password') {
-    // `changePassword` clears every password session; keep this caller signed in.
-    const session = await ctx.store.createSession(false, 'web', 'รหัสผ่าน', ctx.now());
-    headers['set-cookie'] = sessionCookie(session.token, SESSION_WEB_MS / 1000, ctx.https);
-  }
-  sendJson(ctx.res, 200, { ok: true }, headers);
+  // The caller's own password session is kept by the store; the session
+  // cookie on this browser therefore stays valid without a new one.
+  sendJson(ctx.res, 200, { ok: true });
 }
 
 async function handleState(ctx: ApiRouteContext): Promise<void> {

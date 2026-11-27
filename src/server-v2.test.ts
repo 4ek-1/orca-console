@@ -414,12 +414,17 @@ test('Bearer, UNC 400, path traversal 404 และ fail-closed 503 เมื่
 test('เปลี่ยนรหัสผ่าน: ไม่เพิกถอนมือถือเมื่อไม่ติ๊ก และเพิกถอนทั้งหมดเมื่อติ๊ก', async () => {
   const store = await tempStore();
   const base = await start(store);
-  let cookie = await setupPassword(base);
+  const cookie = await setupPassword(base);
 
   const pairing = await (await post(base, '/api/pairing/create', {}, { cookie })).json();
   const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือ' }, proxyHeaders);
   assert.equal(redeemed.status, 200);
   const deviceToken = (await redeemed.json()).token as string;
+
+  // A second password session must be cleared while the caller stays signed in.
+  const otherSession = await login(base, PASSWORD);
+  assert.equal(otherSession.status, 200);
+  const otherCookie = (otherSession.headers.get('set-cookie') || '').split(';')[0];
 
   const firstChange = await post(base, '/api/change-password', {
     currentPassword: PASSWORD,
@@ -427,18 +432,18 @@ test('เปลี่ยนรหัสผ่าน: ไม่เพิกถอ
     signOutAllDevices: false,
   }, { cookie });
   assert.equal(firstChange.status, 200);
-  const refreshed = firstChange.headers.get('set-cookie');
-  assert.ok(refreshed);
-  cookie = refreshed.split(';')[0];
   assert.equal((await fetch(`${base}/api/state`, { headers: { cookie } })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: otherCookie } })).status, 401);
   assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${deviceToken}` } })).status, 200);
 
+  // W4 sends `revokePairedDevices`; it is accepted as the same checkbox.
   const secondChange = await post(base, '/api/change-password', {
     currentPassword: 'new-password-123',
     newPassword: 'another-password-123',
-    signOutAllDevices: true,
+    revokePairedDevices: true,
   }, { cookie });
   assert.equal(secondChange.status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie } })).status, 200);
   assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${deviceToken}` } })).status, 401);
   assert.equal((await login(base, PASSWORD)).status, 401);
   assert.equal((await login(base, 'another-password-123')).status, 200);
