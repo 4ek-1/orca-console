@@ -155,6 +155,8 @@
     remote: null,
     health: null,
     deptBots: {},
+    deptRecords: [],
+    deptSync: null,
     pendingPairCode: null,
     ui: { collapsedDepts: {}, advancedDepts: {}, selectedMode: null },
     lockoutTimer: null,
@@ -550,12 +552,14 @@
   App.emptyDepartment = DEFAULT_DEPARTMENT;
 
   App.departmentsConfig = function () {
-    var config = (App.state && App.state.departmentsConfig) || App.config || {};
+    var config = App.config || {};
     return {
+      version: number(config.version, 1),
       hidden: Array.isArray(config.hidden) ? config.hidden.slice() : [],
       overrides: config.overrides && typeof config.overrides === 'object' ? config.overrides : {},
       custom: Array.isArray(config.custom) ? config.custom.slice() : [],
-      syncedAt: config.syncedAt || null
+      discoveredBotsCache: config.discoveredBotsCache || null,
+      syncedAt: (App.deptSync && App.deptSync.syncedAt) || config.syncedAt || null
     };
   };
 
@@ -564,6 +568,24 @@
     var overrides = config.overrides || {};
     var seen = {};
     var list = [];
+    function hiddenFor(key, recordHidden) {
+      var override = overrides[key];
+      return !!recordHidden || config.hidden.indexOf(key) !== -1 || !!(override && override.hidden);
+    }
+    // W3 ส่งรายการแผนกที่รวมจากซันเดย์ + Orca CLI + custom แล้ว (source of truth)
+    (App.deptRecords || []).forEach(function (record) {
+      if (!record || !record.key || seen[record.key]) return;
+      seen[record.key] = true;
+      var override = overrides[record.key] || {};
+      list.push({
+        key: record.key,
+        label: override.label || record.label || record.key,
+        bot: record.bot || '',
+        custom: record.source === 'custom',
+        hidden: hiddenFor(record.key, record.hidden),
+        available: record.available !== false
+      });
+    });
     var optionsDepts = (App.options && App.options.departments) || {};
     Object.keys(optionsDepts).forEach(function (key) {
       if (seen[key]) return;
@@ -574,7 +596,7 @@
         label: (overrides[key] && overrides[key].label) || def.label || key,
         bot: def.bot || App.deptBots[key] || '',
         custom: false,
-        hidden: config.hidden.indexOf(key) !== -1
+        hidden: hiddenFor(key, false)
       });
     });
     (config.custom || []).forEach(function (entry) {
@@ -585,7 +607,7 @@
         label: (overrides[entry.key] && overrides[entry.key].label) || entry.label || entry.key,
         bot: entry.bot || App.deptBots[entry.key] || '',
         custom: true,
-        hidden: config.hidden.indexOf(entry.key) !== -1
+        hidden: hiddenFor(entry.key, false)
       });
     });
     Object.keys((App.profile && App.profile.departments) || {}).forEach(function (key) {
@@ -596,7 +618,7 @@
         label: (overrides[key] && overrides[key].label) || key,
         bot: App.deptBots[key] || '',
         custom: false,
-        hidden: config.hidden.indexOf(key) !== -1
+        hidden: hiddenFor(key, false)
       });
     });
     list.forEach(function (item) {
@@ -721,36 +743,58 @@
     return merged;
   }
 
+  function makeDepartmentsConfig(input) {
+    var raw = input || {};
+    return {
+      version: number(raw.version, 1),
+      hidden: Array.isArray(raw.hidden) ? raw.hidden.slice() : [],
+      overrides: raw.overrides && typeof raw.overrides === 'object' && !Array.isArray(raw.overrides) ? raw.overrides : {},
+      custom: Array.isArray(raw.custom) ? raw.custom.slice() : [],
+      discoveredBotsCache: raw.discoveredBotsCache && typeof raw.discoveredBotsCache === 'object'
+        ? raw.discoveredBotsCache : null
+    };
+  }
+
+  function normalizeDeptRecord(record) {
+    if (!record || !record.key) return null;
+    return {
+      key: String(record.key),
+      label: String(record.label || record.key),
+      bot: record.bot ? String(record.bot) : '',
+      source: record.source || 'sunday',
+      hidden: !!record.hidden,
+      available: record.available !== false
+    };
+  }
+
   function normalizeDepartmentsPayload(data) {
     if (!data) return;
     if (Array.isArray(data)) {
-      data.forEach(function (dept) {
-        if (dept && dept.key) App.deptBots[dept.key] = dept.bot || '';
-      });
+      App.deptRecords = data.map(normalizeDeptRecord).filter(Boolean);
+      App.deptRecords.forEach(function (record) { App.deptBots[record.key] = record.bot || ''; });
       return;
     }
-    if (data.hidden || data.overrides || data.custom || data.syncedAt) {
-      App.config = {
-        hidden: Array.isArray(data.hidden) ? data.hidden : (App.config && App.config.hidden) || [],
-        overrides: data.overrides && typeof data.overrides === 'object' ? data.overrides : (App.config && App.config.overrides) || {},
-        custom: Array.isArray(data.custom) ? data.custom : (App.config && App.config.custom) || [],
-        syncedAt: data.syncedAt || (App.config && App.config.syncedAt) || null
-      };
-      if (App.state) App.state.departmentsConfig = App.config;
+    // W3: { departments: DepartmentRecord[], warnings, usedCache, syncedAt, config } จาก
+    // GET /api/state, GET /api/departments และ POST /api/departments/config
+    if (data.config && typeof data.config === 'object') {
+      App.config = makeDepartmentsConfig(data.config);
+    } else if (data.hidden !== undefined || data.overrides !== undefined || data.custom !== undefined || data.discoveredBotsCache !== undefined) {
+      App.config = makeDepartmentsConfig(data);
     }
-    var list = data.departments;
-    if (Array.isArray(list)) {
-      list.forEach(function (dept) {
-        if (dept && dept.key) {
-          App.deptBots[dept.key] = dept.bot || '';
-          if (dept.label) App.deptBots['__label__' + dept.key] = dept.label;
-        }
-      });
-    } else if (list && typeof list === 'object') {
-      Object.keys(list).forEach(function (key) {
-        if (list[key] && list[key].bot) App.deptBots[key] = list[key].bot;
+    if (Array.isArray(data.departments)) {
+      App.deptRecords = data.departments.map(normalizeDeptRecord).filter(Boolean);
+      App.deptRecords.forEach(function (record) { App.deptBots[record.key] = record.bot || ''; });
+    } else if (data.departments && typeof data.departments === 'object') {
+      // โครงสร้างไฟล์ options ของซันเดย์ (fallback สำหรับเซิร์ฟเวอร์รุ่นเก่า)
+      Object.keys(data.departments).forEach(function (key) {
+        if (data.departments[key] && data.departments[key].bot) App.deptBots[key] = data.departments[key].bot;
       });
     }
+    App.deptSync = {
+      syncedAt: data.syncedAt || null,
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      usedCache: !!data.usedCache
+    };
   }
 
   App.ensureProfileDepartments = function (profile) {
@@ -767,12 +811,12 @@
     App.state.settings = mergeSettings(state.settings);
     App.options = state.options || {};
     App.warnings = Array.isArray(state.warnings) ? state.warnings : [];
-    App.config = {
-      hidden: Array.isArray(state.departmentsConfig && state.departmentsConfig.hidden) ? state.departmentsConfig.hidden : [],
-      overrides: (state.departmentsConfig && state.departmentsConfig.overrides) || {},
-      custom: (state.departmentsConfig && state.departmentsConfig.custom) || [],
-      syncedAt: (state.departmentsConfig && state.departmentsConfig.syncedAt) || null
-    };
+    App.deptBots = {};
+    App.deptRecords = [];
+    App.deptSync = null;
+    App.config = makeDepartmentsConfig(null);
+    normalizeDepartmentsPayload(state.departments);
+    if (!state.departments) normalizeDepartmentsPayload(state.departmentsConfig);
     if (state.remoteAccess && state.remoteAccess.options) {
       App.remote = state.remoteAccess;
     } else {
@@ -1245,14 +1289,15 @@
   App.saveDepartmentsConfig = async function (patch) {
     var current = App.departmentsConfig();
     var next = {
+      version: number(current.version, 1),
       hidden: patch.hidden !== undefined ? patch.hidden : current.hidden,
       overrides: patch.overrides !== undefined ? patch.overrides : current.overrides,
-      custom: patch.custom !== undefined ? patch.custom : current.custom
+      custom: patch.custom !== undefined ? patch.custom : current.custom,
+      discoveredBotsCache: current.discoveredBotsCache || null
     };
-    App.config = Object.assign({}, current, next);
-    if (App.state) App.state.departmentsConfig = App.config;
+    App.config = makeDepartmentsConfig(next);
     try {
-      var response = await App.api('/api/departments/config', { method: 'POST', body: next });
+      var response = await App.api('/api/departments/config', { method: 'POST', body: { config: next } });
       normalizeDepartmentsPayload(response);
       App.ensureProfileDepartments(App.profile);
       renderAll();
@@ -1414,27 +1459,29 @@
         body: {
           currentPassword: payload.currentPassword,
           newPassword: payload.newPassword,
-          revokePairedDevices: !!payload.revokePairedDevices
+          signOutAllDevices: !!payload.signOutAllDevices
         }
       });
-      App.toast(payload.revokePairedDevices
-        ? 'เปลี่ยนรหัสผ่านแล้ว และเพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด'
+      App.toast(payload.signOutAllDevices
+        ? 'เปลี่ยนรหัสผ่านแล้ว และออกจากระบบทุกเครื่องที่จับคู่ไว้'
         : 'เปลี่ยนรหัสผ่านแล้ว (มือถือที่จับคู่ไว้ยังใช้งานได้)', 'ok');
-      if (payload.revokePairedDevices) await App.refreshDevices(true);
+      if (payload.signOutAllDevices) await App.refreshDevices(true);
       App.renderView();
     } catch (error) { App.toast(error.message, 'danger'); }
   };
 
-  App.logoutPasswordSessions = async function () {
+  App.logoutAllSessions = async function () {
     var ok = await App.confirm({
-      title: 'ออกจากระบบทุกเซสชันรหัสผ่าน',
-      message: 'ล้างเซสชันที่ล็อกอินด้วยรหัสผ่านทั้งหมด (อุปกรณ์ที่จับคู่ไว้ไม่ถูกเพิกถอน)',
-      confirmLabel: 'ออกจากระบบทุกเซสชัน'
+      title: 'ออกจากระบบทุกเซสชัน',
+      message: 'ล้างเซสชันรหัสผ่านทั้งหมดและเพิกถอนอุปกรณ์ที่จับคู่ไว้ทั้งหมดหรือไม่',
+      confirmLabel: 'ออกจากระบบทุกเซสชัน',
+      danger: true
     });
     if (!ok) return;
     try {
-      await App.api('/api/logout', { method: 'POST', body: { allPasswordSessions: true } });
-      App.toast('ออกจากระบบทุกเซสชันรหัสผ่านแล้ว', 'ok');
+      await App.api('/api/logout', { method: 'POST', body: { allDevices: true } });
+      App.authenticated = false;
+      global.location.reload();
     } catch (error) { App.toast(error.message, 'danger'); }
   };
 

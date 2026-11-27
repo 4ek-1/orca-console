@@ -80,7 +80,7 @@
           if (!trimmed) { app.toast('กรุณากรอกชื่อแผนก', 'danger'); return; }
           var config2 = app.departmentsConfig();
           var overrides = Object.assign({}, config2.overrides);
-          overrides[renameKey] = { label: trimmed };
+          overrides[renameKey] = Object.assign({}, overrides[renameKey] || {}, { label: trimmed });
           app.saveDepartmentsConfig({ overrides: overrides });
         });
       }

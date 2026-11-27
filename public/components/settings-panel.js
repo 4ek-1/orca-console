@@ -223,7 +223,7 @@
       '<div class="card-head"><h2 id="secTitle">5. ความปลอดภัย & การสำรองข้อมูล</h2></div>' +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-change-password>เปลี่ยนรหัสผ่าน</button>' +
-      '<button type="button" class="ghost" data-logout-passwords>ออกจากระบบทุกเซสชันรหัสผ่าน</button>' +
+      '<button type="button" class="ghost" data-logout-all>ออกจากระบบทุกเซสชัน (รวมอุปกรณ์ที่จับคู่)</button>' +
       '</div>' +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-export-backup>ส่งออกข้อมูลสำรอง (.json)</button>' +
@@ -299,7 +299,7 @@
         return {
           currentPassword: currentPassword,
           newPassword: newPassword,
-          revokePairedDevices: form.querySelector('[data-revoke-paired]').checked
+          signOutAllDevices: form.querySelector('[data-revoke-paired]').checked
         };
       }
     }).then(function (payload) {
@@ -325,7 +325,7 @@
         if (button.hasAttribute('data-revoke-device')) { app.revokeDevice(button.getAttribute('data-revoke-device')); return; }
         if (button.hasAttribute('data-revoke-all')) { app.revokeAllDevices(); return; }
         if (button.hasAttribute('data-change-password')) { openChangePassword(app); return; }
-        if (button.hasAttribute('data-logout-passwords')) { app.logoutPasswordSessions(); return; }
+        if (button.hasAttribute('data-logout-all')) { app.logoutAllSessions(); return; }
         if (button.hasAttribute('data-export-backup')) { app.exportBackup(); return; }
         if (button.hasAttribute('data-import-backup')) {
           var input = root.querySelector('[data-backup-file]');
