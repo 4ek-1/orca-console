@@ -1,6 +1,6 @@
 # 4. เกณฑ์ตรวจรับ (Acceptance Criteria)
 
-เกณฑ์ตรวจรับแบ่งออกเป็น 2 ฝ่ายชัดเจนตามนโยบายการตรวจงานของโปรเจกต์ และครอบคลุมทั้งคำตัดสินเจ้าของ 9 ข้อ และผลตรวจความปลอดภัยก่อนเปิด Public (High / Medium / Low):
+เกณฑ์ตรวจรับแบ่งออกเป็น 2 ฝ่ายชัดเจนตามนโยบายการตรวจงานของโปรเจกต์ และครอบคลุมคำตัดสินเจ้าของครบทุกข้อ (รอบเดิม 9 ข้อ + รอบ 28 พ.ย. เรื่องจับคู่มือถือสไตล์ Orca, 4 โหมดระยะไกล, rate limiting/lockout, เกณฑ์โควตาไดนามิกจากซันเดย์) รวมถึงผลตรวจความปลอดภัยก่อนเปิด Public:
 - **ส่วน A: คนตรวจลงมือ (Hands-on Verifier)** — ลงมือรันคำสั่ง ทดสอบ API/ความปลอดภัย คลิก UI และตรวจผลจริง (Antigravity `claude-opus-5-5-medium`, สูงสุด `high`, สำรอง Codex `gpt-6.2-sol` `medium`, ตรวจ 1:1 ต่อชิ้นงาน + ทดสอบรวม)
 - **ส่วน B: คนตรวจพิจารณา (Design & Code Reviewer)** — อ่านแบบและโค้ดเพื่อตรวจสถาปัตยกรรม ความปลอดภัย และความสอดคล้องกับข้อกำหนดก่อนเปิด Public และปล่อย Release (Claude Opus 5.5 `high`, สำรอง Antigravity `gemini-4-neon-high`, ตัวเดียว)
 
@@ -11,69 +11,66 @@
 ### A0. ขั้นเตรียมการ และความพร้อมก่อนเปิด Public (หลัง Integration)
 | รหัส | ขั้นตอน / คำสั่งที่รันจริง | ผลลัพธ์ที่คาดหวัง (ผ่านเมื่อ) |
 |---|---|---|
-| H0-1 | `git tag -l -n1 web-v1` และ `git rev-list -n 1 web-v1` | มี tag `web-v1` ชี้ไปที่ commit `e39f48e` (commit ล่าสุดของ `main` เดิม) |
+| H0-1 | `git tag -l -n1 web-v1` และ `git rev-list -n 1 web-v1` | มี tag `web-v1` ชี้ไปที่ commit `e39f48e` |
 | H0-2 | `npm.cmd test` บน branch งานหลังรวมโค้ด | เทสต์เดิมใน `dist/app.test.js` ผ่าน 100% ไม่มีเทสต์เดิมถูกข้ามหรือลบ |
-| H0-3 | `npm.cmd start` แล้วตรวจ listener ด้วย `netstat -ano \| findstr :3000` และเปิด `http://127.0.0.1:3000` | ฟังเฉพาะ `127.0.0.1:3000` (**ไม่พบ** `0.0.0.0:3000`); รุ่นหน้าเว็บยังเปิดใช้งาน ตั้งรหัส ล็อกอิน และบันทึกโปรไฟล์ได้ตามปกติ |
-| H0-4 | ตรวจไฟล์ `LICENSE`, `README.md`, และรัน `git check-ignore -v .env .env.local .npmrc sample.key sample.pem sample.jks data/settings.json` | มีไฟล์ `LICENSE` แบบ MIT; `README.md` ระบุขั้นต่ำ Node.js 22 LTS + ลิงก์ `https://nodejs.org/`; `git check-ignore` ยืนยันว่าไฟล์ secret/key/data ทุกตัวถูก ignore |
-| H0-5 | รัน grep ตรวจข้อมูลส่วนตัว/path เครื่องจริง และตรวจ git log email | ไม่พบ path เครื่องจริง, IP จริง, หรืออีเมลส่วนตัวใน tracked files และ commit ใช้ GitHub noreply email |
+| H0-3 | `npm.cmd start` แล้วตรวจ `netstat -ano \| findstr :3000` และเปิด `http://127.0.0.1:3000` | ฟังเฉพาะ `127.0.0.1:3000` (**ไม่พบ** `0.0.0.0:3000`); รุ่นหน้าเว็บยังใช้งานได้ปกติ |
+| H0-4 | ตรวจ `LICENSE`, `README.md`, และ `git check-ignore -v .env .env.local .npmrc sample.key sample.pem sample.jks data/settings.json data/devices.json` | มี `LICENSE` (MIT); `README.md` ระบุ Node.js 22 LTS + `https://nodejs.org/` + 4 โหมดระยะไกล + ระบบจับคู่; ไฟล์ secret/data ทุกตัวถูก ignore |
+| H0-5 | รัน grep ตรวจข้อมูลส่วนตัว/path เครื่องจริง/IP จริง/อีเมลจริง และตรวจ git log email | ไม่พบข้อมูลส่วนตัวใน tracked files และ commit ใช้ GitHub noreply email |
 
-### A1. ตรวจชิ้นงาน W1 (Core Schema v2, Store, Migration, Policy, Path Guard & Async Crypto)
+### A1. ตรวจชิ้นงาน W1 (Core Schema v2, Store, Pairing & Hashed Devices, Policy, Path Guard & Async Crypto)
 ```powershell
 npm.cmd run build; node --test dist/store.test.js
 ```
 | รหัส | เงื่อนไขที่ต้องทดสอบจริง | ผลลัพธ์ที่คาดหวัง |
 |---|---|---|
-| H1-1 | Migration จาก v1: วางไฟล์ `settings.json` และโปรไฟล์รูปแบบ `web-v1` ลง temp `DATA_DIR` แล้วเรียก `store.init()` | สร้างโฟลเดอร์สำรอง `backups/pre-v2-*` ก่อน, โหลดโปรไฟล์เดิมได้โดยไม่เสีย `workers`/`reviewers`, เติม default `server.bindHost === "127.0.0.1"`, `escalation`, `swarm` (`quotaGuardMinRemainingPercent: 30`), `autoPick`, `blocked` ครบ |
-| H1-2 | กฎตัวสำรอง & ห้ามซ้ำ: บันทึกรายการ 11 ตัว (หลัก 1 + สำรอง 10) vs 12 ตัว vs มีตัวซ้ำใน `workers`, `reviewers`, `escalationWorkers` | 11 ตัวไม่ซ้ำผ่าน; 12 ตัวปฏิเสธด้วย Error ภาษาไทย; ตัวซ้ำปฏิเสธด้วย Error ภาษาไทย |
-| H1-3 | กฎ Escalation & Swarm bounds: ทดสอบ `failThreshold=0/11`, `swarm.maxWorkers=1/6`, `quotaGuardMinRemainingPercent=-1/91` และ `quotaGuardMinRemainingPercent=0` | ปฏิเสธค่านอกช่วงทั้งหมดด้วย Error ภาษาไทย; ค่า `0` (ปิดเกณฑ์เสริม) และ `30` ผ่าน |
+| H1-1 | Migration v1→v2: วาง `settings.json` และโปรไฟล์ `web-v1` ลง temp `DATA_DIR` แล้วเรียก `store.init()` | สร้าง `backups/pre-v2-*` ก่อน, เติม `server.bindHost === "127.0.0.1"`, `remoteAccess.mode === "off"`, `remoteAccess.preferredMode === "tailscale-funnel"`, `escalation`, `swarm` (`quotaGuardMinRemainingPercent: 30`), `autoPick`, `blocked` ครบโดยไม่เสียข้อมูลเดิม |
+| H1-2 | กฎตัวสำรอง & ห้ามซ้ำ: 11 ตัว vs 12 ตัว vs ซ้ำใน `workers`, `reviewers`, `escalationWorkers` | 11 ตัวไม่ซ้ำผ่าน; 12 ตัวและตัวซ้ำปฏิเสธด้วย Error ภาษาไทย |
+| H1-3 | กฎ Escalation & Swarm bounds (`failThreshold` 1..10, `swarm.maxWorkers` 2..5, `quotaGuardMinRemainingPercent` 0..90) | ปฏิเสธค่านอกช่วงทั้งหมด; ค่า `0` และ `30` ผ่าน |
 | H1-4 | `active-profile.json`: เรียก `setActive(...)` แล้วอ่านไฟล์ JSON ตรง | มี `schemaVersion: 2`, `coordinatorProvider`, `globalBlocked`, `departments[k].blocked`, `workers[].resolvedSlug`, `escalation.effectiveStrategy`, `swarm.reviewerRatio === "1:1"`, `swarm.quotaGuardMinRemainingPercent` |
-| H1-5 | Persistent Sessions: สร้าง session แบบ `rememberMe: true` (30 วัน) แล้วสร้าง `Store` instance ใหม่ชี้ `DATA_DIR` เดิม | `verifySession(rawToken)` ยังผ่าน, อายุห่าง ~30 วัน, และตรวจใน `sessions.json` ต้อง **ไม่พบ** raw token (เก็บเฉพาะ SHA-256 hex) |
-| H1-6 | คำเตือน: ทดสอบโปรไฟล์ที่ (ก) ตัวหลักค่ายผู้ประสาน (ข) คนตรวจค่ายเดียวกับคนทำ (ค) โมเดลหาย (ง) ตรง `globalBlocked` หรือ `dept.blocked` (จ) เปิด Swarm แต่ปิดคนตรวจ | `evaluateWarnings` คืนคำเตือนครบทั้ง 5 กรณี แต่ยังเรียก `saveProfile()` ผ่าน (เตือนไม่บังคับ) |
-| H1-7 | **[Security High] Fail-closed เมื่อ `settings.json` เสียหาย:** เขียน JSON พัง (`"{broken"`) ลง `settings.json` แล้วเรียก `store.init()` / `store.getSettings()` / `store.setupPasswordAtomic(...)` | โยน `SettingsCorruptError`, `hasCorruptSettings() === true`, **ไม่** ถอยกลับเป็นสภาพไร้รหัส, และไฟล์ `settings.json` เดิมไม่ถูกเขียนทับ |
-| H1-8 | **[Security High] Atomic First-time Setup:** เรียก `Promise.allSettled([store.setupPasswordAtomic('pass-1111'), store.setupPasswordAtomic('pass-2222')])` พร้อมกันบน `DATA_DIR` ว่าง | สำเร็จเพียง **1 รายการ** อีกรายการถูกปฏิเสธด้วย `SetupConflictError` และรหัสที่ยืนยันได้ตรงกับรายการที่ชนะเท่านั้น |
-| H1-9 | **[Security Medium] Path Guard (ห้าม UNC / นอกโฟลเดอร์อนุญาต / Symlink Escape):** เรียก `validateAllowedReadPath` ด้วย `\\192.168.1.x\share\a.json`, `//192.168.1.x/share/a.json`, `\\?\C:\Windows\win.ini`, ไฟล์ `.txt`, path นอก `allowedRoots`, และ symlink ใน `allowedRoots` ที่ชี้ไปไฟล์นอกขอบเขต | ปฏิเสธทุกกรณีด้วย Error ภาษาไทย; ยอมรับเฉพาะไฟล์ `.json` ที่ canonical path อยู่ภายใน `allowedRoots` และ `store.options()` คืนเฉพาะ `optionsByProvider` + `departments` |
-| H1-10 | **[Security Medium] Async `scrypt` & Password Bounds:** ทดสอบ `hashPasswordAsync` / `verifyPasswordAsync` ด้วยรหัสยาว 7 ตัว, 129 ตัว, และ 16 ตัว | `<8` และ `>128` ถูกปฏิเสธก่อน hash; 16 ตัวทำงานแบบ async (ไม่บล็อก timer/event loop) และเทียบผ่านด้วย `timingSafeEqual` |
+| H1-5 | Persistent Sessions (Fallback รหัสผ่าน): สร้าง session `rememberMe: true` (30 วัน) แล้วสร้าง `Store` ใหม่ชี้ `DATA_DIR` เดิม | `verifySession(rawToken)` ผ่าน, อายุ ~30 วัน, ใน `sessions.json` **ไม่พบ** raw token (เก็บเฉพาะ SHA-256 hex) |
+| H1-6 | คำเตือน 5 กรณี (ค่ายผู้ประสาน, คนตรวจค่ายเดียวกับคนทำ, โมเดลหาย, `globalBlocked`/`dept.blocked`, Swarm ปิดคนตรวจ) | `evaluateWarnings` คืนครบทั้ง 5 กรณี แต่ `saveProfile()` ยังผ่าน (เตือนไม่บังคับ) |
+| H1-7 | **[Security] Fail-closed & Atomic Setup:** (ก) เขียน `"{broken"` ลง `settings.json` (ข) เรียก `setupPasswordAtomic` พร้อมกัน 2 ตัวบน `DATA_DIR` ว่าง | (ก) โยน `SettingsCorruptError` ไม่เขียนทับไฟล์เดิม (ข) สำเร็จ 1 ตัว อีกตัวได้ `SetupConflictError` |
+| H1-8 | **[Security] Path Guard & Async `scrypt`:** ทดสอบ UNC (`\\192.168.1.x\share\a.json`), device path (`\\?\C:\a.json`), symlink escape, นอก allowed root, และรหัสผ่านยาว 7/129/16 ตัว | ปฏิเสธ path นอกขอบเขต/UNC/symlink ทุกเคส; `store.options()` กรองเฉพาะฟิลด์ตาม schema; ปฏิเสธรหัส `<8`/`>128`, 16 ตัวทำงานแบบ async |
+| H1-9 | **[Pairing] Single-use & Atomic Redeem:** สร้างรหัสจับคู่ด้วย `createPairingCode()` แล้วเรียก `redeemPairingCodeAtomic` 2 ครั้ง (ทั้งแบบลำดับและพร้อมกัน) | สำเร็จเพียง **1 ครั้ง** ได้ 256-bit device token; ครั้งที่ 2 ล้มเหลว (`invalid_or_expired`) |
+| H1-10 | **[Pairing] หมดอายุ ~10 นาที:** สร้างรหัสที่เวลา `t0` แล้วเรียก `redeemPairingCodeAtomic` ที่ `t0 + 10*60*1000 + 1` | ถูกปฏิเสธด้วย `invalid_or_expired` |
+| H1-11 | **[Pairing] Hash-Only Storage & Revoke & Backup:** ตรวจเนื้อหาไฟล์ `devices.json` บนดิสก์, เรียก `verifyDeviceToken` (ตรวจ `lastUsedAt`), เรียก `revokePairedDevice(id)`, และเรียก `exportBackup()` | **ไม่พบ** raw pairing code หรือ raw device token ใน `devices.json` (เก็บเฉพาะ SHA-256 hex); หลัง revoke แล้ว `verifyDeviceToken` คืน `null` ทันที; `exportBackup()` ไม่มีข้อมูล `devices.json`/`sessions.json` |
 
-### A2. ตรวจชิ้นงาน W2 (Orca CLI Adapters, Dynamic Departments, Quota & Auto-pick)
+### A2. ตรวจชิ้นงาน W2 (Orca CLI, Remote Access 4 Modes, Dynamic Departments, Dynamic Quota & Auto-pick)
 ```powershell
 npm.cmd run build; node --test dist/adapters/adapters.test.js
 ```
 | รหัส | เงื่อนไขที่ต้องทดสอบจริง | ผลลัพธ์ที่คาดหวัง |
 |---|---|---|
-| H2-1 | รายชื่อแผนกอัตโนมัติ: จำลอง `orca bot list --json` ที่มีบอทใหม่ชื่อ `Thursday` ไม่อยู่ใน `departments.json` | `syncDepartments` คืน `thursday` ขึ้นมาเองโดยไม่ต้องแก้โค้ด; บอทเดิมเช่น `Tuesday` จับคู่กับ key `development` และชื่อไทย `"แผนกพัฒนา"` ได้ |
-| H2-2 | ซ่อน/เพิ่มแผนกเอง: เรียก `saveDepartmentsConfig` ซ่อน `friday` และเพิ่มแผนก `qa-custom` | บันทึกลง `departments-config.json`; เมื่อเรียก `syncDepartments` ซ้ำ ค่าซ่อนและแผนกที่เพิ่มยังอยู่ครบ |
-| H2-3 | อ่านโควตาจากซันเดย์ + Fallback CLI + Path Guard: ทดสอบ (ก) ไฟล์สด (ข) ไฟล์เก่าเกิน 15 นาที (ค) `sundayLatestReadingPath` เป็น UNC path (`\\192.168.1.x\share\latest.json`) | ไฟล์สดอ่านจากไฟล์โดยไม่เรียก CLI; ไฟล์เก่า fallback เรียก CLI และ cache 60 วิ; UNC path ถูกปฏิเสธโดยไม่แตะเครือข่าย |
-| H2-4 | Antigravity 2 pools & `0%` ไม่มี `resetsAt`: ส่งข้อมูลที่ `Gemini Models` เหลือ 99% (มี `resetsAt`) และ `Claude and GPT models` เป็น `0%` (`resetsAt: 0`) | pool `flash` (`gemini-*`) ได้สถานะ `ready`; pool `argon` (`claude-*`, `gpt-*`) ได้สถานะ `unreadable` |
-| H2-5 | กฎ Auto-pick ไม่ขัดโควตาสำรองผู้ประสาน: `coordinatorProvider = "claude"`, รายการมี `[opencodeGo (เหลือ 88%, รีเซ็ต 40ชม.), codex (เหลือ 98%, รีเซ็ต 3ชม.), claude (เหลือ 90%, รีเซ็ต 2ชม.)]` | ลำดับใหม่ดัน `codex` ขึ้นอันดับ 1 และ **ห้าม** ดัน `claude` แซง `codex`/`opencodeGo`; ไม่มีโมเดลใดอยู่นอกรายการเดิม |
-| H2-6 | Auto-pick เคารพรายการห้ามใช้ (ส่วนกลาง + เฉพาะแผนก): ใส่กฎห้าม `codex` ใน `globalBlocked` หรือ `dept.blocked` | `codex` ถูกดันไปท้ายสุด ไม่ถูกดันขึ้นอันดับ 1 |
-| H2-7 | `detectNetworkInfo`: จำลองผล `tailscale serve status --json` | คืน `tailscaleAvailable: true` และ `tailscaleServeUrl` เป็น `https://<machine>.<tailnet>.ts.net` โดยใช้ `execFile` เท่านั้น |
+| H2-1 | รายชื่อแผนกอัตโนมัติ + ซ่อน/เพิ่มแผนกเอง: จำลอง `orca bot list --json` ที่มีบอทใหม่ `Thursday` | `thursday` ขึ้นเองโดยไม่แก้โค้ด; `Tuesday` จับคู่ `development`; ค่าซ่อนและแผนกที่เพิ่มเองคงอยู่หลังซิงก์ซ้ำ |
+| H2-2 | **[Quota Dynamic — ห้าม Hardcode]** ใส่ mock `thresholds.json` ที่แก้เกณฑ์เป็น `reserve: 50/60`, `stop: 80/85/92` แล้วรัน `getQuotaSnapshot` + `reorderByQuota` | ระบบใช้ตัวเลข `50/60` และ `80/85/92` จากไฟล์ทันที (พิสูจน์ว่าไม่มีตัวเลข 65/75/90/95/98 hardcode ในโค้ด); เมื่อไฟล์เกณฑ์อ่านไม่ได้ต้องคงลำดับเดิมไม่สลับ |
+| H2-3 | **[Quota Reserve Rule]** ค่ายผู้ประสาน (`claude`) มี `fiveHour = 65` (หรือ `weekly = 75`) ตาม `thresholds.json` | ได้ `status === "reserve"`, `workerBlockedByReserve === true`; `reorderByQuota` กันออกจากกลุ่มพร้อมใช้ของ workers/reviewers (ไปอยู่ `ineligibleItems`) พร้อมเหตุผลว่าผู้ประสานยังทำงานต่อได้ |
+| H2-4 | **[Quota Stop Rule + Monthly Null]** ทดสอบทุกเงื่อนไขหยุด: (ก) ค่ายใดๆ (รวมผู้ประสาน) ที่ `fiveHour = 90` (ข) `weekly = 95` (ค) `opencodeGo` ที่ `monthly = 98` (ง) หน้าต่างใดๆ `= 100` (จ) ค่ายที่ `monthly: null` | เคส (ก)–(ง) ได้ `status === "stop"` และถูกกันออกทุกคน; เคส (จ) ค่ายที่ `monthly: null` **ไม่ติดเกณฑ์เดือนและไม่ถูกคำนวณเป็น 0%** |
+| H2-5 | Antigravity 2 pools & `0%` ไร้ `resetsAt` + Fallback CLI + UNC Path Guard | `flash`/`argon` แยกถูกต้อง; `0%` ไร้ `resetsAt` เป็น `unreadable`; ไฟล์เก่าเกิน `maxCacheAgeMinutes` fallback เรียก CLI + cache 60 วิ; UNC path ถูกปฏิเสธก่อนแตะเครือข่าย |
+| H2-6 | Auto-pick เคารพโควตาสำรอง & รายการห้ามใช้ (`globalBlocked` + `dept.blocked`) | ไม่ดันค่ายผู้ประสานแซงค่ายอื่นที่พร้อมใช้; ตัวเลือกที่ติด `globalBlocked` หรือ `dept.blocked` ถูกดันไปท้ายสุด; ไม่มีโมเดลนอกรายการ |
+| H2-7 | **[Remote Access Switching]** จำลอง `cliRunner` สลับโหมด `off` → `tailscale-funnel` → `tailscale-serve` → `off`, และทดสอบ `tailscale` logged-out + `cloudflare-tunnel` ที่ยังไม่ตั้งค่า / ส่ง `trycloudflare.com` | ทุกการสลับเรียก teardown ประตูเดิม (`reset`) ก่อนเปิดประตูใหม่ด้วย `execFile` เท่านั้น; Tailscale logged-out คืนคำแนะนำภาษาไทยชัดเจน; Cloudflare ที่ยังไม่ตั้งค่าหรือ Quick Tunnel ถูกปฏิเสธและแสดง `available: false` |
 
-### A3. ตรวจชิ้นงาน W3 (HTTP Server v2, Security Middleware, Routes & Persistent Auth)
+### A3. ตรวจชิ้นงาน W3 (HTTP Server v2, Rate Limit & Lockout, Pairing & Remote Access Routes)
 ```powershell
 npm.cmd run build; node --test dist/server-v2.test.js
 ```
 | รหัส | ขั้นตอน / คำสั่ง | ผลลัพธ์ที่คาดหวัง |
 |---|---|---|
-| H3-1 | `GET /api/health` โดยไม่ส่ง cookie และตรวจ address ที่ server bind เป็นค่าเริ่มต้น | ตอบ `200 { ok: true, bindHost: "127.0.0.1", ... }` และ `server.address().address === "127.0.0.1"` (**ไม่ bind `0.0.0.0`**) |
-| H3-2 | `GET /api/state`, `GET /api/quota`, `GET /api/departments` โดยไม่ล็อกอิน | ตอบ `401` ทุก endpoint |
-| H3-3 | `POST /api/login` ด้วย `{ password, rememberMe: true }` | ตอบ `200`, `Set-Cookie` มี `HttpOnly`, `SameSite=Strict`, `Max-Age=2592000` (30 วัน) และคืน `token` ที่ใช้ส่งใน `Authorization: Bearer <token>` ได้จริง |
-| H3-4 | **[Security High] Trusted Proxy & `Secure` Cookie:** (ก) ส่ง `X-Forwarded-Proto: https` จาก loopback (`127.0.0.1`) (ข) จำลองคำขอที่ `remoteAddress` ไม่ใช่ loopback พร้อมปลอม `X-Forwarded-Proto: https` | (ก) `Set-Cookie` มี **`Secure; HttpOnly; SameSite=Strict`**; (ข) header ที่ปลอมจาก non-loopback **ไม่ถูกเชื่อ** |
-| H3-5 | **[Security High] Loopback-only & Atomic `POST /api/setup`:** (ก) เรียก `/api/setup` พร้อม header `X-Forwarded-Proto: https` หรือ `X-Forwarded-For: 100.64.0.2` (ข) เรียก `/api/setup` ตรงจาก loopback พร้อมกัน 2 คำขอ | (ก) ปฏิเสธด้วย **`403`**; (ข) สำเร็จ 1 ตัว (`200`) อีกตัวได้ **`409`** |
-| H3-6 | **[Security High] Fail-closed ทาง HTTP:** ทำไฟล์ `settings.json` ให้พัง แล้วเรียก `GET /api/auth-state`, `POST /api/setup`, `POST /api/login` | `/api/auth-state` คืน `{ needsSetup: false, authenticated: false, settingsError: true }`; `/api/setup` และ `/api/login` ตอบ **`503`** |
-| H3-7 | **[Security Medium] Streaming Body Limit & Pre-hash Rate Limit / Concurrency Cap:** (ก) ส่ง body ขนาด 32 KB ไปที่ `POST /api/login` (ข) ยิง `POST /api/login` พร้อมกัน 6 คำขอ (ค) รหัสผิด 5 ครั้งติด | (ก) ตัดรับทันทีและตอบ **`413`**; (ข) คำขอที่เกิน semaphore (max 2) ตอบ **`429`** ทันที; (ค) ครั้งที่ 5 ตอบ **`429`** ล็อก 1 นาที |
-| H3-8 | **[Security Medium] Path Guard & Static Traversal:** (ก) `POST /api/settings` ด้วย `optionsPath: "\\\\192.168.1.x\\share\\d.json"` หรือ `C:\Windows\System32\drivers\etc\hosts` (ข) `GET /../../package.json` | (ก) ตอบ **`400`** ข้อความภาษาไทย ไม่บันทึก path นั้น; (ข) ตอบ **`404`** |
-| H3-9 | บันทึกโปรไฟล์ที่กำลัง active อยู่ผ่าน `POST /api/profiles` และแก้ `globalBlocked` ผ่าน `POST /api/settings` | `active-profile.json` บนดิสก์อัปเดตตรงตามค่าที่บันทึกทันที |
+| H3-1 | ตรวจ default bind และ `GET /api/health` ทั้งจาก **direct loopback** และจาก **proxied/remote** (`X-Forwarded-Proto: https`, `X-Forwarded-For: 198.51.100.10`) โดยไม่ล็อกอิน | `server.address().address === "127.0.0.1"`; direct loopback ได้ `200`; **proxied/remote ไม่ล็อกอินได้ `401`** |
+| H3-2 | **[Public Funnel — Zero Unauthenticated Endpoints]** ยิงทุก API (`/api/state`, `/api/quota`, `/api/departments`, `/api/devices`, `/api/remote-access`, `/api/backup/export`, `/api/profiles`) ผ่าน proxy โดยไม่ล็อกอิน + ตรวจ `GET /api/auth-state` | ทุก API ได้ **`401`** ทั้งหมด; `GET /api/auth-state` คืนเฉพาะ `{ authenticated: false, needsSetup: false, settingsError: false, isLoopbackDirect: false }` ไม่มีข้อมูลภายในรั่ว |
+| H3-3 | **[Rate Limiting + Progressive Delay + Lockout — Login & Pairing Redeem]** ทดสอบส่งรหัสผิดซ้ำที่ (ก) `POST /api/login` และ (ข) `POST /api/pairing/redeem` ผ่าน proxy header และ (ค) ยิงผิดรวม 15 ครั้งจากหลาย IP | (ก) & (ข) ครั้งที่ 3 หน่วง ~1s, ครั้งที่ 4 หน่วง ~3s, ครั้งที่ 5 ตอบ **`429`** + `Retry-After` (300s) และโดนซ้ำใน 30 นาทีล็อก 900s; (ค) ครบ 15 ครั้งล็อกฝั่ง remote (`429`) **แต่ `loopback-direct` บนคอมยังล็อกอินได้ปกติ** |
+| H3-4 | **[Pairing Loopback-Only + Full HTTP Flow + Revoke]** (ก) ยิง `POST /api/pairing/create` พร้อม proxy header (ข) ยิงจาก loopback-direct ได้รหัส (ค) ยิง `POST /api/pairing/redeem` ผ่าน proxy (`X-Forwarded-Proto: https`) (ง) ยิง redeem รหัสเดิมซ้ำ (จ) ใช้ cookie/token เรียก `GET /api/state` และ `GET /api/devices` (ฉ) เรียก `DELETE /api/devices/:id` แล้วเรียก `GET /api/state` ซ้ำ | (ก) **`403`** (ข) `200` ได้รหัส + `expiresAt` (ค) `200` ได้ cookie `Secure; HttpOnly; SameSite=Strict` + `token` (ง) **`401`** (จ) `200`, `/api/devices` มี `name`/`lastUsedAt` และ **ไม่มี `tokenHash`** (ฉ) หลัง revoke เรียก `/api/state` ได้ **`401`** ทันที |
+| H3-5 | **[Remote Access Loopback-Only Mode Switch]** (ก) ยิง `POST /api/remote-access/mode` จากมือถือ/proxy (แม้ล็อกอินแล้ว) (ข) ยิงจาก loopback-direct สลับ `tailscale-funnel` / `tailscale-serve` / `off` (ค) ยิงเลือก `cloudflare-tunnel` ที่ยังไม่ตั้งค่า | (ก) **`403 Forbidden`** (ข) `200` สลับโหมดสำเร็จและบันทึก `settings.json` (ค) **`400`** พร้อมข้อความแนะนำตั้งค่าภาษาไทย |
+| H3-6 | **[Security] Password Fallback (30d), Trusted Proxy Cookie, Loopback Atomic Setup, Fail-closed, Body Limit `413`, Scrypt Semaphore `429`, UNC `400`, Traversal `404`** | ผ่านครบทุกข้อเหมือนรอบก่อน (login `rememberMe: true` ได้ `Max-Age=2592000`; `X-Forwarded-Proto` เชื่อเฉพาะจาก loopback; `/api/setup` ผ่าน proxy ได้ `403`, พร้อมกัน 2 ตัวได้ `200`+`409`; settings เสียได้ `503`; body > 16 KB ได้ `413`; scrypt > 2 ได้ `429`; UNC ได้ `400`; `/../../package.json` ได้ `404`) |
 
-### A4. ตรวจชิ้นงาน W4 (Frontend UI/UX v2 — Desktop & Mobile, Zero CDN & Offline QR)
-เปิดแอปในเบราว์เซอร์ (ทดสอบที่ viewport **1280×800** และ **390×844** มือถือ พร้อมเปิด DevTools Network Tab):
+### A4. ตรวจชิ้นงาน W4 (Frontend UI/UX v2 — Desktop & Mobile, Zero CDN, Pairing & 4 Modes)
+ทดสอบที่ viewport **1280×800** และ **390×844** พร้อมเปิด DevTools Network Tab:
 | รหัส | ขั้นตอนทดสอบจริง | ผลลัพธ์ที่คาดหวัง |
 |---|---|---|
-| H4-1 | เปิดครั้งแรก → ตั้งรหัสผ่าน → ล็อกเอาต์ → ล็อกอินใหม่โดยติ๊ก "จำการเข้าสู่ระบบ 30 วัน" | ข้อความภาษาไทยครบ อ่านชัด ไม่มีปุ่มล้นจอในโหมด 390px; ถ้าจำลอง `settingsError: true` หรือ `403` จากเครื่องอื่น แสดงข้อความไทยชัดเจน |
-| H4-2 | สร้างโปรไฟล์ใหม่ → ขยายการ์ดแผนกพัฒนา | เห็นช่องเริ่มต้น 3 ช่อง (**ตัวหลัก**, **ตัวสำรอง 1**, **ตัวสำรอง 2**) กด `+ เพิ่มตัวสำรอง` ได้ถึงสำรอง 10 แล้วปุ่มเพิ่มถูกปิดใช้งาน; ตัวเลือกซ้ำถูก disable |
-| H4-3 | เปิดคนตรวจ → เปิดแผง "ตั้งค่าขั้นสูงของแผนก" | เห็นครบ: ยกระดับคนทำ, ผู้ประสานตัดสินเอง, Swarm (เริ่มปิด, ค่า 3, สูงสุด 5, ป้าย 1:1, **กันโควตาหมดเริ่มต้น 30% และใส่ `0` = ปิดได้**), ปุ่ม/สวิตช์ชื่อ **`Auto-pick (จัดลำดับอัตโนมัติตามโควตา)`** + ปุ่ม "ดูลำดับตอนนี้", และส่วน **รายการห้ามใช้เฉพาะแผนกนี้** |
-| H4-4 | เพิ่มกฎในแท็บ "รายการห้ามใช้" (ส่วนกลาง) และเพิ่มกฎเฉพาะแผนกในการ์ดแผนก | แสดงคำเตือนสีแดง/ส้มชัดเจนทั้งสองระดับ แต่ยังกด "บันทึกโปรไฟล์" ได้ |
-| H4-5 | เปิดแท็บ "แผนก" → กดรีเฟรช → ซ่อนแผนก 1 แผนก → เพิ่มแผนกเอง 1 แผนก → รีเฟรชหน้าเว็บ (F5) | รายชื่ออัปเดตตรงตามที่ตั้งไว้ และยังอยู่หลัง F5 |
-| H4-6 | **[Decision #9 & Zero CDN]** เปิดแท็บ "การตั้งค่า" แล้วตรวจ DevTools Network tab + สแกน QR Code | เห็นลิงก์ Tailscale HTTPS + ปุ่ม **"คัดลอกลิงก์"** + **SVG QR Code** ที่สแกนได้ตรงกับ URL จริง; **DevTools Network Tab มีคำขอไปยังโดเมนภายนอก/CDN/Google Fonts = 0 รายการ**; ไม่มี Error ใน Console |
+| H4-1 | หน้าล็อกอิน & รับรหัสจับคู่: (ก) เปิด URL ที่มี `#pair=<code>` (ข) สลับไปแท็บรหัสผ่าน + ติ๊ก "จำการเข้าสู่ระบบ 30 วัน" (ค) จำลอง `429` lockout | (ก) แถบ URL ลบ `#pair=...` ทันที, เติมรหัสอัตโนมัติ, แตะ 1 ครั้งจับคู่ได้เลยไม่ต้องพิมพ์รหัสผ่าน (ข) ล็อกอินด้วยรหัสผ่านสำรองได้ (ค) แสดงเวลานับถอยหลังปลดล็อกภาษาไทยชัดเจน |
+| H4-2 | หน้าโปรไฟล์: สร้างโปรไฟล์ → ขยายการ์ดแผนกพัฒนา → เปิดตั้งค่าขั้นสูง | ช่องเริ่ม 1+2 เพิ่มได้ถึง 10 (รวม 11), กันซ้ำ, เห็น ยกระดับ, ผู้ประสานตัดสินเอง, Swarm (3, max 5, 1:1, กันโควตา 30% / 0=ปิด), ป้าย **`Auto-pick (จัดลำดับอัตโนมัติตามโควตา)`**, รายการห้ามใช้เฉพาะแผนก, แถบโควตาแสดง `reserve`/`stop`/`monthly` |
+| H4-3 | แท็บ "การตั้งค่า" บนคอม (`isLoopbackDirect === true`) + ตรวจ DevTools Network Tab | เห็นครบทั้ง **4 โหมดระยะไกล** (`Tailscale Funnel (ค่าเริ่มต้น)`, `Tailscale ส่วนตัว`, `Cloudflare Tunnel` [ปิดไว้พร้อมวิธีตั้งเมื่อยังไม่พร้อม], `ปิด`); เห็นลิงก์ + ปุ่มคัดลอก + SVG QR ในเครื่อง; ปุ่ม **`+ จับคู่มือถือ`** เปิดหน้าต่างแสดง QR + รหัสคัดลอก + นับถอยหลัง 10 นาที; เห็นรายชื่ออุปกรณ์ที่จับคู่ (ชื่อ, เวลาใช้งานล่าสุด) + ปุ่ม **เพิกถอนสิทธิ์**; **คำขอออกโดเมนภายนอก/CDN = 0 รายการ** |
+| H4-4 | แท็บ "การตั้งค่า" เมื่อจำลองเปิดจากมือถือ (`canManageRemoteAccess === false`) | ปุ่มเปลี่ยนโหมดระยะไกลและปุ่ม `+ จับคู่มือถือ` ถูกซ่อน/ปิดใช้งาน พร้อมข้อความไทยชัดเจนว่าทำได้เฉพาะบนเครื่องคอมหลัก |
+| H4-5 | แท็บ "รายการห้ามใช้" และแท็บ "แผนก" | เพิ่ม/ลบกฎส่วนกลาง+เฉพาะแผนกแสดงเตือนแต่ยังบันทึกได้; รีเฟรช/ซ่อน/เพิ่มแผนกเองคงอยู่หลัง F5 |
 
 ### A5. ตรวจชิ้นงาน W5 (Windows Tauri v2 Shell) & End-to-End
 ```powershell
@@ -82,13 +79,11 @@ npm.cmd run tauri:build
 ```
 | รหัส | ขั้นตอนทดสอบจริงบน Windows | ผลลัพธ์ที่คาดหวัง |
 |---|---|---|
-| H5-1 | เปิดตัวโปรแกรม Windows ที่ build แล้ว และรัน `netstat -ano \| findstr :3000` | หน้าต่างเปิดแสดง UI จาก `127.0.0.1:3000` โดย **ไม่มีหน้าต่างจอดำ cmd**, พอร์ต 3000 ฟังเฉพาะ **`127.0.0.1:3000`** (ไม่ฟัง `0.0.0.0`), และโฟลเดอร์ข้อมูลใช้ **`%USERPROFILE%\.orca\console-data\`** |
-| H5-2 | **[Decision #6] ทดสอบเครื่องที่ไม่มี Node.js:** รันไฟล์ `.exe` ใน environment ที่ถอด Node ออกจาก `PATH` (เช่น `$env:PATH = "C:\Windows\System32"; & .\orca-console.exe`) | โปรแกรม **ไม่ปิดเงียบ** — ขึ้นหน้าต่างแจ้งเตือนภาษาไทยชัดเจนว่าต้องติดตั้ง Node.js 22 LTS ขึ้นไป พร้อมลิงก์ `https://nodejs.org/` |
-| H5-3 | กดปุ่ม `X` ปิดหน้าต่าง | หน้าต่างซ่อนลง System Tray (ไอคอนยังอยู่ที่ Tray) และ `curl http://127.0.0.1:3000/api/health` ยังตอบ `200` |
-| H5-4 | คลิกขวาไอคอนที่ System Tray + สลับ "เปิดอัตโนมัติพร้อม Windows" | เห็นเมนูภาษาไทยครบ; Registry `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run` พบ/หายรายการ `Orca Console` ที่มี `--minimized` ตรงตามสวิตช์ |
-| H5-5 | กด "ออกจากโปรแกรม" ที่เมนู Tray | หน้าต่างและไอคอนปิดลง และตรวจ `Get-Process node` ไม่มี child process ของ Orca Console ค้างอยู่ |
-| H5-6 | ทดสอบเข้าจากมือถือผ่าน **`https://<machine>.<tailnet>.ts.net`** (`tailscale serve`) ทั้งตอนต่อ **Wi-Fi บ้าน** และตอนใช้ **เน็ตมือถือ (นอกบ้าน)** | เปิดผ่าน HTTPS ได้ทั้งคู่ (cookie มี flag `Secure`), สแกน QR จากหน้าตั้งค่าเปิดได้ตรง, ล็อกอินด้วยรหัสเดียว + ติ๊กจำ 30 วันใช้งานได้, และ `active-profile.json` ใน `%USERPROFILE%\.orca\console-data\` อัปเดตทันที |
-| H5-7 | **[Security Low #8] ทดสอบ Auto-updater & Signature Rejection:** จำลอง local/test update server ปล่อยไฟล์ (ก) เซ็นถูกต้องด้วย Minisign keypair (ข) ไฟล์ถูกแก้ไบต์/ลายเซ็นผิด | (ก) ตรวจลายเซ็นผ่านและอัปเดตได้โดยไม่ลบ `%USERPROFILE%\.orca\console-data\`; (ข) **ตัวอัปเดตปฏิเสธและไม่ติดตั้งไฟล์ที่ถูกดัดแปลงหรือมีลายเซ็นผิด** |
+| H5-1 | เปิดโปรแกรม Windows และรัน `netstat -ano \| findstr :3000` | เปิดแสดง UI จาก `127.0.0.1:3000` ไม่มีหน้าต่างจอดำ cmd, พอร์ต 3000 ฟังเฉพาะ `127.0.0.1`, ข้อมูลอยู่ใน `%USERPROFILE%\.orca\console-data\` |
+| H5-2 | ทดสอบเครื่องที่ไม่มี Node.js (ถอด Node ออกจาก `PATH` แล้วรัน `.exe`) | ไม่ปิดเงียบ — แสดง Native Windows Dialog ภาษาไทยบอกให้ติดตั้ง Node.js 22 LTS จาก `https://nodejs.org/` |
+| H5-3 | ปิดหน้าต่าง (`X`), ตรวจเมนู System Tray (ภาษาไทย + สถานะโหมดระยะไกล + Autostart), และกด "ออกจากโปรแกรม" | ซ่อนลง Tray ตอนกด `X`, Registry `HKCU\...\Run` สลับตามสวิตช์, ปิด `node.exe` สะอาดตอนออกจากโปรแกรม |
+| H5-4 | **[E2E Tailscale Funnel + Phone Pairing (มือถือไม่ลงแอป Tailscale)]** บนคอมเปิดโหมด `Tailscale Funnel` → กด "จับคู่มือถือ" → ใช้มือถือเปิดกล้องสแกน QR (โดยไม่เปิดแอป VPN) → แก้ไขโปรไฟล์ → กด "เพิกถอนสิทธิ์" บนคอม → รีเฟรชบนมือถือ → สลับโหมดเป็น `Off` บนคอม | มือถือจับคู่สำเร็จโดยไม่ต้องพิมพ์รหัสผ่านและไม่ต้องลงแอป Tailscale; หลังเพิกถอนสิทธิ์บนคอม มือถือหลุดกลับหน้าล็อกอิน (`401`) ทันที; หลังสลับเป็น `Off` ลิงก์ Funnel เข้าไม่ได้ |
+| H5-5 | ทดสอบ Auto-updater & Signature Rejection (Minisign) | ไฟล์เซ็นถูกอัปเดตได้โดยไม่ลบ `console-data`; ไฟล์ดัดแปลง/ลายเซ็นผิดถูกปฏิเสธ |
 
 ---
 
@@ -96,27 +91,20 @@ npm.cmd run tauri:build
 
 คนตรวจพิจารณา (Claude Opus 5.5 `high`) ตรวจสอบข้อต่อไปนี้จากซอร์สโค้ด diff, schema, config และเอกสารทั้งหมด:
 
-### B1. ความสอดคล้องกับหลักการหลักและคำตัดสินเจ้าของ
-- [ ] **แยกโปรแกรมออกจากข้อมูล:** ไม่มีไฟล์ใน `data/`, ข้อมูลส่วนตัว, path เครื่องจริง, IP จริง, อีเมลจริง, รหัสผ่าน, หรือ private key ถูก track ใน git; `.gitignore` ครอบคลุม `.env`, `.env.*`, `.npmrc`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `keystore.properties`, `data/`, `src-tauri/target/`
-- [ ] **พร้อมเปิด Public (`4ek-1/orca-console`):** มีไฟล์ **`LICENSE` (MIT)**, `README.md` ระบุเวอร์ชัน Node.js ขั้นต่ำ (`>= 22 LTS`) พร้อมลิงก์ `https://nodejs.org/`, และ commit history ใช้อีเมล GitHub noreply
-- [ ] **Read-only ต่อไฟล์ภายนอก:** โค้ดไม่มีการเขียนทับ `departments.json`, `thresholds.json`, หรือ `readings/latest.json` ของซันเดย์ และไม่มีคำสั่ง `orca`/`tailscale` ที่แก้ไขสถานะ
-- [ ] **คงรุ่นหน้าเว็บเดิม:** มี tag `web-v1` บน `main` (`e39f48e`); โหมด `npm start` ยังทำงานได้สมบูรณ์ไม่ผูกติดกับ Tauri IPC
-- [ ] **ไม่ฝังรายชื่อแผนกในโค้ด:** ไม่มีรายชื่อแผนกแบบ hardcode เป็นรายการตายตัวในโค้ด UI หรือ backend
-- [ ] **ตรงคำตัดสินเจ้าของ 9/9 ข้อ:** `data/` ที่ `%USERPROFILE%\.orca\console-data\`, ชื่อ UI `Auto-pick (จัดลำดับอัตโนมัติตามโควตา)`, รายการห้ามใช้ส่วนกลาง + เฉพาะแผนก, Swarm quota guard 30% (0 = ปิด), รหัสเดียวทุกช่องทาง + จำ 30 วัน, ปุ่มคัดลอก + QR Code ในเครื่องไม่ใช้ CDN, Dialog ภาษาไทยเมื่อไม่พบ Node
+### B1. ความสอดคล้องกับหลักการหลักและคำตัดสินเจ้าของ (12/12 ข้อ)
+- [ ] **แยกโปรแกรมออกจากข้อมูล & พร้อมเปิด Public:** มี `LICENSE` (MIT), `.gitignore` ครบ (รวม `data/`, `.env*`, `.npmrc`, กุญแจทุกนามสกุล), ไม่มี path เครื่องจริง/IP จริง/อีเมลส่วนตัว/secret ใน tracked files, `README.md` ระบุ Node.js >= 22 LTS + `https://nodejs.org/` + 4 โหมดระยะไกล + ระบบจับคู่
+- [ ] **Read-only ต่อไฟล์ภายนอก & ไม่ hardcode แผนก/โควตา:** ไม่เขียนทับไฟล์ซันเดย์; ไม่มีรายชื่อแผนกตายตัวในโค้ด; **ไม่มีตัวเลขเกณฑ์โควตา (65/75/90/95/98) ฝังตายตัวในโค้ด** — อ่านจาก `thresholds.json` ของซันเดย์ทั้งหมด
+- [ ] **กฎโควตา Auto-pick ตรงซันเดย์ 100%:** ค่ายผู้ประสานถึง `reserve` → กันออกจาก workers/reviewers (ผู้ประสานยังทำต่อได้); ทุกค่ายรวมผู้ประสานหยุดที่ `stop` (5ชม./สัปดาห์/เดือน/100%); `monthly: null` ไม่ถือเป็น 0% และไม่ติดเกณฑ์เดือน
+- [ ] **คงรุ่นหน้าเว็บเดิม:** มี tag `web-v1` ที่ `e39f48e`; `npm start` / `npm test` ยังทำงานได้ครบ
 
-### B2. คุณภาพ Schema และความเข้ากันได้กับบอท
-- [ ] **`active-profile.json` อ่านตรงได้จริง:** บอทอ่านไฟล์นี้ไฟล์เดียวได้ครบทั้ง `workers`, `reviewersEnabled`, `reviewers`, `escalation` (รวม `effectiveStrategy`), `coordinatorFallback`, `swarm` (`1:1`, `quotaGuardMinRemainingPercent`), `autoPick`, `globalBlocked`, `departments[k].blocked`, `coordinatorProvider`, และ `resolvedSlug`
-- [ ] **Backward Compatibility:** โปรไฟล์เดิมจาก `web-v1` migrate ได้โดยไม่สูญเสียข้อมูล และมี backup อัตโนมัติก่อน migrate
-- [ ] **Edge cases ของข้อมูลจริง:** รองรับโมเดลที่ไม่มี `efforts` (เช่น `opencode-go/kimi-k2.7-code`), รองรับ Antigravity 2 pools (`flash`/`argon`), และจัดการ `0%` ที่ไม่มี `resetsAt` เป็น `unreadable`
+### B2. ความปลอดภัยของ Public Funnel, ระบบจับคู่มือถือ และ 4 โหมดระยะไกล
+- [ ] **Loopback-Only เสมอ (`127.0.0.1`):** แอปฟัง `127.0.0.1` ในทุกโหมด ไม่ bind `0.0.0.0` และไม่สร้างกฎ Inbound Windows Firewall พอร์ต 3000
+- [ ] **Zero Unauthenticated Endpoints บน Public Funnel:** เมื่อเข้าผ่าน proxy โดยไม่ล็อกอิน ไม่มี `/api/*` ใดใช้งานได้ (รวมถึง `/api/health` ต้องคืน `401`) ยกเว้นหน้าล็อกอิน, `GET /api/auth-state` (ข้อมูลขั้นต่ำ), `POST /api/login`, และ `POST /api/pairing/redeem`
+- [ ] **Rate Limiting + Progressive Delay + Temporary Lockout:** บังคับใช้ครบทั้งบน `/api/login` และ `/api/pairing/redeem` พร้อม global remote bucket ที่ไม่ล็อก `loopback-direct` บนเครื่องคอมหลัก, streaming body limit (`16 KB`/`1 MB`), และ async `scrypt` semaphore max 2
+- [ ] **Orca-style Phone Pairing Security:** `POST /api/pairing/create` และ `DELETE /api/pairing/pending` บังคับ direct loopback (`403` ถ้าผ่าน proxy); รหัสจับคู่สุ่ม ≥120-bit ใช้ครั้งเดียวแบบ atomic หมดอายุ ~10 นาที เก็บเฉพาะ hash; QR ใช้ `#pair=<code>` และสร้างในเครื่อง (0 CDN); per-device pass สุ่ม 256-bit เก็บเฉพาะ SHA-256 hash ใน `devices.json`; เพิกถอนรายเครื่องมีผลทันที; `exportBackup()` ไม่รวม `devices.json`/`sessions.json`
+- [ ] **Remote Access Mode Control:** สลับได้ครบทั้ง 4 โหมด (`tailscale-funnel` ค่าเริ่มต้น, `tailscale-serve`, `cloudflare-tunnel`, `off`) จากหน้าตั้งค่าโดยไม่แก้โปรแกรม; ปิดประตูเก่าก่อนเปิดประตูใหม่; **ห้าม Quick Tunnel (`trycloudflare.com`) เป็นทางหลัก**; Cloudflare ปิดไว้พร้อมคำแนะนำเมื่อยังไม่ตั้งค่า; การเปิด/ปิด/สลับโหมดบังคับ **direct loopback เท่านั้น (`403` ถ้าจากมือถือ/proxy)**; ไม่เปิด Funnel อัตโนมัติตอนติดตั้ง
+- [ ] **การป้องกันเดิมครบถ้วน:** Trusted proxy check เชื่อ `X-Forwarded-Proto` เฉพาะจาก loopback socket; Cookie `Secure; HttpOnly; SameSite=Strict`; Loopback-only atomic `/api/setup`; Fail-closed `settings.json`; `validateAllowedReadPath` ห้าม UNC/device/symlink escape; `execFile` เท่านั้น; UI escape HTML ทุกค่า + 0 CDN; Minisign signing key นอก repo
 
-### B3. ความปลอดภัย (Security Review — ครบทุกข้อจากผลตรวจก่อนเปิด Public)
-- [ ] **[High #1] Loopback Default + HTTPS Everywhere:** ค่าเริ่มต้น `HOST` / `bindHost` คือ `127.0.0.1` ทั้งในโหมด Web และ Tauri; ไม่มี HTTP เปล่าบน LAN; Cookie ตั้ง `HttpOnly; SameSite=Strict` เสมอ และตั้ง `Secure` เมื่อรับส่งผ่าน HTTPS โดยเชื่อ `X-Forwarded-Proto` **เฉพาะเมื่อ TCP socket ต้นทางเป็น loopback** เท่านั้น
-- [ ] **[High #2] Loopback-only Atomic Setup & Fail-closed:** `POST /api/setup` ปฏิเสธ non-loopback และปฏิเสธคำขอที่มี proxy header (`403`), ทำขั้นตอนตั้งรหัสแบบ atomic (mutex + lockfile), และเมื่อ `settings.json` อ่าน/parse ไม่ได้ต้อง **fail-closed** (`settingsError: true`, `503`) ห้าม fallback ไป `needsSetup: true` หรือเขียนทับไฟล์
-- [ ] **[Medium #4] Allowed Read Roots & No UNC:** ทุกจุดที่อ่านไฟล์ตาม path จาก settings (`store.options()`, `quota.ts`, `POST /api/settings`) ผ่าน `validateAllowedReadPath` ซึ่งปฏิเสธ UNC (`\\`, `//`), device path (`\\?\`, `\\.\`), และ symlink/junction escape ด้วย `realpathSync`; คืนเฉพาะฟิลด์ตาม schema; static file server ใช้ `realpathSync` ตรวจขอบเขต `public/`
-- [ ] **[Medium #5] Anti-DoS Before Login:** จำกัดขนาด body ระหว่าง streaming (`16 KB` auth / `1 MB` data → `413`), จำกัดความยาวรหัสผ่าน `8..128`, ตรวจ rate limit ก่อน hash, ใช้ `crypto.scrypt` แบบ **async** พร้อม concurrency cap (max 2 → `429`), เทียบด้วย `timingSafeEqual`, และ `sessions.json` เก็บเฉพาะ SHA-256 hash
-- [ ] **[Low #6–#8] Hygiene, Injection, Capabilities & Signing:** เรียก `orca`/`tailscale` ด้วย `execFile` เท่านั้น; UI escape HTML ทุกค่า (`esc(...)`) และไม่โหลด CDN/สคริปต์ภายนอก; `src-tauri/capabilities/default.json` ให้สิทธิ์ขั้นต่ำ; กุญแจเซ็น Tauri/Android อยู่นอก repo; updater บังคับตรวจลายเซ็น Minisign
-
-### B4. คุณภาพโค้ดและ UX
-- [ ] โค้ดแบ่งโมดูลชัดเจนตามแผน 5 ชิ้น ไม่มีไฟล์ทับซ้อนหรือโค้ดซ้ำซ้อนไม่จำเป็น
-- [ ] ข้อความ UI, Dialog เตือนไม่พบ Node, และ Error message เป็นภาษาไทยที่สุภาพ ชัดเจน ไม่หลุด stack trace หรือ path ภายในเครื่องตอน error
-- [ ] มีเอกสาร `android/README.md` วางโครงสำหรับเฟส 3 ครบตามสเปก (เชื่อมผ่าน Tailscale HTTPS URL เดียว, อัปเดตเอง, จำล็อกอิน 30 วัน, กุญแจเซ็นนอก GitHub)
+### B3. คุณภาพโค้ดและ UX
+- [ ] โค้ดแบ่ง 5 ชิ้นงานชัดเจน ไม่มีไฟล์ทับซ้อน; ข้อความ UI, Dialog เตือน Node, คำแนะนำ Tailscale/Cloudflare และ Error message เป็นภาษาไทยชัดเจน ไม่หลุด stack trace หรือ path ภายในเครื่อง
+- [ ] `android/README.md` ครอบคลุมการจับคู่ด้วย QR/รหัส + รหัสผ่าน 30 วันสำรอง + ทั้ง 3 โหมด HTTPS (Funnel/Serve/Cloudflare Access) + APK updater + กุญแจเซ็นนอก GitHub
