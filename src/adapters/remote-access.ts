@@ -6,7 +6,7 @@
 // refused outright.
 
 import type { RemoteAccessMode, RemoteAccessSettings, Settings } from '../types';
-import { CLI_TIMEOUT_MS, defaultCliRunner, parseCliJson, type CliRunner } from './orca-cli';
+import { CLI_TIMEOUT_MS, defaultCliRunner, parseCliJson, type CliRunner, type CliRunResult } from './orca-cli';
 
 export interface RemoteAccessOptionState {
   mode: RemoteAccessMode;
@@ -23,6 +23,12 @@ export interface RemoteAccessStatus {
   bindHost: string;
   port: number;
   activeUrl: string | null;
+  /**
+   * Thai warning when an open door disagrees with the saved mode (for example
+   * the config says `off` while a Funnel is still serving). Additive to the
+   * §3.4.2 contract so the UI can surface the mismatch instead of hiding it.
+   */
+  mismatch?: string;
   tailscale: {
     installed: boolean;
     version: string | null;
@@ -56,6 +62,14 @@ export const TAILSCALE_ACL_URL = 'https://login.tailscale.com/admin/acls';
 export const CLOUDFLARE_QUICK_TUNNEL_HOST = 'trycloudflare.com';
 /** How long a stopped cloudflared process may take to exit before teardown fails. */
 export const STOP_CONFIRM_TIMEOUT_MS = 3_000;
+/**
+ * Evidence that `cloudflared tunnel run` actually connected the Named Tunnel.
+ * The process is only reported as a working door after one of these lines,
+ * never merely because it stayed alive for a grace period.
+ */
+export const CLOUDFLARE_READY_PATTERN = /registered tunnel connection|tunnel connection .*registered/i;
+/** Readiness deadline for a Cloudflare Named Tunnel (bounded startup window). */
+export const CLOUDFLARE_STARTUP_TIMEOUT_MS = 20_000;
 
 const MODES: RemoteAccessMode[] = ['tailscale-funnel', 'tailscale-serve', 'cloudflare-tunnel', 'off'];
 
@@ -215,15 +229,29 @@ export async function getRemoteAccessStatus(
   const cloudflareAvailable =
     cloudflareInstalled && cloudflareConfigured && cloudflareAccessConfigured && !cloudflareQuickTunnel;
 
-  // What is actually serving now (not just what was selected).
-  const funnelLive = remoteAccess.mode === 'tailscale-funnel' && tailscaleReady && funnelEnabled;
-  const serveLive = remoteAccess.mode === 'tailscale-serve' && tailscaleReady && serveEnabled;
-  const cloudflareLive = remoteAccess.mode === 'cloudflare-tunnel' && cloudflareRunning && cloudflareHostname !== '';
-  const activeUrl = funnelLive || serveLive
-    ? urlForMode(remoteAccess.mode, remoteAccess, dnsName)
-    : cloudflareLive
-      ? refForCloudflare(remoteAccess)
-      : null;
+  // What is actually serving now (not just what was selected). A live door is
+  // reported as active even when the saved mode disagrees, so a stale or
+  // queued Off can never masquerade as "closed".
+  const funnelLive = installed && funnelEnabled;
+  const serveLive = installed && serveEnabled;
+  const cloudflareLive = cloudflareRunning && cloudflareHostname !== '' && !cloudflareQuickTunnel;
+  const liveDoors: RemoteAccessMode[] = [];
+  if (funnelLive) liveDoors.push('tailscale-funnel');
+  if (serveLive) liveDoors.push('tailscale-serve');
+  if (cloudflareLive) liveDoors.push('cloudflare-tunnel');
+  const activeUrl = funnelLive
+    ? urlForMode('tailscale-funnel', remoteAccess, dnsName)
+    : serveLive
+      ? urlForMode('tailscale-serve', remoteAccess, dnsName)
+      : cloudflareLive
+        ? refForCloudflare(remoteAccess)
+        : null;
+
+  const unexpectedDoors = liveDoors.filter((door) => door !== remoteAccess.mode);
+  const mismatch = unexpectedDoors.length > 0
+    ? `ตรวจพบประตูระยะไกลที่ยังเปิดอยู่ (${unexpectedDoors.map(remoteAccessModeLabel).join(', ')}) ` +
+      `ไม่ตรงกับโหมดที่ตั้งไว้ (${remoteAccessModeLabel(remoteAccess.mode)}) — ต้องปิดประตูเดิมให้เรียบร้อยก่อน`
+    : undefined;
 
   const tailscaleReason = installed
     ? TAILSCALE_LOGGED_OUT_MESSAGE
@@ -256,7 +284,12 @@ export async function getRemoteAccessStatus(
       url: cloudflareHostname && !cloudflareQuickTunnel ? `https://${cloudflareHostname}` : null,
       ...(cloudflareAvailable ? {} : { reason: cloudflareReason, setupSteps: CLOUDFLARE_SETUP_STEPS }),
     },
-    { mode: 'off', available: true, active: remoteAccess.mode === 'off', url: null },
+    {
+      mode: 'off',
+      available: true,
+      active: liveDoors.length === 0,
+      url: null,
+    },
   ];
 
   return {
@@ -265,6 +298,7 @@ export async function getRemoteAccessStatus(
     bindHost: LOOPBACK_BIND_HOST,
     port,
     activeUrl,
+    ...(mismatch ? { mismatch } : {}),
     tailscale: { installed, version, loggedIn, funnelEnabled, serveEnabled, dnsName },
     cloudflare: {
       installed: cloudflareInstalled,
@@ -281,6 +315,24 @@ export async function getRemoteAccessStatus(
 function refForCloudflare(settings: RemoteAccessSettings): string | null {
   const hostname = settings.cloudflareTunnel.hostname.trim();
   return hostname ? `https://${hostname}` : null;
+}
+
+function remoteAccessModeLabel(mode: RemoteAccessMode): string {
+  if (mode === 'tailscale-funnel') return 'Tailscale Funnel';
+  if (mode === 'tailscale-serve') return 'Tailscale Serve';
+  if (mode === 'cloudflare-tunnel') return 'Cloudflare Tunnel';
+  return 'ปิด';
+}
+
+/** Doors that are actually serving right now, observed from the status. */
+function liveDoorModes(status: RemoteAccessStatus): RemoteAccessMode[] {
+  const doors: RemoteAccessMode[] = [];
+  // Closure is decided from the door config itself: a Funnel/Serve entry that
+  // still exists must fail Off even if `tailscale status` could not be read.
+  if (status.tailscale.installed && status.tailscale.funnelEnabled) doors.push('tailscale-funnel');
+  if (status.tailscale.installed && status.tailscale.serveEnabled) doors.push('tailscale-serve');
+  if (status.cloudflare.running && status.cloudflare.hostname.trim() !== '') doors.push('cloudflare-tunnel');
+  return doors;
 }
 
 function tailscaleSetupSteps(installed: boolean): string[] {
@@ -349,16 +401,16 @@ function waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<boo
  */
 async function teardownDoors(
   runner: CliRunner,
-  settings: Settings,
   status: RemoteAccessStatus,
   targetMode: RemoteAccessMode,
 ): Promise<string | null> {
   const errors: string[] = [];
-  const touchesTailscale =
-    targetMode === 'tailscale-funnel' ||
-    targetMode === 'tailscale-serve' ||
-    settings.remoteAccess.mode === 'tailscale-funnel' ||
-    settings.remoteAccess.mode === 'tailscale-serve';
+  const targetIsTailscale = targetMode === 'tailscale-funnel' || targetMode === 'tailscale-serve';
+  const configuredIsTailscale = status.mode === 'tailscale-funnel' || status.mode === 'tailscale-serve';
+  // Fresh observed state wins over the (possibly stale) settings snapshot the
+  // caller queued with: a live Funnel/Serve must always be reset.
+  const observedTailscaleDoor = status.tailscale.funnelEnabled || status.tailscale.serveEnabled;
+  const touchesTailscale = targetIsTailscale || configuredIsTailscale || observedTailscaleDoor;
   if (status.tailscale.installed && touchesTailscale) {
     // Both resets are idempotent; running both guarantees no leftover door
     // when switching between Funnel and Serve.
@@ -448,6 +500,59 @@ function cloudflareBlocker(status: RemoteAccessStatus, settings: RemoteAccessSet
   return null;
 }
 
+/**
+ * Starts the Named Tunnel and only reports success after cloudflared proves it
+ * connected (`Registered tunnel connection`). A child that merely survives the
+ * grace period — or exits before connecting — is a failed switch, not a door.
+ */
+async function openCloudflareDoor(
+  runner: CliRunner,
+  tunnelName: string,
+): Promise<{ ok: true; tunnel: ManagedTunnel } | { ok: false; error: string }> {
+  let started: CliRunResult;
+  try {
+    started = await runner('cloudflared', ['tunnel', 'run', tunnelName], {
+      timeoutMs: CLI_TIMEOUT_MS,
+      background: true,
+      readyPattern: CLOUDFLARE_READY_PATTERN,
+      startupTimeoutMs: CLOUDFLARE_STARTUP_TIMEOUT_MS,
+    });
+  } catch (cause) {
+    const record = asRecord(cause);
+    const detail = cleanErrorText(String(record?.stderr ?? cause));
+    return {
+      ok: false,
+      error: `เริ่ม Cloudflare Tunnel ไม่สำเร็จ — ยังไม่มีการเชื่อมต่อ Tunnel ที่พร้อมใช้งาน${detail ? ` (${detail})` : ''}`,
+    };
+  }
+  CLOUDFLARE_READY_PATTERN.lastIndex = 0;
+  const sawReadyLine = CLOUDFLARE_READY_PATTERN.test(`${started.stdout}\n${started.stderr}`);
+  if (started.ready !== true && !sawReadyLine) {
+    // Never leave a half-started tunnel behind when the switch fails.
+    try {
+      started.stop?.();
+    } catch {
+      // The process may already be gone; the failure below still stands.
+    }
+    return {
+      ok: false,
+      error: 'เริ่ม Cloudflare Tunnel ไม่สำเร็จ — คำสั่งยังไม่รายงานการเชื่อมต่อ Tunnel จึงไม่ถือว่าประตูพร้อมใช้งาน',
+    };
+  }
+  const tunnel: ManagedTunnel = {
+    stop: started.stop ?? (() => undefined),
+    waitExit: started.waitExit,
+    running: true,
+  };
+  if (tunnel.waitExit) {
+    void tunnel.waitExit().then(() => {
+      tunnel.running = false;
+      if (managedTunnel === tunnel) managedTunnel = null;
+    });
+  }
+  return { ok: true, tunnel };
+}
+
 async function applyRemoteAccessModeUnlocked(
   targetMode: RemoteAccessMode,
   settings: Settings,
@@ -465,7 +570,7 @@ async function applyRemoteAccessModeUnlocked(
     return { ok: false, status: before, updatedRemoteAccess, error: 'พอร์ตของเซิร์ฟเวอร์ไม่ถูกต้อง' };
   }
 
-  const teardownError = await teardownDoors(cliRunner, settings, before, targetMode);
+  const teardownError = await teardownDoors(cliRunner, before, targetMode);
   if (teardownError) {
     const status = await getRemoteAccessStatus(settings, cliRunner);
     return {
@@ -496,30 +601,36 @@ async function applyRemoteAccessModeUnlocked(
       updatedRemoteAccess.mode = 'off';
       error = blocker;
     } else {
-      try {
-        const started = await cliRunner('cloudflared', ['tunnel', 'run', updatedRemoteAccess.cloudflareTunnel.tunnelName], {
-          timeoutMs: CLI_TIMEOUT_MS,
-          background: true,
-        });
-        const handle: ManagedTunnel = { stop: started.stop ?? (() => undefined), waitExit: started.waitExit, running: true };
-        managedTunnel = handle;
-        if (handle.waitExit) {
-          void handle.waitExit().then(() => {
-            handle.running = false;
-            if (managedTunnel === handle) managedTunnel = null;
-          });
-        }
+      const opened = await openCloudflareDoor(cliRunner, updatedRemoteAccess.cloudflareTunnel.tunnelName);
+      if (opened.ok) {
+        managedTunnel = opened.tunnel;
         updatedRemoteAccess.mode = 'cloudflare-tunnel';
-      } catch (cause) {
+      } else {
         updatedRemoteAccess.mode = 'off';
-        const record = asRecord(cause);
-        const detail = cleanErrorText(String(record?.stderr ?? cause));
-        error = `เริ่ม Cloudflare Tunnel ไม่สำเร็จ${detail ? ` (${detail})` : ''}`;
+        error = opened.error;
       }
     }
   }
 
-  const status = await getRemoteAccessStatus({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+  let status = await getRemoteAccessStatus({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+  if (targetMode === 'cloudflare-tunnel' && error === undefined && !status.cloudflare.running) {
+    // The readiness line arrived, but the process was already gone by the time
+    // the status was read: a door that is not running is not a successful switch.
+    error = 'เริ่ม Cloudflare Tunnel แล้วแต่โพรเซสหยุดทำงานก่อนยืนยันสถานะ — ยังไม่ถือว่าเปิดประตูสำเร็จ';
+    updatedRemoteAccess.mode = 'off';
+    status = await getRemoteAccessStatus({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+  }
+  if (targetMode === 'off' && error === undefined) {
+    // Off is only successful when the fresh status proves no door serves.
+    const stillOpen = liveDoorModes(status);
+    if (stillOpen.length > 0) {
+      error =
+        `สั่งปิดประตูแล้วแต่ยังตรวจพบประตูเปิดอยู่ (${stillOpen.map(remoteAccessModeLabel).join(', ')}) ` +
+        '— สถานะจริงยังไม่ถูกปิด';
+      updatedRemoteAccess.mode = stillOpen[0];
+      status = await getRemoteAccessStatus({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+    }
+  }
   return { ok: error === undefined, status, updatedRemoteAccess, ...(error ? { error } : {}) };
 }
 

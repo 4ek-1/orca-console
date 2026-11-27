@@ -16,9 +16,19 @@ export interface CliRunOptions {
   background?: boolean;
   /**
    * How long a background command must stay alive before it is considered
-   * started. Exposed for tests; adapters never need to set it.
+   * started when no `readyPattern` is given. Exposed for tests; adapters that
+   * need a working door always pass `readyPattern`.
    */
   startupGraceMs?: number;
+  /**
+   * Background only: resolve once stdout/stderr matches this pattern, proving
+   * the door is actually serving. The promise rejects when the child exits or
+   * `startupTimeoutMs` elapses before the pattern appears, and the child is
+   * killed so a half-started door never lingers.
+   */
+  readyPattern?: RegExp;
+  /** Background only: maximum wait for `readyPattern` (defaults to `timeoutMs`). */
+  startupTimeoutMs?: number;
 }
 
 export interface CliRunResult {
@@ -26,6 +36,12 @@ export interface CliRunResult {
   stderr: string;
   /** Present only when `background: true`. */
   pid?: number;
+  /**
+   * Present only when `background: true`: `true` when readiness was confirmed
+   * (the pattern matched, or the process survived the grace period when no
+   * pattern was requested).
+   */
+  ready?: boolean;
   /** Stops a background command (present only when `background: true`). */
   stop?: () => void;
   /** Resolves once a background command has exited (immediately if it already did). */
@@ -39,15 +55,39 @@ export const CLI_TIMEOUT_MS = 10_000;
 /** A background door must survive this long before it counts as started. */
 export const BACKGROUND_STARTUP_GRACE_MS = 500;
 const CLI_MAX_BUFFER = 4 * 1024 * 1024;
+const BACKGROUND_OUTPUT_CAPTURE_LIMIT = 4_000;
+
+/** `RegExp.test` with `g`/`y` flags keeps state; always start from index 0. */
+function matchesPattern(pattern: RegExp, text: string): boolean {
+  pattern.lastIndex = 0;
+  return pattern.test(text);
+}
 
 export const defaultCliRunner: CliRunner = (file, args, options = {}) =>
   new Promise<CliRunResult>((resolve, reject) => {
     if (options.background) {
       const child = execFile(file, args, { windowsHide: true, encoding: 'utf8' });
+      let stdoutText = '';
       let stderrText = '';
-      child.stderr?.on('data', (chunk: unknown) => {
-        if (stderrText.length < 2000) stderrText += String(chunk);
-      });
+      let combinedText = '';
+      const appendForReadiness = (text: string): void => {
+        if (combinedText.length >= BACKGROUND_OUTPUT_CAPTURE_LIMIT) return;
+        combinedText += text;
+        if (!settled && readyPattern && matchesPattern(readyPattern, combinedText)) settleReady();
+      };
+      const captureStdout = (chunk: unknown): void => {
+        const text = String(chunk);
+        if (stdoutText.length < BACKGROUND_OUTPUT_CAPTURE_LIMIT) stdoutText += text;
+        appendForReadiness(text);
+      };
+      const captureStderr = (chunk: unknown): void => {
+        const text = String(chunk);
+        if (stderrText.length < 2000) stderrText += text;
+        appendForReadiness(text);
+      };
+      child.stdout?.on('data', captureStdout);
+      child.stderr?.on('data', captureStderr);
+
       let exited = false;
       const exitWaiters: Array<() => void> = [];
       child.on('exit', () => {
@@ -57,38 +97,61 @@ export const defaultCliRunner: CliRunner = (file, args, options = {}) =>
       const waitExit = (): Promise<void> =>
         exited ? Promise.resolve() : new Promise<void>((done) => exitWaiters.push(done));
 
-      let settled = false;
+      const readyPattern = options.readyPattern;
       const graceMs = Math.min(
         options.startupGraceMs ?? BACKGROUND_STARTUP_GRACE_MS,
         options.timeoutMs ?? CLI_TIMEOUT_MS,
       );
-      const timer = setTimeout(() => {
+      const readyDeadlineMs = Math.max(graceMs, options.startupTimeoutMs ?? options.timeoutMs ?? CLI_TIMEOUT_MS);
+
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        child.stdout?.removeListener('data', captureStdout);
+        child.stderr?.removeListener('data', captureStderr);
+        child.removeListener('error', onError);
+        child.removeListener('exit', onExit);
+      };
+      const settleReady = (): void => {
         if (settled) return;
         settled = true;
-        child.removeListener('exit', onExit);
-        child.removeListener('error', onError);
+        cleanup();
         child.unref();
-        resolve({ stdout: '', stderr: stderrText, pid: child.pid, stop: () => child.kill(), waitExit });
-      }, graceMs);
-      // A door that dies during the grace window did not start: report it.
+        resolve({ stdout: stdoutText, stderr: stderrText, pid: child.pid, ready: true, stop: () => child.kill(), waitExit });
+      };
+      const failWith = (message: string, extra: Record<string, unknown> = {}): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(Object.assign(new Error(message), { stdout: stdoutText, stderr: stderrText, ready: false, ...extra }));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        if (readyPattern) {
+          // No readiness signal in the window: a background "success" here
+          // would be a lie, so kill the child and report the failure.
+          try {
+            child.kill();
+          } catch {
+            // The process may already be gone; the rejection below still stands.
+          }
+          failWith('คำสั่งพื้นหลังไม่รายงานว่าพร้อมใช้งานภายในเวลาที่กำหนด', { exitCode: null });
+          return;
+        }
+        settleReady();
+      }, readyPattern ? readyDeadlineMs : graceMs);
+      // A door that dies before it is ready did not start: report it.
       const onError = (error: Error): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        child.removeListener('exit', onExit);
-        reject(Object.assign(error, { stdout: '', stderr: stderrText }));
+        cleanup();
+        reject(Object.assign(error, { stdout: stdoutText, stderr: stderrText, ready: false }));
       };
       const onExit = (code: number | null): void => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        child.removeListener('error', onError);
-        reject(
-          Object.assign(new Error('คำสั่งพื้นหลังจบการทำงานทันทีหลังเริ่ม'), {
-            stdout: '',
-            stderr: stderrText,
-            exitCode: code,
-          }),
+        failWith(
+          readyPattern ? 'คำสั่งพื้นหลังจบการทำงานก่อนพร้อมใช้งาน' : 'คำสั่งพื้นหลังจบการทำงานทันทีหลังเริ่ม',
+          { exitCode: code },
         );
       };
       child.on('error', onError);
