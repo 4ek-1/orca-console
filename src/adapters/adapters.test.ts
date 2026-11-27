@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { BlockedRule, Choice, RemoteAccessSettings, Settings } from '../types';
-import { parseBotList, type CliRunOptions, type CliRunner, type CliRunResult } from './orca-cli';
+import { defaultCliRunner, parseBotList, type CliRunOptions, type CliRunner, type CliRunResult } from './orca-cli';
 import {
   emptyDepartmentsConfig,
   loadDepartmentsConfig,
@@ -156,7 +156,7 @@ interface Call {
   options?: CliRunOptions;
 }
 
-type Handler = (file: string, args: string[], options?: CliRunOptions) => CliRunResult;
+type Handler = (file: string, args: string[], options?: CliRunOptions) => CliRunResult | Promise<CliRunResult>;
 
 function mockRunner(handler: Handler): { runner: CliRunner; calls: Call[] } {
   const calls: Call[] = [];
@@ -176,6 +176,12 @@ function fail(stderr: string): CliRunResult {
 }
 
 const choice = (provider: string, model = 'model-a'): Choice => ({ provider, agent: provider, model, effort: 'high' });
+
+/**
+ * Tests read quota fixtures from a temp directory, so they inject the allowed
+ * path validator explicitly (W3 does the same with W1's guard).
+ */
+const PASS_THROUGH = (value: string): string => value;
 
 // ---------------------------------------------------------------- departments
 
@@ -299,11 +305,11 @@ test('เกณฑ์โควตาอ่านจาก thresholds.json แบ
     antigravityOf({ flash: { fiveHour: { usedPercent: 10 } } }),
   ]);
   const settings = settingsFor(dir);
-  const thresholds = loadSundayThresholds(settings);
+  const thresholds = loadSundayThresholds(settings, PASS_THROUGH);
   assert.equal(thresholds?.gates.reserve.fiveHour, 50);
   assert.equal(thresholds?.gates.stop.fiveHour, 80);
 
-  const snapshot = await getQuotaSnapshot(settings);
+  const snapshot = await getQuotaSnapshot(settings, { pathValidator: PASS_THROUGH });
   assert.equal(snapshot.source, 'sunday-file');
   assert.equal(snapshot.thresholdsLoaded, true);
   assert.equal(unitOf(snapshot, 'claude').status, 'reserve');
@@ -330,7 +336,7 @@ test('ตัวเลขเกณฑ์เดิมไม่ถูกใช้�
   await writeThresholds(dir);
   await writeLatest(dir, providers);
   const settings = settingsFor(dir);
-  const withDefaultFile = await getQuotaSnapshot(settings);
+  const withDefaultFile = await getQuotaSnapshot(settings, { pathValidator: PASS_THROUGH });
   assert.equal(unitOf(withDefaultFile, 'claude').status, 'high');
   assert.equal(unitOf(withDefaultFile, 'codex').status, 'high');
 
@@ -342,7 +348,7 @@ test('ตัวเลขเกณฑ์เดิมไม่ถูกใช้�
     stopMonthly: 92,
     highFiveHour: 40,
   });
-  const withNewFile = await getQuotaSnapshot(settings, { forceRefresh: true });
+  const withNewFile = await getQuotaSnapshot(settings, { forceRefresh: true, pathValidator: PASS_THROUGH });
   assert.equal(unitOf(withNewFile, 'claude').status, 'reserve');
   assert.equal(unitOf(withNewFile, 'codex').status, 'stop');
 
@@ -365,7 +371,7 @@ test('ค่ายผู้ประสานถึงเกณฑ์ reserve �
       providerOf('claude', fixtures),
       providerOf('codex', { fiveHour: { usedPercent: 10 } }),
     ]);
-    const snapshot = await getQuotaSnapshot(settingsFor(dir));
+    const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
     const claude = unitOf(snapshot, 'claude');
     assert.equal(claude.status, 'reserve');
     assert.equal(claude.workerBlockedByReserve, true);
@@ -407,7 +413,7 @@ test('ทุกเงื่อนไขหยุด (5 ชม./สัปดา�
     const dir = await tempDir();
     await writeThresholds(dir);
     await writeLatest(dir, testCase.providers);
-    const snapshot = await getQuotaSnapshot(settingsFor(dir));
+    const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
     const unit = snapshot.units.find((entry) => entry.status === 'stop');
     assert.ok(unit, `${testCase.label} ต้องได้สถานะ stop`);
     assert.equal(unit.critical, true);
@@ -429,7 +435,7 @@ test('monthly: null ไม่ถูกคิดเป็น 0% และไม�
     providerOf('codex', { fiveHour: { usedPercent: 10 }, weekly: { usedPercent: 10, windowMinutes: 10080 }, monthly: null }),
     providerOf('opencodeGo', { fiveHour: { usedPercent: 10 }, monthly: { usedPercent: 5, windowMinutes: 43200 } }),
   ]);
-  const snapshot = await getQuotaSnapshot(settingsFor(dir));
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
   const codex = unitOf(snapshot, 'codex');
   assert.equal(codex.monthly, null);
   assert.equal(codex.status, 'ready');
@@ -449,7 +455,7 @@ test('Antigravity แยก 2 pools และ 0% ไร้ resetsAt เป็น
       weekly: { usedPercent: 10, windowMinutes: 10080 },
     }),
   ]);
-  const snapshot = await getQuotaSnapshot(settingsFor(dir));
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
   assert.equal(unitOf(snapshot, 'antigravity', 'flash').status, 'ready');
   assert.equal(unitOf(snapshot, 'antigravity', 'argon').status, 'stop');
   assert.equal(unitOf(snapshot, 'codex').status, 'unreadable');
@@ -485,16 +491,16 @@ test('ผลอ่านเก่าเกินกำหนดจะ fallback �
     );
   });
   const settings = settingsFor(dir);
-  const first = await getQuotaSnapshot(settings, { cliRunner: runner });
+  const first = await getQuotaSnapshot(settings, { cliRunner: runner, pathValidator: PASS_THROUGH });
   assert.equal(first.source, 'orca-cli');
   assert.equal(calls.length, 1);
   assert.equal(unitOf(first, 'claude').status, 'ready');
 
-  const second = await getQuotaSnapshot(settings, { cliRunner: runner });
+  const second = await getQuotaSnapshot(settings, { cliRunner: runner, pathValidator: PASS_THROUGH });
   assert.equal(calls.length, 1, 'ต้องใช้แคช 60 วิ');
   assert.equal(second.source, 'orca-cli');
 
-  await getQuotaSnapshot(settings, { cliRunner: runner, forceRefresh: true });
+  await getQuotaSnapshot(settings, { cliRunner: runner, forceRefresh: true, pathValidator: PASS_THROUGH });
   assert.equal(calls.length, 2, 'forceRefresh ต้องเรียก CLI ใหม่');
 });
 
@@ -516,7 +522,7 @@ test('UNC path ถูกปฏิเสธก่อนแตะเครือ�
 
 test('อ่านไฟล์เกณฑ์ไม่ได้แล้ว Auto-pick คงลำดับเดิม', async () => {
   const dir = await tempDir();
-  const snapshot = await getQuotaSnapshot(settingsFor(dir));
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
   assert.equal(snapshot.thresholdsLoaded, false);
   const choices = [choice('codex'), choice('claude')];
   const result = reorderByQuota(choices, snapshot, { coordinatorProvider: 'claude', blockedRules: [] });
@@ -524,7 +530,102 @@ test('อ่านไฟล์เกณฑ์ไม่ได้แล้ว Auto
   assert.equal(result.changed, false);
   assert.equal(result.eligibleCount, 2);
   assert.equal(result.ineligibleItems.length, 0);
+  assert.equal(result.thresholdsUsed, null);
 });
+
+test('ไม่ใช้เกณฑ์ฝังใน latest.json เมื่อไม่มีไฟล์ thresholds.json (ตาม §3.5 W2)', async () => {
+  const dir = await tempDir();
+  // latest.json carries a perfectly valid embedded thresholds copy.
+  await mkdir(path.join(dir, 'sunday', 'readings'), { recursive: true });
+  await writeFile(
+    path.join(dir, 'sunday', 'readings', 'latest.json'),
+    JSON.stringify({
+      runAtUtc: new Date().toISOString(),
+      thresholds: {
+        version: 2,
+        reserveProvider: 'claude',
+        stop: { fiveHour: 90, weekly: 95, monthly: 98, exhausted: 100 },
+        reserve: { fiveHour: 65, weekly: 75 },
+        highFiveHour: 50,
+        maxCacheAgeMinutes: 15,
+        antigravityPools: {},
+        zeroPercentWithoutResetIsUnknown: true,
+      },
+      providers: [{ key: 'claude', windows: { fiveHour: { usedPercent: 90, windowMinutes: 300 }, weekly: null, monthly: null } }],
+    }),
+  );
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
+  assert.equal(snapshot.source, 'unavailable');
+  assert.equal(snapshot.thresholdsLoaded, false);
+  assert.equal(snapshot.thresholds, null);
+  const choices = [choice('claude')];
+  const result = reorderByQuota(choices, snapshot, { coordinatorProvider: 'claude', blockedRules: [] });
+  assert.deepEqual(result.ordered, choices);
+  assert.equal(result.changed, false);
+});
+
+test('ผลอ่านเก่าและ CLI ใช้ไม่ได้ต้องคืน unavailable ไม่ใช่ข้อมูลเก่า', async () => {
+  const dir = await tempDir();
+  await writeThresholds(dir);
+  await writeLatest(
+    dir,
+    [providerOf('claude', { fiveHour: { usedPercent: 99 } })],
+    new Date(Date.now() - 60 * 60_000).toISOString(),
+  );
+  const { runner, calls } = mockRunner(() => fail('orca CLI ใช้ไม่ได้'));
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { cliRunner: runner, pathValidator: PASS_THROUGH });
+  assert.equal(calls.length, 1);
+  assert.equal(snapshot.source, 'unavailable');
+  assert.equal(snapshot.stale, true);
+  assert.equal(snapshot.thresholdsLoaded, true);
+  assert.deepEqual(snapshot.units, []);
+  const choices = [choice('claude')];
+  const result = reorderByQuota(choices, snapshot, { coordinatorProvider: 'claude', blockedRules: [] });
+  assert.deepEqual(result.ordered, choices);
+  assert.equal(result.changed, false);
+});
+
+test('หน้าต่างที่ถึง 100% ต้อง stop แม้อีกหน้าต่างจะเป็น 0% ไร้ resetsAt', async () => {
+  const dir = await tempDir();
+  await writeThresholds(dir);
+  await writeLatest(dir, [
+    providerOf('codex', {
+      fiveHour: { usedPercent: 0, resetsInMinutes: null },
+      weekly: { usedPercent: 100, windowMinutes: 10080 },
+    }),
+  ]);
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
+  const codex = unitOf(snapshot, 'codex');
+  assert.equal(codex.status, 'stop');
+  assert.equal(codex.critical, true);
+  const result = reorderByQuota([choice('codex')], snapshot, { coordinatorProvider: 'claude', blockedRules: [] });
+  assert.equal(result.ineligibleItems[0].status, 'stop');
+  assert.equal(result.eligibleCount, 0);
+});
+
+test('เส้นทางเริ่มต้นใช้ allowed-root guard (fail closed) เมื่อไม่ส่ง validator', async () => {
+  const dir = await tempDir();
+  await writeThresholds(dir);
+  await writeLatest(dir, [providerOf('claude', { fiveHour: { usedPercent: 10 } })]);
+  const { runner, calls } = mockRunner(() => fail('ไม่ควรถูกเรียก'));
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { cliRunner: runner });
+  // Temp dirs are outside ~/.orca and DATA_DIR, so the default guard rejects them.
+  assert.equal(snapshot.source, 'unavailable');
+  assert.equal(snapshot.thresholdsLoaded, false);
+  assert.equal(calls.length, 0);
+});
+
+test('Auto-pick คืน thresholdsUsed ตามที่ใช้จริง', async () => {
+  const dir = await tempDir();
+  await writeThresholds(dir, { reserveFiveHour: 50, reserveWeekly: 60 });
+  await writeLatest(dir, [providerOf('claude', { fiveHour: { usedPercent: 10 } })]);
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
+  const result = reorderByQuota([choice('claude')], snapshot, { coordinatorProvider: 'claude', blockedRules: [] });
+  assert.ok(result.thresholdsUsed);
+  assert.equal(result.thresholdsUsed?.gates.reserve.fiveHour, 50);
+  assert.equal(result.thresholdsUsed, snapshot.thresholds);
+});
+
 
 test('Auto-pick เคารพ globalBlocked และไม่เพิ่มโมเดลนอกรายการ', async () => {
   const dir = await tempDir();
@@ -534,7 +635,7 @@ test('Auto-pick เคารพ globalBlocked และไม่เพิ่ม�
     providerOf('codex', { fiveHour: { usedPercent: 10 } }),
     providerOf('opencodeGo', { fiveHour: { usedPercent: 10 } }),
   ]);
-  const snapshot = await getQuotaSnapshot(settingsFor(dir));
+  const snapshot = await getQuotaSnapshot(settingsFor(dir), { pathValidator: PASS_THROUGH });
   const blocked: BlockedRule[] = [
     { id: 'blk-1', provider: 'codex', model: '*', effort: '*', reason: 'AI Harness ห้ามใช้' },
   ];
@@ -553,16 +654,30 @@ test('Auto-pick เคารพ globalBlocked และไม่เพิ่ม�
 
 // -------------------------------------------------------------- remote access
 
-function remoteAccessRunner(options: { loggedIn?: boolean; cloudflared?: boolean } = {}) {
+interface RemoteAccessMockOptions {
+  loggedIn?: boolean;
+  cloudflared?: boolean;
+  funnelOn?: boolean;
+  serveOn?: boolean;
+  resetFailure?: 'funnel' | 'serve';
+  funnelStartStderr?: string;
+  cloudflareStop?: () => void;
+}
+
+function remoteAccessRunner(options: RemoteAccessMockOptions = {}) {
   const loggedIn = options.loggedIn !== false;
-  return mockRunner((file, args, runOptions) => {
+  const state = { funnel: options.funnelOn !== false, serve: options.serveOn === true };
+  const mock = mockRunner((file, args, runOptions) => {
     const key = `${file} ${args.join(' ')}`;
     if (key === 'tailscale version') return ok('1.104.7\n  tailscale commit: abcdef');
     if (key === 'tailscale status --json') {
       return ok(JSON.stringify({ BackendState: loggedIn ? 'Running' : 'NeedsLogin', Self: { DNSName: 'node.tailnet.ts.net.' } }));
     }
-    if (key === 'tailscale serve status --json') return ok('{}');
+    if (key === 'tailscale serve status --json') {
+      return ok(state.serve ? JSON.stringify({ Web: { 'node.tailnet.ts.net:443': { Handlers: {} } } }) : '{}');
+    }
     if (key === 'tailscale funnel status --json') {
+      if (!state.funnel) return ok('{}');
       return ok(
         JSON.stringify({
           AllowFunnel: { 'node.tailnet.ts.net:443': true },
@@ -571,8 +686,25 @@ function remoteAccessRunner(options: { loggedIn?: boolean; cloudflared?: boolean
         }),
       );
     }
-    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') return ok();
-    if (key === 'tailscale funnel --bg http://127.0.0.1:3000' || key === 'tailscale serve --bg http://127.0.0.1:3000') {
+    if (key === 'tailscale funnel reset') {
+      if (options.resetFailure === 'funnel') return fail('cannot reset funnel');
+      state.funnel = false;
+      return ok();
+    }
+    if (key === 'tailscale serve reset') {
+      if (options.resetFailure === 'serve') return fail('cannot reset serve');
+      state.serve = false;
+      return ok();
+    }
+    if (key === 'tailscale funnel --bg http://127.0.0.1:3000') {
+      if (options.funnelStartStderr) return fail(options.funnelStartStderr);
+      state.funnel = true;
+      state.serve = false;
+      return ok();
+    }
+    if (key === 'tailscale serve --bg http://127.0.0.1:3000') {
+      state.serve = true;
+      state.funnel = false;
       return ok();
     }
     if (key === 'cloudflared --version') {
@@ -580,10 +712,11 @@ function remoteAccessRunner(options: { loggedIn?: boolean; cloudflared?: boolean
     }
     if (key.startsWith('cloudflared tunnel run ')) {
       assert.equal(runOptions?.background, true);
-      return { stdout: '', stderr: '', pid: 999_999, stop: () => undefined };
+      return { stdout: '', stderr: '', pid: 999_999, stop: options.cloudflareStop ?? (() => undefined) };
     }
     return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
   });
+  return { ...mock, state };
 }
 
 test('ตรวจสถานะ 4 โหมดพร้อมคำแนะนำภาษาไทยเมื่อยังไม่ตั้งค่า Cloudflare', async () => {
@@ -617,19 +750,22 @@ test('สลับ off → tailscale-funnel → tailscale-serve → off พร�
   assert.equal(funnel.ok, true);
   assert.equal(funnel.updatedRemoteAccess.mode, 'tailscale-funnel');
   assert.equal(funnel.updatedRemoteAccess.tailscaleFunnel.url, 'https://node.tailnet.ts.net');
+  assert.equal(funnel.status.activeUrl, 'https://node.tailnet.ts.net');
+  assert.equal(funnel.status.options.find((option) => option.mode === 'tailscale-funnel')?.active, true);
   const funnelStart = first.calls.findIndex((call) => call.args[0] === 'funnel' && call.args.includes('--bg'));
   const resetBeforeFunnel = first.calls.findIndex(
     (call) => call.file === 'tailscale' && call.args.join(' ') === 'serve reset',
   );
   assert.ok(resetBeforeFunnel >= 0 && resetBeforeFunnel < funnelStart, 'ต้อง reset ก่อนเปิด Funnel');
-  const funnelArgs = first.calls[funnelStart].args;
-  assert.deepEqual(funnelArgs, ['funnel', '--bg', 'http://127.0.0.1:3000']);
+  assert.deepEqual(first.calls[funnelStart].args, ['funnel', '--bg', 'http://127.0.0.1:3000']);
 
   const settingsWithFunnel: Settings = { ...settings, remoteAccess: funnel.updatedRemoteAccess };
-  const second = remoteAccessRunner();
+  const second = remoteAccessRunner({ funnelOn: true });
   const serve = await applyRemoteAccessMode('tailscale-serve', settingsWithFunnel, second.runner);
   assert.equal(serve.ok, true);
   assert.equal(serve.updatedRemoteAccess.mode, 'tailscale-serve');
+  assert.equal(serve.status.activeUrl, 'https://node.tailnet.ts.net');
+  assert.equal(serve.status.options.find((option) => option.mode === 'tailscale-serve')?.active, true);
   const serveStart = second.calls.findIndex((call) => call.args[0] === 'serve' && call.args.includes('--bg'));
   const funnelReset = second.calls.findIndex((call) => call.args.join(' ') === 'funnel reset');
   const serveReset = second.calls.findIndex((call) => call.args.join(' ') === 'serve reset');
@@ -638,14 +774,35 @@ test('สลับ off → tailscale-funnel → tailscale-serve → off พร�
   assert.deepEqual(second.calls[serveStart].args, ['serve', '--bg', 'http://127.0.0.1:3000']);
 
   const settingsWithServe: Settings = { ...settings, remoteAccess: serve.updatedRemoteAccess };
-  const third = remoteAccessRunner();
+  const third = remoteAccessRunner({ funnelOn: true, serveOn: true });
   const off = await applyRemoteAccessMode('off', settingsWithServe, third.runner);
   assert.equal(off.ok, true);
   assert.equal(off.updatedRemoteAccess.mode, 'off');
   assert.equal(off.status.activeUrl, null);
+  assert.equal(off.status.tailscale.funnelEnabled, false);
+  assert.equal(off.status.tailscale.serveEnabled, false);
   assert.ok(third.calls.some((call) => call.args.join(' ') === 'funnel reset'));
   assert.ok(third.calls.some((call) => call.args.join(' ') === 'serve reset'));
   assert.ok(!third.calls.some((call) => call.args.includes('--bg')), 'โหมด off ต้องไม่เปิดประตูใหม่');
+});
+
+test('bindHost ตรึงที่ 127.0.0.1 และแยกโหมดที่ตั้งไว้ออกจากประตูที่ทำงานจริง', async () => {
+  const dir = await tempDir();
+  const settings = settingsFor(dir, {
+    server: { port: 3100, bindHost: '0.0.0.0' },
+    remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }),
+  });
+  const down = await getRemoteAccessStatus(settings, remoteAccessRunner({ funnelOn: false }).runner);
+  assert.equal(down.bindHost, '127.0.0.1', 'ห้ามรายงาน bind host ที่ไม่ใช่ loopback');
+  assert.equal(down.port, 3100);
+  assert.equal(down.mode, 'tailscale-funnel');
+  assert.equal(down.tailscale.funnelEnabled, false);
+  assert.equal(down.activeUrl, null, 'โหมดที่ตั้งไว้แต่ประตูปิดต้องไม่มี activeUrl');
+  assert.equal(down.options.find((option) => option.mode === 'tailscale-funnel')?.active, false);
+
+  const up = await getRemoteAccessStatus(settings, remoteAccessRunner({ funnelOn: true }).runner);
+  assert.equal(up.activeUrl, 'https://node.tailnet.ts.net');
+  assert.equal(up.options.find((option) => option.mode === 'tailscale-funnel')?.active, true);
 });
 
 test('Tailscale ยังไม่ล็อกอินคืนคำแนะนำภาษาไทยและไม่เปิด Funnel', async () => {
@@ -661,6 +818,82 @@ test('Tailscale ยังไม่ล็อกอินคืนคำแนะ�
   assert.match(result.error ?? '', /ยังไม่ได้ล็อกอิน/);
   assert.equal(result.updatedRemoteAccess.mode, 'off');
   assert.ok(!calls.some((call) => call.args[0] === 'funnel' && call.args.includes('--bg')));
+});
+
+test('teardown ล้มเหลวต้องไม่เปิดประตูใหม่และรายงานข้อผิดพลาด', async () => {
+  const dir = await tempDir();
+  const { runner, calls } = remoteAccessRunner({ resetFailure: 'funnel', funnelOn: true });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+  const result = await applyRemoteAccessMode('tailscale-funnel', settings, runner);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /ปิดประตูเดิมไม่ครบถ้วน/);
+  assert.ok(!calls.some((call) => call.args[0] === 'funnel' && call.args.includes('--bg')), 'ห้ามเปิดประตูใหม่');
+  assert.equal(result.updatedRemoteAccess.mode, 'tailscale-funnel', 'ยังคงโหมดเดิมเมื่อปิดประตูเดิมไม่สำเร็จ');
+});
+
+test('การสลับโหมดถูกจัดคิว ทับซ้อนกันไม่ได้', async () => {
+  const dir = await tempDir();
+  const settings = settingsFor(dir);
+  let active = 0;
+  let maxActive = 0;
+  const { runner } = mockRunner(async (file, args) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    active -= 1;
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key.endsWith(' status --json')) return ok('{}');
+    if (key.endsWith(' reset') || args.includes('--bg')) return ok();
+    if (key === 'cloudflared --version') return fail('ไม่ติดตั้ง');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const [funnel, serve] = await Promise.all([
+    applyRemoteAccessMode('tailscale-funnel', settings, runner),
+    applyRemoteAccessMode('tailscale-serve', settings, runner),
+  ]);
+  assert.equal(funnel.ok, true);
+  assert.equal(serve.ok, true);
+  assert.equal(maxActive, 1, 'ต้องไม่มีการเรียก CLI พร้อมกันระหว่างการสลับสองครั้ง');
+});
+
+test('ACL ล้มเหลวใช้ลิงก์เปิดสิทธิ์จาก stderr ของ Tailscale และมีลิงก์สำรอง', async () => {
+  const dir = await tempDir();
+  const activation = 'https://login.tailscale.com/f/funnel-enable?node=abc123';
+  const withLink = remoteAccessRunner({ funnelStartStderr: `funnel not allowed by ACL. Enable at ${activation}` });
+  const result = await applyRemoteAccessMode('tailscale-funnel', settingsFor(dir), withLink.runner);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /funnel-enable/);
+  assert.ok((result.error ?? '').includes(activation));
+  assert.equal(result.updatedRemoteAccess.mode, 'off', 'เปิดประตูใหม่ไม่สำเร็จต้องรายงานว่าไม่มีประตูเปิดอยู่');
+  assert.equal(result.status.activeUrl, null);
+
+  const withoutLink = remoteAccessRunner({ funnelStartStderr: 'funnel is not enabled for this node' });
+  const fallback = await applyRemoteAccessMode('tailscale-funnel', settingsFor(dir), withoutLink.runner);
+  assert.equal(fallback.ok, false);
+  assert.match(fallback.error ?? '', /login\.tailscale\.com\/admin\/acls/);
+});
+
+test('Cloudflare ที่ยังไม่ตั้งค่า Access ต้องไม่พร้อมใช้และเปิดไม่ได้', async () => {
+  const dir = await tempDir();
+  const settings = settingsFor(dir, {
+    remoteAccess: remoteAccess({
+      cloudflareTunnel: { configured: true, hostname: 'console.example.com', tunnelName: 'home-tunnel', accessConfigured: false },
+    }),
+  });
+  const { runner, calls } = remoteAccessRunner({ cloudflared: true });
+  const status = await getRemoteAccessStatus(settings, runner);
+  const option = status.options.find((entry) => entry.mode === 'cloudflare-tunnel');
+  assert.equal(option?.available, false);
+  assert.match(option?.reason ?? '', /Access/);
+
+  const result = await applyRemoteAccessMode('cloudflare-tunnel', settings, runner);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /Access/);
+  assert.ok(!calls.some((call) => call.file === 'cloudflared' && call.args[0] === 'tunnel' && call.args[1] === 'run'));
 });
 
 test('Cloudflare ที่ยังไม่ตั้งค่าถูกปฏิเสธพร้อมคำแนะนำการตั้งค่า', async () => {
@@ -681,7 +914,7 @@ test('ปฏิเสธ Quick Tunnel (trycloudflare.com) เด็ดขาด'
   const dir = await tempDir();
   const settings = settingsFor(dir, {
     remoteAccess: remoteAccess({
-      cloudflareTunnel: { configured: true, hostname: 'random-name.trycloudflare.com', tunnelName: 'quick', accessConfigured: false },
+      cloudflareTunnel: { configured: true, hostname: 'random-name.trycloudflare.com', tunnelName: 'quick', accessConfigured: true },
     }),
   });
   const { runner, calls } = remoteAccessRunner({ cloudflared: true });
@@ -702,6 +935,7 @@ test('Cloudflare Named Tunnel ที่ตั้งค่าแล้วเป�
     }),
   });
   let stopped = 0;
+  let exitSignal: (() => void) | null = null;
   const { runner } = mockRunner((file, args, options) => {
     if (file === 'tailscale') {
       if (args.join(' ') === 'version') return ok('1.104.7');
@@ -713,7 +947,16 @@ test('Cloudflare Named Tunnel ที่ตั้งค่าแล้วเป�
     if (file === 'cloudflared' && args.join(' ') === '--version') return ok('cloudflared version 2026.1.0');
     if (file === 'cloudflared' && args.join(' ') === 'tunnel run home-tunnel') {
       assert.equal(options?.background, true);
-      return { stdout: '', stderr: '', pid: 999_998, stop: () => { stopped += 1; } };
+      return {
+        stdout: '',
+        stderr: '',
+        pid: 999_998,
+        stop: () => {
+          stopped += 1;
+          exitSignal?.();
+        },
+        waitExit: () => new Promise<void>((resolve) => { exitSignal = resolve; }),
+      };
     }
     return fail(`ไม่คาดคิดคำสั่ง: ${file} ${args.join(' ')}`);
   });
@@ -722,11 +965,69 @@ test('Cloudflare Named Tunnel ที่ตั้งค่าแล้วเป�
   assert.equal(opened.ok, true);
   assert.equal(opened.updatedRemoteAccess.mode, 'cloudflare-tunnel');
   assert.equal(opened.status.cloudflare.running, true);
+  assert.equal(opened.status.activeUrl, 'https://console.example.com');
 
   const settingsWithTunnel: Settings = { ...settings, remoteAccess: opened.updatedRemoteAccess };
   const closed = await applyRemoteAccessMode('off', settingsWithTunnel, runner);
   assert.equal(closed.ok, true);
   assert.equal(closed.updatedRemoteAccess.mode, 'off');
   assert.equal(closed.status.cloudflare.running, false);
+  assert.equal(closed.status.activeUrl, null);
   assert.equal(stopped, 1, 'ต้องหยุด cloudflared ที่แอปคุม');
+});
+
+test('หยุด cloudflared ไม่สำเร็จต้องไม่เคลียร์สถานะและไม่เปิดประตูใหม่', async () => {
+  const dir = await tempDir();
+  const settings = settingsFor(dir, {
+    remoteAccess: remoteAccess({
+      cloudflareTunnel: { configured: true, hostname: 'console.example.com', tunnelName: 'home-tunnel', accessConfigured: true },
+    }),
+  });
+  const { runner, calls } = remoteAccessRunner({
+    cloudflared: true,
+    cloudflareStop: () => {
+      throw new Error('kill ล้มเหลว');
+    },
+  });
+
+  const opened = await applyRemoteAccessMode('cloudflare-tunnel', settings, runner);
+  assert.equal(opened.ok, true);
+  assert.equal(opened.status.cloudflare.running, true);
+
+  const settingsWithTunnel: Settings = { ...settings, remoteAccess: opened.updatedRemoteAccess };
+  const closed = await applyRemoteAccessMode('tailscale-funnel', settingsWithTunnel, runner);
+  assert.equal(closed.ok, false);
+  assert.match(closed.error ?? '', /ปิดประตูเดิมไม่ครบถ้วน/);
+  assert.match(closed.error ?? '', /cloudflared/);
+  assert.equal(closed.updatedRemoteAccess.mode, 'cloudflare-tunnel');
+  assert.equal(closed.status.cloudflare.running, true, 'cloudflared ยังทำงานอยู่จริง');
+  assert.ok(!calls.some((call) => call.args[0] === 'funnel' && call.args.includes('--bg')), 'ห้ามเปิดประตูใหม่');
+});
+
+// ------------------------------------------------------- background runner
+
+test('defaultCliRunner ปฏิเสธคำสั่งพื้นหลังที่จบการทำงานทันที', async () => {
+  await assert.rejects(
+    defaultCliRunner(process.execPath, ['-e', 'process.exit(3)'], {
+      background: true,
+      startupGraceMs: 50,
+      timeoutMs: 4000,
+    }),
+    /จบการทำงานทันที/,
+  );
+});
+
+test('defaultCliRunner ยืนยันการหยุดผ่าน stop + waitExit', async () => {
+  const started = await defaultCliRunner(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+    background: true,
+    startupGraceMs: 50,
+    timeoutMs: 4000,
+  });
+  assert.ok(started.pid);
+  assert.equal(typeof started.stop, 'function');
+  assert.equal(typeof started.waitExit, 'function');
+  const exited = started.waitExit!();
+  started.stop!();
+  await exited;
+  await started.waitExit!();
 });
