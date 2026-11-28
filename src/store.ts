@@ -1164,7 +1164,15 @@ export class Store {
     const roots = this.allowedRoots();
     let nextSettings: Settings | null = null;
     if (isObject(payload.settings)) {
-      nextSettings = migrateSettings(payload.settings);
+      // backup ไม่เก็บ passwordHash/passwordSalt (exportBackup ตัดออก) และห้ามเขียนทับ credential
+      // ของเครื่องนี้ไม่ว่ากรณีใด — ทิ้งฟิลด์ credential ที่ติดมากับไฟล์ แล้วเติมของเดิมกลับตอนเขียน
+      const current = await this.getSettings();
+      const { passwordHash: _ignoredHash, passwordSalt: _ignoredSalt, ...importedSettings } = payload.settings;
+      nextSettings = migrateSettings(importedSettings);
+      if (current.passwordHash && current.passwordSalt) {
+        nextSettings.passwordHash = current.passwordHash;
+        nextSettings.passwordSalt = current.passwordSalt;
+      }
       for (const candidate of [nextSettings.optionsPath, nextSettings.sundayThresholdsPath, nextSettings.sundayLatestReadingPath]) {
         if (candidate) validateAllowedReadPath(candidate, roots);
       }
@@ -1192,6 +1200,8 @@ export class Store {
     let restored = 0;
     if (nextSettings) {
       await this.atomicWrite(this.file('settings.json'), JSON.stringify(nextSettings, null, 2));
+      // settings ใหม่อาจเปลี่ยน source/coordinator/provider ของ active profile ที่มีอยู่
+      if (!activeProfile) await this.syncActiveProfileBestEffort({ refreshSources: true });
       restored += 1;
     }
     for (const profile of profiles) {

@@ -225,7 +225,12 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
     if (index < 0) continue;
     const name = part.slice(0, index).trim();
     const value = part.slice(index + 1).trim();
-    if (name && !(name in cookies)) cookies[name] = decodeURIComponent(value);
+    if (!name || name in cookies) continue;
+    try {
+      cookies[name] = decodeURIComponent(value);
+    } catch {
+      // percent-encoding ไม่ถูกต้อง → เมินคุกกี้นี้ (ถือว่ายังไม่ล็อกอิน) ไม่ใช่ 500
+    }
   }
   return cookies;
 }

@@ -769,6 +769,54 @@ test('importBackup ตรวจ bounds ของ activeProfile ก่อน migr
   assert.equal(fs.existsSync(path.join(other.dir, 'active-profile.json')), false, 'ต้องไม่เขียน active ที่ไม่ผ่าน bounds');
 });
 
+// Part B r2 Fix #1: exportBackup ตัด credential แล้ว importBackup ต้องคงรหัสผ่านของเครื่องนี้เสมอ
+test('exportBackup → importBackup คงรหัสผ่านเดิม: login ยังใช้ได้และไม่กลับไป needsSetup', async () => {
+  const { store } = await newStore();
+  await store.setupPasswordAtomic('password-16chars');
+  const before = await store.getSettings();
+  const backup = JSON.parse(JSON.stringify(await store.exportBackup()));
+  assert.equal('passwordHash' in (backup.settings || {}), false);
+  assert.equal('passwordSalt' in (backup.settings || {}), false);
+
+  const restored = await store.importBackup(backup);
+  assert.ok(restored >= 1);
+
+  const after = await store.getSettings();
+  assert.equal(after.passwordHash, before.passwordHash, 'import ต้องไม่ลบ passwordHash');
+  assert.equal(after.passwordSalt, before.passwordSalt, 'import ต้องไม่ลบ passwordSalt');
+  assert.equal(await verifyPasswordAsync('password-16chars', after.passwordHash || '', after.passwordSalt || ''), true);
+  // needsSetup ของ /api/auth-state คือ "ไม่มี passwordHash" — ต้องยังเป็น false
+  assert.equal(Boolean(after.passwordHash && after.passwordSalt), true);
+});
+
+// Part B r2 Fix #1: credential ที่ติดมากับไฟล์สำรอง (ของเครื่องอื่น) ต้องถูกเมินทั้งคู่
+test('backup ที่แนบ passwordHash/passwordSalt ต่างเครื่องต้องไม่ทับ credential ปัจจุบัน', async () => {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('password-16chars');
+  const before = await store.getSettings();
+  const foreign = await hashPasswordAsync('foreign-password-1');
+  const backup = JSON.parse(JSON.stringify(await store.exportBackup()));
+  backup.settings.passwordHash = foreign.hash;
+  backup.settings.passwordSalt = foreign.salt;
+
+  await store.importBackup(backup);
+  const after = await store.getSettings();
+  assert.equal(after.passwordHash, before.passwordHash);
+  assert.equal(after.passwordSalt, before.passwordSalt);
+  assert.equal(await verifyPasswordAsync('password-16chars', after.passwordHash || '', after.passwordSalt || ''), true);
+  assert.equal(await verifyPasswordAsync('foreign-password-1', after.passwordHash || '', after.passwordSalt || ''), false);
+  const persisted = await readFile(path.join(dir, 'settings.json'), 'utf8');
+  assert.equal(persisted.includes(foreign.hash), false, 'ต้องไม่เขียน hash จากไฟล์สำรองลง settings.json');
+  assert.equal(persisted.includes(foreign.salt), false, 'ต้องไม่เขียน salt จากไฟล์สำรองลง settings.json');
+
+  // เครื่องที่ยังไม่ตั้งรหัสผ่านก็ห้ามรับ credential จากไฟล์สำรอง (ไม่ใช่ช่องทางตั้งรหัสผ่าน)
+  const fresh = await newStore();
+  await fresh.store.importBackup(backup);
+  const freshSettings = await fresh.store.getSettings();
+  assert.equal(freshSettings.passwordHash, undefined);
+  assert.equal(freshSettings.passwordSalt, undefined);
+});
+
 // R2-#7: เปลี่ยน settings path แล้ว source provenance ของ active ต้องตาม settings ใหม่
 test('เปลี่ยน optionsPath แล้ว active-profile อัปเดต sources แต่คง metadata แผนก', async () => {
   const { dir, store } = await newStore();

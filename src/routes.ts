@@ -944,7 +944,13 @@ export function matchApiRoute(method: string, pathname: string): MatchedRoute | 
   for (const route of API_ROUTES) {
     if (route.method !== method) continue;
     const match = route.pattern.exec(pathname);
-    if (match) return { route, params: match.slice(1).map((value) => decodeURIComponent(value)) };
+    if (!match) continue;
+    try {
+      return { route, params: match.slice(1).map((value) => decodeURIComponent(value)) };
+    } catch {
+      // path param ที่ percent-encoding ผิด → ไม่ถือว่าแมตช์เส้นทาง (default-deny 401/404) ไม่ใช่ 500
+      return null;
+    }
   }
   return null;
 }

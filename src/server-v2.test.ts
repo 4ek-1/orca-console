@@ -1264,3 +1264,42 @@ test('GET /api/backup/export ไม่ส่ง passwordHash/passwordSalt', asyn
   assert.equal('devices' in backup, false);
   assert.equal('sessions' in backup, false);
 });
+
+// ---------------------------------------------------------------------------
+// Part B r2 Fix #1 · import ของ backup ที่ export เองต้องไม่เปิด /api/setup กลับมา
+// ---------------------------------------------------------------------------
+
+test('export → import backup คงรหัสผ่านเดิม: /api/setup ยังปิด และล็อกอินเดิมยังใช้ได้', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  const backup = await (await fetch(`${base}/api/backup/export`, { headers: { cookie } })).json();
+  const imported = await post(base, '/api/backup/import', backup, { cookie });
+  assert.equal(imported.status, 200);
+  assert.ok((await imported.json()).restored >= 1);
+
+  const state = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.equal(state.needsSetup, false, '/api/setup ต้องไม่กลับมาเปิดหลัง import');
+  assert.equal((await post(base, '/api/setup', { password: 'another-password-1' })).status, 409);
+  assert.equal((await login(base, PASSWORD)).status, 200);
+  assert.equal((await login(base, 'another-password-1')).status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// Later item 3 · malformed percent-encoding ต้องไม่กลายเป็น 500
+// ---------------------------------------------------------------------------
+
+test('cookie/URL param ที่ percent-encoding ผิดต้องไม่ทำให้เกิด 500', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const port = Number(new URL(base).port);
+  await setupPassword(base);
+
+  const authState = await rawRequest(port, 'GET', '/api/auth-state', { cookie: 'orca_session=%E0%A4%A' });
+  assert.equal(authState.status, 200);
+  assert.equal(JSON.parse(authState.body).authenticated, false);
+
+  const badParam = await rawRequest(port, 'DELETE', '/api/devices/%E0%A4%A');
+  assert.equal(badParam.status, 401, 'malformed path param ต้องถูกปฏิเสธด้วย 401 ก่อนถึง handler');
+});
