@@ -98,7 +98,9 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
   - `POST /api/remote-access/mode` — เปิด/ปิด/สลับ Funnel, Serve, Cloudflare Tunnel, Off ได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
   - `POST /api/devices/revoke-all` — เพิกถอนทุกอุปกรณ์พร้อมกันได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
   - `POST /api/change-password` **เฉพาะเมื่อส่งตัวเลือก `signOutAllDevices: true`** (รวม alias `revokePairedDevices` / `allDevices`) — เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดพร้อมเปลี่ยนรหัสทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy; การเปลี่ยนรหัสผ่านโดยไม่ติ๊กตัวเลือกนี้ยังทำได้จากมือถือ)
-  - `POST /api/settings` **เฉพาะฟิลด์ที่คุมประตูเครือข่ายและโปรแกรมเดสก์ท็อป:** ห้ามส่ง/แก้ไข `remoteAccess`, **`server`** (รวม `server.port`, `server.bindHost`), หรือ **`desktop`** (รวม `desktop.autoStart`, `desktop.minimizeToTray`, `desktop.autoCheckUpdates`) จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (นอกจากนี้คำสั่งเปิดประตู Funnel/Serve ต้องใช้ **พอร์ตที่เซิร์ฟเวอร์ฟังอยู่จริง `listenPort`** เสมอ ไม่ดึง `settings.server.port` ไปชี้บริการอื่นบนเครื่อง)
+  - `POST /api/settings` **เฉพาะฟิลด์ที่คุมประตูเครือข่าย โปรแกรมเดสก์ท็อป และเส้นทางไฟล์ซันเดย์:**
+    - ห้ามส่ง/แก้ไข `remoteAccess`, **`server`** (รวม `server.port`, `server.bindHost`), หรือ **`desktop`** (รวม `desktop.autoStart`, `desktop.minimizeToTray`, `desktop.autoCheckUpdates`) จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (นอกจากนี้คำสั่งเปิดประตู Funnel/Serve ต้องใช้ **พอร์ตที่เซิร์ฟเวอร์ฟังอยู่จริง `listenPort`** เสมอ ไม่ดึง `settings.server.port` ไปชี้บริการอื่นบนเครื่อง)
+    - **เส้นทางไฟล์แหล่งข้อมูลซันเดย์ (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`)** แก้ไขได้ **เฉพาะเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น** — หากคำขอจากมือถือหรือผ่าน proxy พยายามเปลี่ยนค่าฟิลด์ใดในสามตัวนี้ให้ตอบ **`403 Forbidden`** โดยไม่แก้ `settings.json` (แต่หากส่งค่าเดิมเท่าเดิมกลับมา เช่น ตอนฟอร์มมือถือบันทึกฟิลด์อื่นอย่าง `coordinatorProvider` ยังยอมรับและตอบ `200` ได้ตามปกติ)
   - `POST /api/backup/import` **เมื่อไฟล์สำรองมีส่วน `settings`** — ทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
 - **ทุก `/api/*` อื่นทั้งหมด** (`/api/state`, `/api/profiles*`, `/api/active`, `/api/warnings`, `/api/settings` เฉพาะฟิลด์ที่ไม่ใช่ PC-only, `/api/departments*`, `/api/quota`, `/api/autopick/preview`, `/api/devices`, `/api/remote-access`, `/api/backup/*`, `/api/change-password`, `/api/logout`) ต้องยืนยันตัวตนด้วย Cookie `orca_session` หรือ `Authorization: Bearer <token>` ที่ตรงกับ `sessions.json` หรือ `devices.json` มิฉะนั้นตอบ **`401 Unauthorized`** ทันที
 
@@ -233,7 +235,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 ### 6. Fail-closed Settings, Path Guard (ห้าม UNC) และ Public Repo Hygiene
 - **Fail-closed:** หากไฟล์ `settings.json` มีอยู่แล้วแต่เปิดอ่านไม่ได้หรือ JSON เสียหาย ห้ามถอยกลับเป็น `needsSetup: true` และห้ามเขียนทับไฟล์เดิม → คืน `settingsError: true` และตอบ **`503`** ที่ `/api/setup`, `/api/login`, `/api/pairing/redeem` พร้อมคำแนะนำกู้คืนจาก `backups/` บนคอมหลัก
-- **Allowed Read Roots (ห้าม UNC / Device Path / Symlink Escape):** ทุก path ไฟล์ JSON ภายนอก (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) ต้องผ่าน `validateAllowedReadPath(p, allowedRoots)` (ปฏิเสธ `\0`, UNC `\\...`/`//...`, device path `\\?\...`/`\\.\...`, ไฟล์ที่ไม่ใช่ `.json`, และตรวจ `fs.realpathSync` ให้อยู่ใน `%USERPROFILE%\.orca\` หรือ `<DATA_DIR>` หรือ `ORCA_CONSOLE_ALLOWED_READ_ROOTS` เท่านั้น); static file server ของ `public/` ใช้ `realpathSync` ตรวจขอบเขตเช่นเดียวกัน
+- **Allowed Read Roots (ห้าม UNC / Device Path / Symlink Escape) & PC-Only Path Editing:** ทุก path ไฟล์ JSON ภายนอก (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) ต้องผ่าน `validateAllowedReadPath(p, allowedRoots)` (ปฏิเสธ `\0`, UNC `\\...`/`//...`, device path `\\?\...`/`\\.\...`, ไฟล์ที่ไม่ใช่ `.json`, และตรวจ `fs.realpathSync` ให้อยู่ใน `%USERPROFILE%\.orca\` หรือ `<DATA_DIR>` หรือ `ORCA_CONSOLE_ALLOWED_READ_ROOTS` เท่านั้น) และการเปลี่ยนค่า path ทั้งสามผ่าน `POST /api/settings` ทำได้เฉพาะบนเครื่องคอมหลัก (`isLoopbackDirect === true`, อื่นได้ `403`); static file server ของ `public/` ใช้ `realpathSync` ตรวจขอบเขตเช่นเดียวกัน
 - **Public Repo & Minisign Signing:** มี `LICENSE` (MIT), `.gitignore` กัน `.env`, `.env.*`, `.npmrc`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `keystore.properties`, `data/`, `src-tauri/target/`; เก็บ private signing keys นอก repo ที่ `%USERPROFILE%\.orca\secrets\orca-console\`; ห้ามมี path เครื่องจริง, IP จริง, หรืออีเมลส่วนตัวในโค้ดและเอกสาร
 
 ---
@@ -440,7 +442,7 @@ orca-console/
 > ชื่อแสดงบนหน้าจอตามคำตัดสินข้อ 4: **`Auto-pick (จัดลำดับอัตโนมัติตามโควตา)`** · คีย์ใน JSON: `autoPick`
 
 ### 1.4.1 แหล่งข้อมูลโควตาและเกณฑ์แบบไดนามิก (ห้าม Hardcode ตัวเลขเกณฑ์ในโค้ด)
-1. **อ่านเกณฑ์จากไฟล์ซันเดย์ (`thresholds.json` — บังคับอ่านจากไฟล์ ห้าม hardcode):**
+1. **อ่านเกณฑ์จากไฟล์ซันเดย์แยกเท่านั้น (`thresholds.json` — บังคับอ่านจากไฟล์แยก ห้าม hardcode และไม่มี fallback ไปแหล่งอื่น):**
    - ตรวจ `settings.sundayThresholdsPath` ผ่าน `validateAllowedReadPath` แล้วอ่าน `%USERPROFILE%\.orca\bots\sunday\data\thresholds.json` (โครงสร้างจริง: `reserveProvider`, `gates.reserve.{fiveHour, weekly}`, `gates.stop.{fiveHour, weekly, monthly}`, `gates.highFiveHour`, `maxCacheAgeMinutes`, `antigravityPools`, `zeroPercentWithoutResetIsUnknown`)
    - **ตัวอย่างค่าในไฟล์ซันเดย์ปัจจุบัน (อ่านสดตอนรัน ไม่ฝังในโค้ด):**
      - `reserveProvider`: `"claude"` (ใช้ร่วมกับ `settings.coordinatorProvider`)
@@ -448,7 +450,7 @@ orca-console/
      - `gates.stop`: `fiveHour: 90`, `weekly: 95`, `monthly: 98`
      - `gates.highFiveHour`: `50`
      - `maxCacheAgeMinutes`: `15`
-   - **กฎเมื่อไฟล์เกณฑ์อ่านไม่ได้:** หากอ่าน `thresholds.json` (และฟิลด์ `thresholds` ใน `latest.json`) ไม่ได้ **ห้ามใช้ตัวเลข hardcode แทน** → คืนสถานะ `thresholdsLoaded: false` / `unavailable` และ **คงลำดับเดิมของเจ้าของทั้งหมด** พร้อมแจ้งเตือน
+   - **กฎเมื่อไฟล์เกณฑ์อ่านไม่ได้:** ระบบอ่านเกณฑ์ **เฉพาะจากไฟล์ `thresholds.json` แยก (`settings.sundayThresholdsPath`) เท่านั้น** — หากไฟล์หาย อ่านไม่ได้ หรือรูปแบบผิด **ไม่มีการ fallback ไปอ่านฟิลด์ `thresholds` ที่ฝังอยู่ใน `latest.json` หรือแหล่งอื่น และห้ามใช้ตัวเลข hardcode แทน** → `getQuotaSnapshot` คืน `{ source: 'unavailable', stale: false, thresholdsLoaded: false, thresholds: null, units: [], error }` ทันที และ Auto-pick **คงลำดับเดิมของเจ้าของทั้งหมด** พร้อมแจ้งเตือน
 2. **แหล่งผลอ่านโควตาหลัก:** ตรวจ `settings.sundayLatestReadingPath` ผ่าน `validateAllowedReadPath` แล้วอ่าน `%USERPROFILE%\.orca\bots\sunday\data\readings\latest.json`
    - ตรวจอายุข้อมูล `runAtUtc` เทียบ `thresholds.maxCacheAgeMinutes` (อ่านจากไฟล์ซันเดย์)
    - อ่านทั้งหน้าต่าง `fiveHour`, `weekly`, และ **`monthly`** (ค่ายที่ไม่มีหน้าต่างเดือนจะมี `monthly: null` — **ห้ามถือเป็น `0%` และไม่ถูกตัดสินจากเกณฑ์เดือน**)
