@@ -6,9 +6,9 @@ Orca Console คือหน้าจัดการทีมเอเจนต�
 
 ## เอกสารสำหรับผู้พัฒนาต่อ
 
-- [docs/HANDBOOK.md](docs/HANDBOOK.md) — คู่มือระบบจริง (โครงสร้าง, data flow, data dir, กฎความปลอดภัย, รัน/ทดสอบ/build)
+- [docs/HANDBOOK.md](docs/HANDBOOK.md) — ดัชนีคู่มือระบบจริง (แยกหัวข้อใน [docs/handbook/](docs/handbook/): architecture, security, setup-run-test-build, release, changing-features, known-issues)
 - [.agents/skills/orca-console/SKILL.md](.agents/skills/orca-console/SKILL.md) — AI skill สำหรับทำงานใน repo นี้
-- [AGENTS.md](AGENTS.md) — กติกาบังคับ: ทุกการแก้โค้ดต้องอัปเดต HANDBOOK และ skill เมื่อข้อมูลเดิมผิด
+- [AGENTS.md](AGENTS.md) — กติกาบังคับ: ทุกการแก้โค้ดต้องอัปเดตหัวข้อใน `docs/handbook/` + ดัชนี และ skill เมื่อข้อมูลเดิมผิด
 
 ## สิ่งที่ต้องมี
 

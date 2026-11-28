@@ -4,24 +4,27 @@ This file applies to every person or AI agent (Claude, Codex, OpenCode, Cursor, 
 
 ## Read first
 
-1. [`docs/HANDBOOK.md`](docs/HANDBOOK.md) — how the real system works (structure, data flow, data dir,
-   security rules, run/test/build/release, known work).
+1. [`docs/HANDBOOK.md`](docs/HANDBOOK.md) — the short index; follow its links to the relevant
+   topic under `docs/handbook/` (architecture, security, setup-run-test-build, release,
+   changing-features, known-issues).
 2. [`.agents/skills/orca-console/SKILL.md`](.agents/skills/orca-console/SKILL.md) — the short AI skill for this repo.
 3. The actual files you are going to touch. `docs/design/` is background only; if the code and the design
    disagree, follow the code and list the difference in the handbook.
 
 ## Mandatory documentation update rule
 
-**Every code change must update `docs/HANDBOOK.md` and `.agents/skills/orca-console/SKILL.md`
-whenever they become wrong, in the same commit.**
+**Every code change must update the relevant topic file under `docs/handbook/` and the
+`docs/HANDBOOK.md` index whenever they become wrong, in the same commit — and update
+`.agents/skills/orca-console/SKILL.md` when its short instructions change.**
 
 - Behaviour, contract, route, data file, security rule, command or known-issue change
-  → update `docs/HANDBOOK.md` (and the skill if its short instructions are affected).
+  → update the matching `docs/handbook/*.md` (and the index if the topic list changes).
 - User-visible behaviour change → update `README.md`.
 - Contract/behaviour change → update the relevant design doc:
   `docs/design/01-architecture.md`, `03-implementation-plan.md`, `04-acceptance-criteria.md`.
-- A change that leaves both documents still correct does not need a fake edit, but update the
-  “known work / differences” sections whenever a listed item is fixed or a new one is found.
+- A change that leaves the handbook still correct does not need a fake edit, but update the
+  “known work / differences” section in `docs/handbook/known-issues.md` whenever a listed item
+  is fixed or a new one is found.
 
 A pull request that changes behaviour but not the handbook/skill is incomplete.
 

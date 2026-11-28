@@ -5,12 +5,14 @@ description: Work on the Orca Console repository (local web console + Windows Ta
 
 # Orca Console — AI skill
 
-อ่าน [`docs/HANDBOOK.md`](../../../docs/HANDBOOK.md) ก่อนเริ่มงานทุกครั้ง คู่มือนั้นคือความจริงของระบบ
-(โครงสร้าง, data flow, data dir, กฎความปลอดภัย, วิธีรัน/ทดสอบ/build, งานที่ยังเปิดอยู่)
+อ่าน [`docs/HANDBOOK.md`](../../../docs/HANDBOOK.md) (ดัชนี) ก่อนเริ่มงานทุกครั้ง แล้วเปิดไฟล์หัวข้อ
+ใน `docs/handbook/` ที่เกี่ยวกับงาน (architecture, security, setup-run-test-build, release,
+changing-features, known-issues) คู่มือนั้นคือความจริงของระบบ
 
 ## ขั้นตอนทำงาน
 
-1. อ่าน `docs/HANDBOOK.md` และไฟล์จริงที่จะแก้ (อย่าเดาจาก `docs/design/` อย่างเดียว)
+1. อ่านดัชนี `docs/HANDBOOK.md` แล้วเปิดไฟล์หัวข้อใน `docs/handbook/` ที่เกี่ยวกับงาน
+   และอ่านไฟล์จริงที่จะแก้ (อย่าเดาจาก `docs/design/` อย่างเดียว)
 2. หาเส้นทางข้อมูล: `src/types.ts` → `src/migration.ts` → `src/policy.ts` → `src/store.ts`
    → `src/routes.ts` → `src/server-v2.ts` → `public/app.js` → `src-tauri/src/*`
 3. แก้ให้เข้ากับรูปแบบเดิม และเพิ่ม/แก้เทสต์ในไฟล์หมวดเดียวกัน
@@ -52,7 +54,8 @@ Smoke test แบบไม่แตะข้อมูลจริง: ตั้�
 
 ## กฎการอัปเดต (บังคับ)
 
-**ทุกการแก้โค้ดต้องอัปเดต `docs/HANDBOOK.md` และไฟล์สกิลนี้เมื่อข้อมูลเดิมกลายเป็นผิด**
+**ทุกการแก้โค้ดต้องอัปเดตไฟล์หัวข้อใน `docs/handbook/` ที่เกี่ยวข้องและดัชนี `docs/HANDBOOK.md`
+เมื่อข้อมูลเดิมกลายเป็นผิด และอัปเดตไฟล์สกิลนี้เมื่อคำแนะนำสั้นๆ เปลี่ยน**
 ถ้าพฤติกรรม/สัญญาเปลี่ยน ต้องอัปเดต `docs/design/` ที่เกี่ยวข้อง (`01`, `03`, `04`) ด้วย
 และ `README.md` เมื่อสิ่งที่ผู้ใช้เห็นเปลี่ยน
 

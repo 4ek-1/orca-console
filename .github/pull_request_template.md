@@ -11,7 +11,7 @@
 
 ## Checklist
 
-- [ ] **อัปเดต `docs/HANDBOOK.md` และ `.agents/skills/orca-console/SKILL.md` แล้ว** (หรือยืนยันว่าเนื้อหาเดิมยังถูกต้อง)
+- [ ] **อัปเดตไฟล์หัวข้อใน `docs/handbook/` และดัชนี `docs/HANDBOOK.md` แล้ว** (และ `.agents/skills/orca-console/SKILL.md` เมื่อคำแนะนำสั้นๆ เปลี่ยน)
 - [ ] อัปเดต `docs/design/` ที่เกี่ยวข้อง ถ้าพฤติกรรม/สัญญา/REST เปลี่ยน
 - [ ] อัปเดต `README.md` ถ้าสิ่งที่ผู้ใช้เห็นเปลี่ยน
 - [ ] ไม่ลดความปลอดภัย: Gate 0–3, PC-only list, trusted client-IP, rate limit/lockout 5→15 นาที,
