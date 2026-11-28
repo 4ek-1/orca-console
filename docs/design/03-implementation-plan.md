@@ -82,8 +82,7 @@ export type ResetPasswordTrigger = 'tray-dialog' | 'local-cli';
 
 export interface ResetPasswordOptions {
   trigger: ResetPasswordTrigger;
-  revokeDevices?: boolean;      // ค่าเริ่มต้นที่แนะนำ: true (เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดด้วย)
-  nowMs?: number;
+  nowMs?: number;               // คำตัดสินเจ้าของ: ไม่แตะ devices.json เสมอ (ล้างเฉพาะ sessions.json)
 }
 
 export type ResetPasswordErrorCode =
@@ -93,17 +92,14 @@ export type ResetPasswordErrorCode =
   | 'RESET_LOCK_TIMEOUT'        // รอ cross-process settings.lock เกินกำหนด
   | 'SETTINGS_INVALID_PATH'     // settings.json มี path นอก allowed roots หรือ UNC
   | 'SETTINGS_WRITE_FAILED'     // เขียน settings.json ไม่สำเร็จ
-  | 'DEVICES_READ_FAILED'       // อ่าน devices.json ไม่ได้ในช่วง preflight
-  | 'DEVICES_REVOKE_FAILED'     // ล้าง devices.json ไม่สำเร็จ (ย้อนค่าเดิมแล้ว)
-  | 'SESSIONS_REVOKE_FAILED'    // ล้าง sessions.json ไม่สำเร็จ (ย้อนค่าเดิมแล้ว)
-  | 'ROLLBACK_PARTIAL'          // ล้มเหลวและกู้คืนได้บางส่วน (กู้รหัสเดิมได้แต่ devices.json ไม่ได้)
+  | 'SESSIONS_REVOKE_FAILED'    // ล้าง sessions.json ไม่สำเร็จ (ย้อนรหัสเดิม + requirePasswordOnPc แล้ว)
   | 'ROLLBACK_FAILED';          // ล้มเหลวและกู้คืนรหัสเดิมลง settings.json ไม่สำเร็จ
 
 export type ResetPasswordResult =
   | {
       ok: true;
       revokedSessionCount: number;
-      revokedDeviceCount: number;
+      pairedDevicesUntouched: true;
       previousRequirePasswordOnPc: boolean;
       auditWritten: boolean;
     }
@@ -112,7 +108,7 @@ export type ResetPasswordResult =
       code: ResetPasswordErrorCode;
       message: string;
       retryAfterSec?: number;
-      causeCode?: 'DEVICES_REVOKE_FAILED' | 'SESSIONS_REVOKE_FAILED';
+      causeCode?: 'SESSIONS_REVOKE_FAILED';
       rollback?: ChangePasswordRollbackStatus;
       auditWritten?: boolean;
     };
@@ -123,7 +119,7 @@ export interface SecurityAuditEntry {
   trigger: ResetPasswordTrigger | 'pc-http-policy';
   outcome: 'succeeded' | 'failed' | 'rate_limited';
   revokedSessions?: number;
-  revokedDevices?: number;
+  pairedDevicesUntouched?: boolean;
   previousRequirePasswordOnPc?: boolean;
   newRequirePasswordOnPc?: boolean;
   code?: string;
@@ -252,25 +248,23 @@ export interface Settings {
 - `revokeAllPairedDevices(): number` — ลบอุปกรณ์ทั้งหมดออกจาก `devices.json` (และบันทึกทุก `id` ในธุรกรรม `changePassword` ที่ค้างอยู่ลง tombstone ด้วย)
 - `changePassword(currentPassword: string, newPassword: string, options?: ChangePasswordOptions): Promise<ChangePasswordResult>` — เปลี่ยนรหัสผ่านแบบ all-or-nothing ตามข้อกำหนดด้านล่าง
 - `setRequirePasswordOnPc(requirePasswordOnPc: boolean, options?: { currentPassword?: string; nowMs?: number }): Promise<{ ok: true; settings: Settings; changed: boolean } | { ok: false; code: 'INVALID_CURRENT_PASSWORD' | 'PASSWORD_NOT_SET'; message: string }>` — รันใต้ `serializeSettingsMutation` + cross-process `settings.lock`: เมื่อเปลี่ยน `true → false` และมี `passwordHash` อยู่แล้วต้องตรวจ `currentPassword` ด้วย `verifyPasswordAsync` ก่อนเขียน; เมื่อเปลี่ยน `false → true` ต้องมี `passwordHash` อยู่แล้วมิฉะนั้นคืน `PASSWORD_NOT_SET`; บันทึกเหตุการณ์ `pc_password_policy_changed` ลง `security-audit.jsonl` (ไม่เก็บรหัสผ่าน)
-- `resetPassword(options: ResetPasswordOptions): Promise<ResetPasswordResult>` — รีเซ็ตรหัสผ่านแบบ all-or-nothing ใช้คิว `serializeSettingsMutation` + cross-process `settings.lock` และสัญญา Rollback แยก `try/catch` อิสระ R1→R2→R3 ร่วมกับ `changePassword` (รายละเอียดด้านล่าง)
+- `resetPassword(options: ResetPasswordOptions): Promise<ResetPasswordResult>` — รีเซ็ตรหัสผ่านบนเครื่องคอมหลักแบบ all-or-nothing ใช้คิว `serializeSettingsMutation` + cross-process `settings.lock` ร่วมกับ `changePassword` โดยล้าง `sessions.json` ทั้งหมดและ **ไม่แตะ `devices.json` เสมอ** (รายละเอียดด้านล่าง)
 - `exportBackup()` — **ไม่รวม `sessions.json`, `devices.json`, `security-audit.jsonl` และไม่รวม `passwordHash`/`passwordSalt`**
 - `importBackup(payload: unknown): Promise<number>` — ตรวจความถูกต้องทุกส่วนก่อนเขียน (`profiles` และ `activeProfile` ตรวจ bounds ก่อน migrate; เส้นทางไฟล์ใน `settings` ตรวจผ่าน allowed-root guard); เมื่อ `payload.settings` เป็น object โค้ดจะอ่าน `settings.json` ปัจจุบันของเครื่องภายใน `serializeSettingsMutation`, ตัดฟิลด์ `passwordHash`/`passwordSalt` ที่ติดมากับ `payload.settings` ทิ้ง, รัน `migrateSettings`, แล้วคัดลอก `passwordHash`/`passwordSalt`, `remoteAccess.mode` (พร้อม config ประตูที่เปิดอยู่), และ **`auth.requirePasswordOnPc`** เดิมของเครื่องกลับใส่ `nextSettings` (ไม่ให้ไฟล์สำรองเปลี่ยนนโยบายความปลอดภัยของเครื่องนี้) จากนั้นเขียน `settings.json`, `profiles/*`, `departments-config.json`, และ `active-profile.json` แบบ atomic พร้อมคืนจำนวนรายการที่เขียน
 
 #### สัญญา `resetPassword` แบบ All-or-Nothing & ความเข้ากันกับ `changePassword`
 - **Cross-Process Lockfile (`settings.lock`):** `setupPasswordAtomic`, `changePassword`, `setRequirePasswordOnPc`, `resetPassword`, `saveSettings`, และ `importBackup` ใช้ lockfile `<DATA_DIR>/settings.lock` (`flag: 'wx'`, retry ทุก 20ms สูงสุด 100 ครั้ง = 2 วินาที, ลบใน `finally`) ควบคู่กับ `serializeSettingsMutation` ในโปรเซส — หาก `resetPassword` วิ่งชนกับ `changePassword` หรือ `createVerifiedSession` จะถูกเรียงลำดับขาดจากกันเสมอ (login ที่ตรวจรหัสเดิมเสร็จก่อน `resetPassword` เล็กน้อยจะถูก `createVerifiedSession` ปฏิเสธหลัง `resetPassword` จบ)
-- **ลำดับขั้นของ `resetPassword(options)`:**
-  1. **Preflight (ห้ามเขียน `settings.json` / `devices.json` / `sessions.json`):**
+- **ลำดับขั้นของ `resetPassword(options)` (คำตัดสินเจ้าของ: ไม่แตะ `devices.json`, ล้างเฉพาะ `sessions.json`):**
+  1. **Preflight (ห้ามเขียน `settings.json` หรือ `sessions.json`):**
      1. `getSettings()` → ถ้า `settings.json` เสียหาย โยน `SettingsCorruptError` (fail-closed)
      2. อ่าน `<DATA_DIR>/security-audit.jsonl` ตรวจ cooldown `RESET_COOLDOWN_MS` (60 วิ) และเพดาน `RESET_MAX_PER_WINDOW` (3 ครั้งใน 15 นาที) ของรายการ `event === 'password_reset' && outcome === 'succeeded'` → ถ้าเกิน บันทึก audit `outcome: 'rate_limited'` และคืน `{ ok: false, code: 'RESET_RATE_LIMITED', message, retryAfterSec }`
      3. ถ้า `!settings.passwordHash && !settings.passwordSalt && settings.auth.requirePasswordOnPc === true` → คืน `{ ok: false, code: 'PASSWORD_NOT_SET', message }`
      4. สร้าง `nextSettings` โดยลบ `passwordHash` + `passwordSalt` และตั้ง `auth: { requirePasswordOnPc: true }` → ตรวจ `assertSettingsPathsAllowed(nextSettings)` (ไม่ผ่านคืน `SETTINGS_INVALID_PATH`)
-     5. ถ้า `revokeDevices !== false` → เรียก `readDevices()` ยืนยันว่า `devices.json` อ่านได้ (ไม่ผ่านคืน `DEVICES_READ_FAILED`)
   2. **Commit 1 (`settings.json`):** จำ `previousState = { passwordHash, passwordSalt, requirePasswordOnPc }` แล้วเรียก `writeSettingsAndSync(nextSettings)` (ล้มเหลวคืน `SETTINGS_WRITE_FAILED`)
-  3. **Commit 2 (`devices.json`, เมื่อ `revokeDevices !== false`):** อ่าน `devices.json` สดใหม่หลัง `await`, ตั้ง `activePasswordChangeRevocation = { snapshot, tombstoneIds }`, เขียน `{ schemaVersion: 1, devices: [] }` แบบ atomic (ล้มเหลว → Rollback `DEVICES_REVOKE_FAILED`)
-  4. **Commit 3 (`sessions.json`):** เรียก `revokeAllSessions()` ล้างทุกเซสชันรหัสผ่านเสมอ (ล้มเหลว → Rollback `SESSIONS_REVOKE_FAILED`)
-  5. **Commit 4 (Cleanup + Audit):** `cancelPendingPairing()`, เขียน audit entry `event: 'password_reset', outcome: 'succeeded'` ลง `security-audit.jsonl` (ตัดหัวคงไว้ไม่เกิน `SECURITY_AUDIT_MAX_ENTRIES = 500` รายการ; ห้ามมีรหัส/hash/salt/token/path/IP จริง), คืน `{ ok: true, revokedSessionCount, revokedDeviceCount, previousRequirePasswordOnPc, auditWritten }`
-  6. **Rollback (เหมือน `changePassword` 100%):** แยก `try/catch` อิสระ — **R1** กู้คืนทั้ง `passwordHash`, `passwordSalt`, และ `auth.requirePasswordOnPc` ก่อนเสมอ → **R2** กู้คืน `devices.json` โดยเคารพ `tombstoneIds` → **R3** คืน `DEVICES_REVOKE_FAILED` / `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` / `ROLLBACK_FAILED` พร้อม `rollback` และบันทึก audit `outcome: 'failed'`
-- **รหัส Exit Code ของ `dist/reset-password-cli.js`:** `0` = สำเร็จ, `2` = ผู้ใช้ยกเลิกหรือไม่ได้ยืนยัน/ไม่มี TTY (`--yes-physical-confirm` ใช้เฉพาะเมื่อ Tauri Rust ยืนยันผ่าน Native OS Dialog แล้วเท่านั้น), `3` = `SETTINGS_CORRUPT`, `4` = `RESET_RATE_LIMITED`, `5` = `PASSWORD_NOT_SET`, `1` = ข้อผิดพลาดอื่น (`SETTINGS_WRITE_FAILED`, `ROLLBACK_PARTIAL`, `ROLLBACK_FAILED`, ฯลฯ)
+  3. **Commit 2 (`sessions.json` — ไม่แตะ `devices.json`):** เรียก `revokeAllSessions()` ล้างเซสชันรหัสผ่านเดิมทั้งหมดเสมอ (ล้มเหลว → Rollback `SESSIONS_REVOKE_FAILED`)
+  4. **Commit 3 (Cleanup + Audit):** `cancelPendingPairing()`, เขียน audit entry `event: 'password_reset', outcome: 'succeeded', revokedSessions, pairedDevicesUntouched: true` ลง `security-audit.jsonl` (ตัดหัวคงไว้ไม่เกิน `SECURITY_AUDIT_MAX_ENTRIES = 500` รายการ; ห้ามมีรหัส/hash/salt/token/path/IP จริง), คืน `{ ok: true, revokedSessionCount, pairedDevicesUntouched: true, previousRequirePasswordOnPc, auditWritten }`
+  5. **Rollback (สอดคล้องกับ `changePassword` R1):** หาก Commit 2 (`sessions.json`) ล้มเหลว ให้กู้คืนทั้ง `passwordHash`, `passwordSalt`, และ `auth.requirePasswordOnPc` ใน `settings.json` กลับเป็น `previousState` → สำเร็จคืน `{ ok: false, code: 'SESSIONS_REVOKE_FAILED', causeCode: 'SESSIONS_REVOKE_FAILED', message, rollback: { passwordRestored: true, devicesRestored: 'not_needed', preservedConcurrentRevocations: 0 } }`, หากกู้คืน `settings.json` ไม่สำเร็จคืน `ROLLBACK_FAILED` (`passwordRestored: false`) พร้อมบันทึก audit `outcome: 'failed'`
+- **รหัส Exit Code ของ `dist/reset-password-cli.js`:** `0` = สำเร็จ, `2` = ผู้ใช้ยกเลิกหรือไม่ได้ยืนยัน/ไม่มี TTY (`--yes-physical-confirm` ใช้เฉพาะเมื่อ Tauri Rust ยืนยันผ่าน Native OS Dialog แล้วเท่านั้น), `3` = `SETTINGS_CORRUPT`, `4` = `RESET_RATE_LIMITED`, `5` = `PASSWORD_NOT_SET`, `1` = ข้อผิดพลาดอื่น (`SETTINGS_WRITE_FAILED`, `SESSIONS_REVOKE_FAILED`, `ROLLBACK_FAILED`, ฯลฯ)
 
 #### สัญญา `changePassword` แบบ All-or-Nothing (เมื่อติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
 - **นิยาม All-or-Nothing:**
@@ -793,7 +787,7 @@ export function getClientKey(
 
 | ชิ้นงาน | ขอบเขตงาน | ไฟล์ที่เป็นเจ้าของ (ห้ามแตะไฟล์อื่น) | เกณฑ์ตรวจรับที่ต้องผ่าน |
 |---|---|---|---|
-| **P1** *(Core, Store & Offline Reset CLI — W1 scope)* | เพิ่ม `AuthSettings`, `ResetPassword*`, `SecurityAuditEntry`, `RESET_*` ใน `src/types.ts`; normalize `auth: { requirePasswordOnPc: true }` ใน `src/migration.ts`; เพิ่ม cross-process `settings.lock`, `setRequirePasswordOnPc()`, `resetPassword()` (all-or-nothing + R1/R2/R3 rollback + tombstone + cooldown 60s / 3-in-15m + `security-audit.jsonl` + คง `auth.requirePasswordOnPc` ใน `importBackup`, ตัด `security-audit.jsonl` จาก `exportBackup`) ใน `src/store.ts`; สร้าง `src/reset-password-cli.ts`; เพิ่มเทสต์ใน `src/store.test.ts` | `src/types.ts`, `src/migration.ts`, `src/store.ts`, `src/reset-password-cli.ts`, `src/store.test.ts` | `H1-13`, `H1-14`, `H1-15` (และคงผ่าน `H1-1`..`H1-12`) |
+| **P1** *(Core, Store & Offline Reset CLI — W1 scope)* | เพิ่ม `AuthSettings`, `ResetPassword*`, `SecurityAuditEntry`, `RESET_*` ใน `src/types.ts`; normalize `auth: { requirePasswordOnPc: true }` ใน `src/migration.ts`; เพิ่ม cross-process `settings.lock`, `setRequirePasswordOnPc()`, `resetPassword()` (all-or-nothing + R1 rollback + ไม่แตะ `devices.json` + ล้าง `sessions.json` + cooldown 60s / 3-in-15m + `security-audit.jsonl` + คง `auth.requirePasswordOnPc` ใน `importBackup`, ตัด `security-audit.jsonl` จาก `exportBackup`) ใน `src/store.ts`; สร้าง `src/reset-password-cli.ts`; เพิ่มเทสต์ใน `src/store.test.ts` | `src/types.ts`, `src/migration.ts`, `src/store.ts`, `src/reset-password-cli.ts`, `src/store.test.ts` | `H1-13`, `H1-14`, `H1-15` (และคงผ่าน `H1-1`..`H1-12`) |
 | **P2** *(HTTP Server v2 & Routes — W3 scope)* | ปรับ `readAuth` ใน `src/server-v2.ts` ให้คืน `method: 'loopback-bypass'` เฉพาะเมื่อ `loopbackDirect === true` (หลัง Gate 0–1) และ `!settingsError` และ `settings.auth.requirePasswordOnPc === false` (ห้าม bypass บน proxy/remote หรือ settings เสีย, Gate 3 ยังบังคับ); เพิ่ม `POST /api/auth/pc-policy` (`loopbackOnly: true`, ใน `JSON_BODY_ROUTE_IDS`, ยืนยันรหัสเดิมใต้ `rateLimiter` + `ScryptSemaphore` ตอนปิด); ปฏิเสธ `body.auth !== undefined` ด้วย `403` จาก remote ใน `POST /api/settings` (และ `400` บน PC ถ้าเปลี่ยนค่า); ปรับ `GET /api/auth-state`, `POST /api/setup`, `POST /api/logout`; ยืนยันว่า **ไม่มี HTTP reset route**; เพิ่มเทสต์ใน `src/server-v2.test.ts` | `src/server-v2.ts`, `src/routes.ts`, `src/server-v2.test.ts` | `H3-12`, `H3-13`, `H3-14`, `H3-15` (และคงผ่าน `H3-1`..`H3-11`) |
 | **P3** *(Frontend UI/UX — W4 scope)* | ปรับ `public/index.html`, `public/app.js`, `public/components/settings-panel.js`: (1) หน้า setup เพิ่มช่องติ๊ก `"ไม่ต้องถามรหัสผ่านเมื่อเปิดบนเครื่องคอมนี้"` (ค่าเริ่มไม่ติ๊ก) และหน้าล็อกอิน PC เพิ่มลิงก์ข้อความ `"ลืมรหัสผ่าน?"` ที่เปิดกล่องคำแนะนำชี้ไป System Tray / CLI (ห้ามเรียก HTTP/IPC รีเซ็ต) (2) แถบบนบน PC เมื่อ `requirePasswordOnPc === false` เปลี่ยนปุ่มออกจากระบบเป็นป้าย `"เข้าอัตโนมัติบนคอมนี้"` (3) หน้าตั้งค่า §5 เพิ่มสวิตช์ PC-only `"ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก"` (ปิด = เปิด modal ยืนยันรหัสเดิม → `POST /api/auth/pc-policy`; เปิด = 1 คลิก, ถ้า `requiresLogin` พากลับหน้าล็อกอิน) + ข้อความแนะนำวิธีรีเซ็ต + แบนเนอร์เมื่อ `hasPassword === false` | `public/index.html`, `public/app.js`, `public/components/settings-panel.js` | `H4-6`, `H4-7` (และคงผ่าน `H4-1`..`H4-5`) |
 | **P4** *(Windows Tauri v2 Shell — W5 scope)* | เพิ่มรายการเมนู `MENU_RESET_PASSWORD` (`"รีเซ็ตรหัสผ่าน…"`) ใน `src-tauri/src/tray.rs` (ห้ามลงทะเบียนเป็น `#[tauri::command]` และห้ามใส่ใน `REMOTE_PERMISSIONS`/`build.rs`!); เพิ่ม `prompt_password_reset(app)` ใน `src-tauri/src/lib.rs` (Native Warning Yes/No Dialog → `stop_child` → รัน `run_reset_password_cli` → แสดง Dialog ตาม exit code → `spawn_server` + `wait_for_backend` → รีเฟรช Tray + โหลดหน้าต่าง `main` ใหม่); เพิ่ม `run_reset_password_cli` + unit tests ใน `src-tauri/src/server_manager.rs` และ Rust test ยืนยันว่า `loopback_remote_capability` ไม่มีสิทธิ์รีเซ็ต | `src-tauri/src/tray.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server_manager.rs` | `H5-6`, `H5-7` (และคงผ่าน `H5-1`..`H5-5`) |
@@ -803,8 +797,8 @@ export function getClientKey(
 - **ชิ้นงาน P1 (`src/types.ts`, `src/migration.ts`, `src/store.ts`, `src/reset-password-cli.ts`, `src/store.test.ts`):**
   1. เพิ่ม `AuthSettings`, `ResetPassword*`, `SecurityAuditEntry`, และค่าคงที่ `RESET_*`/`SECURITY_AUDIT_MAX_ENTRIES` ใน `src/types.ts`; เพิ่มฟิลด์ `auth: AuthSettings` ใน `Settings`
   2. ใน `src/migration.ts`: ให้ `defaultSettings()` และ `migrateSettings()` เติม `auth: { requirePasswordOnPc: bool(auth.requirePasswordOnPc, true) }` (ค่าเริ่มต้น `true` เสมอ)
-  3. ใน `src/store.ts`: ยกระดับ lockfile เป็น `<DATA_DIR>/settings.lock` ภายใต้ `serializeSettingsMutation` ใช้ร่วมกันใน `setupPasswordAtomic` (รองรับพารามิเตอร์ optional `requirePasswordOnPc?: boolean`), `changePassword`, `setRequirePasswordOnPc`, `resetPassword`, `saveSettings`, และ `importBackup`; ให้ `importBackup` คง `current.auth.requirePasswordOnPc` เดิมของเครื่อง และให้ `exportBackup` ไม่รวม `security-audit.jsonl`; implement `resetPassword()` ตามลำดับ Preflight → Commit 1–4 → Rollback R1–R3 + audit helper (`security-audit.jsonl`, cap `500` entries)
-  4. สร้าง `src/reset-password-cli.ts`: อ่าน `ORCA_CONSOLE_DATA_DIR` / `DATA_DIR` / `./data`, รองรับ `--yes-physical-confirm` (สำหรับ Tauri Rust), `--keep-devices` / `--revoke-devices` (default revoke ตาม D5), `--json`; หากไม่มี `--yes-physical-confirm` ต้องตรวจ `process.stdin.isTTY` และให้พิมพ์ `RESET` มิฉะนั้น exit `2`; map ผลเป็น exit codes `0/1/2/3/4/5`
+  3. ใน `src/store.ts`: ยกระดับ lockfile เป็น `<DATA_DIR>/settings.lock` ภายใต้ `serializeSettingsMutation` ใช้ร่วมกันใน `setupPasswordAtomic` (รองรับพารามิเตอร์ optional `requirePasswordOnPc?: boolean`), `changePassword`, `setRequirePasswordOnPc`, `resetPassword`, `saveSettings`, และ `importBackup`; ให้ `importBackup` คง `current.auth.requirePasswordOnPc` เดิมของเครื่อง และให้ `exportBackup` ไม่รวม `security-audit.jsonl`; implement `resetPassword()` ตามลำดับ Preflight → Commit 1 (`settings.json`) → Commit 2 (`sessions.json` เท่านั้น — ห้ามแตะ `devices.json`) → Commit 3 (`cancelPendingPairing` + `security-audit.jsonl`, cap `500` entries) และ Rollback R1 กู้คืนรหัสเดิม + `requirePasswordOnPc`
+  4. สร้าง `src/reset-password-cli.ts`: อ่าน `ORCA_CONSOLE_DATA_DIR` / `DATA_DIR` / `./data`, รองรับ `--yes-physical-confirm` (สำหรับ Tauri Rust) และ `--json`; ไม่แตะ `devices.json`; หากไม่มี `--yes-physical-confirm` ต้องตรวจ `process.stdin.isTTY` และให้พิมพ์ `RESET` มิฉะนั้น exit `2`; map ผลเป็น exit codes `0/1/2/3/4/5`
   5. เพิ่มเทสต์ `H1-13`..`H1-15` ใน `src/store.test.ts` แล้วรัน `npm.cmd run build; node --test dist/store.test.js`
 - **ชิ้นงาน P2 (`src/server-v2.ts`, `src/routes.ts`, `src/server-v2.test.ts`):**
   1. ใน `src/server-v2.ts`: ขยาย `ApiAuth.method` เป็น `'password' | 'device' | 'loopback-bypass' | null`; ใน `createServerV2` หลังผ่าน Gate 0 และ Gate 1 แล้ว ให้ `readAuth` ตรวจ session/device token ก่อน หากไม่มีและ `loopbackDirect === true` ค่อยอ่าน `store.getSettings()` (catch `SettingsCorruptError` → คืน `UNAUTHENTICATED` ห้าม bypass!) และคืน `method: 'loopback-bypass'` เฉพาะเมื่อ `settings.auth.requirePasswordOnPc === false`; เพิ่ม `'auth-pc-policy'` ใน `JSON_BODY_ROUTE_IDS` (Gate 3 ยังบังคับครบทุก mutating route แม้ `loopback-bypass`)

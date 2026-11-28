@@ -243,14 +243,14 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 เจ้าของยอมรับความเสี่ยงจากมัลแวร์หรือความผิดพลาดบนเครื่องคอมของตัวเอง แต่กังวลการถูกเจาะจากภายนอก ดังนั้นจึงเพิ่มตัวเลือกบนเครื่องคอมหลัก **"ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก" (`settings.auth.requirePasswordOnPc`)** ภายใต้ขอบเขตความปลอดภัยที่ชัดเจน:
 
-1. **ค่าเริ่มต้นหลังติดตั้งและหน้าตั้งค่าครั้งแรก:**
-   - **ค่าเริ่มต้น (แนะนำ):** `settings.auth.requirePasswordOnPc = true` (**เปิด = ต้องใช้รหัสผ่านบนคอมหลัก** — Secure by Default)
-   - **First-run setup (`POST /api/setup`):** ยังคงให้เจ้าของตั้งรหัสผ่าน (8–128 ตัวอักษร) บนหน้าตั้งค่าครั้งแรก เพื่อรับประกันว่ารหัสผ่านสำรองสำหรับมือถือพร้อมใช้เสมอ โดยมีช่องติ๊กเพิ่มเติม (ค่าเริ่มต้นไม่ติ๊ก) `"ไม่ต้องถามรหัสผ่านเมื่อเปิดบนเครื่องคอมนี้"` ซึ่งส่ง `requirePasswordOnPc: false` มาพร้อมรหัสผ่านใน `POST /api/setup` ได้ทันที (ดูตัวเลือกทางเลือกเรื่องข้ามการตั้งรหัสผ่านใน [02-decisions-and-tradeoffs.md](./02-decisions-and-tradeoffs.md) §2.9 และ [07-owner-decisions.md](./07-owner-decisions.md))
-2. **สิทธิ์แก้ไขและการยืนยันรหัสผ่านปัจจุบัน:**
+1. **ค่าเริ่มต้นหลังติดตั้งและหน้าตั้งค่าครั้งแรก (ตัดสินแล้ว):**
+   - **ค่าเริ่มต้น:** `settings.auth.requirePasswordOnPc = true` (**เปิด = ต้องใช้รหัสผ่านบนคอมหลัก** — Secure by Default)
+   - **First-run setup (`POST /api/setup`):** บังคับตั้งรหัสผ่าน (8–128 ตัวอักษร) บนหน้าตั้งค่าครั้งแรกเพื่อให้รหัสผ่านสำรองสำหรับมือถือพร้อมใช้เสมอ โดยมีช่องติ๊กเพิ่มเติม (ค่าเริ่มต้นไม่ติ๊ก) `"ไม่ต้องถามรหัสผ่านเมื่อเปิดบนเครื่องคอมนี้"` ซึ่งส่ง `requirePasswordOnPc: false` มาพร้อมรหัสผ่านใน `POST /api/setup` ได้ทันที (สถานะ S4 ด้านล่างยังคงนิยามไว้เป็นชั้นป้องกันเชิงลึกกรณีมีการลบ `passwordHash` ขณะปิดรหัสบนคอม)
+2. **สิทธิ์แก้ไขและการยืนยันรหัสผ่านปัจจุบัน (ตัดสินแล้ว):**
    - **แก้ไขได้เฉพาะบนเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น:**
      - เปลี่ยนผ่านเส้นทางเฉพาะ `POST /api/auth/pc-policy` (`access: 'auth'`, `loopbackOnly: true`) → หากเรียกจากมือถือหรือผ่าน proxy ได้ **`403 Forbidden`** ที่ Gate 2 ก่อนแตะ rate limit หรือ `scrypt`
      - หากเรียก `POST /api/settings` แล้วส่งฟิลด์ `auth` จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (เช่นเดียวกับ `remoteAccess`, `server`, `desktop`) โดยไม่แก้ `settings.json`; หากเรียกจาก PC แล้วส่ง `body.auth.requirePasswordOnPc` ที่เปลี่ยนค่าผ่าน `POST /api/settings` ให้ปฏิเสธด้วย **`400`** แนะนำให้ใช้ `POST /api/auth/pc-policy` เพื่อกันการข้ามขั้นยืนยันรหัสผ่าน
-   - **เมื่อปิดการถามรหัสผ่านบนคอม (`true → false` — แนะนำ):** บังคับยืนยัน `currentPassword` (เมื่อมี `passwordHash` อยู่แล้ว) ภายใต้ shared `rateLimiter` (`5/10m → 15m`) และ shared `ScryptSemaphore` (max 2) เพื่อป้องกันการกดพลาดหรือคนเดินผ่านหน้าจอที่เปิดค้างไว้กดปิดสิทธิ์เอง
+   - **เมื่อปิดการถามรหัสผ่านบนคอม (`true → false`):** บังคับยืนยัน `currentPassword` (เมื่อมี `passwordHash` อยู่แล้ว) ภายใต้ shared `rateLimiter` (`5/10m → 15m`) และ shared `ScryptSemaphore` (max 2) เพื่อป้องกันการกดพลาดหรือคนเดินผ่านหน้าจอที่เปิดค้างไว้กดปิดสิทธิ์เอง
    - **เมื่อเปิดกลับมาบังคับรหัสผ่าน (`false → true`):** ไม่ต้องกรอกรหัสผ่านซ้ำ (การเพิ่มความปลอดภัยทำได้ใน 1 คลิก) แต่ต้องมี `passwordHash` อยู่แล้ว (หากยังไม่มี ตอบ `400` `PASSWORD_NOT_SET` เพื่อให้ตั้งรหัสผ่านก่อน); หากผู้เรียกบนคอมเข้ามาด้วย `loopback-bypass` (ไม่มี session cookie) ให้คืน `{ ok: true, settings, requiresLogin: true }` โดย **ไม่สร้าง session token แทน** เพื่อให้หน้าจอพากลับไปหน้าล็อกอินยืนยันรหัสผ่านทันที
 3. **ผลกระทบต่อหน้าเว็บอื่นบนเบราว์เซอร์เครื่องคอม (Anti-CSRF & Anti-DNS-Rebinding ยังคงทำงาน 100%):**
    - เมื่อ `requirePasswordOnPc === false` ระบบอนุญาต `authMethod: 'loopback-bypass'` เฉพาะหลังผ่าน **Gate 0 (Host allowlist & ห้าม proxy header)**, **Gate 1 (`Origin` ตรงเป๊ะ & `Sec-Fetch-Site ∈ {'same-origin','none'}`)** และผ่าน `isLoopbackDirect(req, listenPort) === true` ครบทุกข้อแล้วเท่านั้น และ **Gate 3 (`Content-Type: application/json` → `415`)** ยังคงบังคับใช้บนทุก mutating `/api/*` เหมือนเดิม
@@ -276,7 +276,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 เพื่อแทนการเปิดไฟล์ `settings.json` ลบ `passwordHash` ด้วยมือเมื่อลืมรหัสผ่าน โดยยังคงหลักการว่า **หน้าเว็บหรือผู้เรียก HTTP ใดๆ (ทั้งจากภายนอกและจากเครื่องคอมเอง) ห้ามสั่งรีเซ็ตรหัสผ่านได้เด็ดขาด**:
 
-1. **กลไกพิสูจน์ว่าเจ้าของอยู่หน้าเครื่องจริง (Recommended — Method A: Native System Tray + Native OS Dialog + Offline CLI):**
+1. **กลไกพิสูจน์ว่าเจ้าของอยู่หน้าเครื่องจริง (ตัดสินแล้ว — Method A: Native System Tray + Native OS Dialog + Offline CLI):**
    - **ไม่มี HTTP endpoint สำหรับรีเซ็ตรหัสผ่านเลยแม้แต่เส้นทางเดียว** (ไม่สร้าง `/api/reset-password` ใน `API_ROUTES` — หากมีผู้เรียกยิงเข้ามาจะถูก default-deny `401` จากภายนอก / `404` เมื่อล็อกอินแล้ว)
    - **ไม่มี Tauri IPC command สำหรับรีเซ็ตรหัสผ่าน** (ไม่ลงทะเบียนใน `tauri::generate_handler!` และไม่เพิ่มใน `REMOTE_PERMISSIONS` ของ WebView `main` — โค้ด JavaScript ในหน้าเว็บ/WebView ไม่มีสิทธิ์เรียกหรือแม้แต่เปิดหน้าต่างยืนยันรีเซ็ต)
    - **รุ่นโปรแกรม Windows (Tauri):** เจ้าของคลิกขวาไอคอน **System Tray → `"รีเซ็ตรหัสผ่าน…"`** (`MENU_RESET_PASSWORD`) → Rust เปิด **Native Windows Confirmation Dialog** (`MessageDialogKind::Warning`, `YesNo`) → เมื่อเจ้าของกดยืนยัน (Yes):
@@ -285,15 +285,15 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
      3. Rust เริ่ม Node Backend ใหม่ (`spawn_server` + `wait_for_backend`), รีเฟรช Tray, และเปิด/โหลดหน้าต่างหลัก `http://127.0.0.1:<port>/` ใหม่ → พาเจ้าของเข้าสู่หน้า **"ตั้งรหัสผ่านครั้งแรก"** ทันที
    - **รุ่นหน้าเว็บ (`npm start` / ไม่มี Tauri):** เจ้าของรันคำสั่งท้องถิ่นบนเครื่องคอม **`npm run reset-password`** (ตรวจว่าเป็น interactive TTY และให้พิมพ์ `RESET` เพื่อยืนยัน) ซึ่งเรียกใช้ `Store.resetPassword(...)` ตัวเดียวกันภายใต้ cross-process lockfile `settings.lock`
    - บนหน้าล็อกอินของเครื่องคอมหลัก (`isLoopbackDirect === true`) แสดงเพียงลิงก์ข้อความให้ข้อมูล **`"ลืมรหัสผ่าน?"`** ที่เปิดกล่องคำแนะนำวิธีคลิก System Tray / รันคำสั่งใน Terminal — **ไม่มีปุ่มยิง API หรือ IPC รีเซ็ตจากหน้าเว็บ**
-2. **ผลลัพธ์หลังรีเซ็ตสำเร็จ:**
+2. **ผลลัพธ์หลังรีเซ็ตสำเร็จ (ตัดสินแล้ว):**
    - ลบ `passwordHash` และ `passwordSalt` ออกจาก `settings.json` และ **คืนค่า `auth.requirePasswordOnPc = true`** (กลับเข้าสถานะ **S1** เพื่อให้หน้าต่างพาไปตั้งรหัสผ่านใหม่ทันทีและปลอดภัยตั้งแต่ค่าเริ่มต้น)
-   - **เพิกถอนเซสชันรหัสผ่านทั้งหมด (`sessions.json` → `[]`) เสมอ** และล้างรหัสจับคู่ค้างในหน่วยความจำ (`pendingPairing = null`)
-   - **อุปกรณ์ที่จับคู่ไว้ (`devices.json`):** ค่าเริ่มต้นที่แนะนำคือ **เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด (`revokeDevices: true`)** เพื่อให้เริ่มใหม่สะอาดทั้งระบบ (ออกแบบพารามิเตอร์ `revokeDevices?: boolean` รองรับทางเลือกคงอุปกรณ์ไว้ให้เจ้าของตัดสินใจใน [07-owner-decisions.md](./07-owner-decisions.md))
+   - **เพิกถอนเซสชันที่สร้างจากรหัสผ่านเดิมทั้งหมด (`sessions.json` → `[]`) เสมอ** และล้างรหัสจับคู่ค้างในหน่วยความจำ (`pendingPairing = null`)
+   - **อุปกรณ์มือถือที่จับคู่ไว้ (`devices.json`) — คำตัดสินของเจ้าของ:** การรีเซ็ตรหัสผ่านทำเฉพาะบนเครื่องคอมหลักและ **ไม่เพิกถอนอุปกรณ์มือถือที่จับคู่ไว้ (`devices.json` ไม่ถูกแตะ)** เพราะมีปุ่มเพิกถอนสิทธิ์รายเครื่อง/ทั้งหมดแยกอยู่แล้วในหน้าตั้งค่า (`DELETE /api/devices/:id`, `POST /api/devices/revoke-all`)
    - **Fail-closed:** หาก `settings.json` เสียหาย `resetPassword()` ต้องปฏิเสธด้วย `SettingsCorruptError` (exit code `3`) ห้ามเขียนทับไฟล์ตั้งค่าที่เสียหาย
 3. **Rate Limit, Audit Log และความเข้ากันกับสัญญา `changePassword` แบบ All-or-Nothing:**
    - **Rate Limit ของการรีเซ็ต:** จำกัด **เว้นระยะขั้นต่ำ 60 วินาที (`RESET_COOLDOWN_MS = 60_000`)** ต่อครั้ง และ **ไม่เกิน 3 ครั้งภายใน 15 นาที (`RESET_MAX_PER_WINDOW = 3`, `RESET_WINDOW_MS = 900_000`)** โดยอ้างอิงบันทึกใน `<DATA_DIR>/security-audit.jsonl`; หากเกินเกณฑ์ปฏิเสธด้วย `RESET_RATE_LIMITED` + `retryAfterSec` โดยไม่แก้ไฟล์ใด
-   - **Audit Log (`<DATA_DIR>/security-audit.jsonl`):** บันทึกแบบ JSON Lines (1 บรรทัดต่อเหตุการณ์, จำกัดขนาด/ตัดหัวเมื่อเกิน 500 รายการ) สำหรับ `password_reset` และ `pc_password_policy_changed` เก็บเฉพาะ `ts`, `event`, `trigger`, `outcome`, จำนวน session/device ที่เพิกถอน, `code`/`rollback` (เมื่อล้มเหลว) — **ห้ามบันทึกรหัสผ่าน, hash, salt, raw token, IP จริง, อีเมล หรือ path ส่วนตัว** และ **`exportBackup()` ห้ามรวม `security-audit.jsonl`**
-   - **สัญญาร่วม All-or-Nothing กับ `changePassword`:** `Store.resetPassword()` ใช้คิว `serializeSettingsMutation` + cross-process lockfile `<DATA_DIR>/settings.lock` (`flag: 'wx'`) ร่วมกับ `setupPasswordAtomic`, `changePassword`, `saveSettings`, `createVerifiedSession`, และ `importBackup` พร้อมลำดับ **Preflight → Commit 1 (`settings.json`) → Commit 2 (`devices.json`) → Commit 3 (`sessions.json`) → Rollback แยก `try/catch` อิสระ (R1 กู้รหัสเดิม + `requirePasswordOnPc` ก่อนเสมอ → R2 กู้อุปกรณ์โดยเคารพ `tombstoneIds` → R3 คืนผลแบบมี `code` และ `rollback`)** เหมือน `changePassword` ทุกประการ (ดูสัญญาโค้ดละเอียดใน [03-implementation-plan.md](./03-implementation-plan.md) §3.4.1)
+   - **Audit Log (`<DATA_DIR>/security-audit.jsonl`):** บันทึกแบบ JSON Lines (1 บรรทัดต่อเหตุการณ์, จำกัดขนาด/ตัดหัวเมื่อเกิน 500 รายการ) สำหรับ `password_reset` และ `pc_password_policy_changed` เก็บเฉพาะ `ts`, `event`, `trigger`, `outcome`, จำนวน `revokedSessions`, `pairedDevicesUntouched: true`, `code`/`rollback` (เมื่อล้มเหลว) — **ห้ามบันทึกรหัสผ่าน, hash, salt, raw token, IP จริง, อีเมล หรือ path ส่วนตัว** และ **`exportBackup()` ห้ามรวม `security-audit.jsonl`**
+   - **สัญญาร่วม All-or-Nothing กับ `changePassword`:** `Store.resetPassword()` ใช้คิว `serializeSettingsMutation` + cross-process lockfile `<DATA_DIR>/settings.lock` (`flag: 'wx'`) ร่วมกับ `setupPasswordAtomic`, `changePassword`, `saveSettings`, `createVerifiedSession`, และ `importBackup` พร้อมลำดับ **Preflight → Commit 1 (`settings.json`) → Commit 2 (`sessions.json` — ไม่แตะ `devices.json`) → Rollback R1 (กู้รหัสเดิม + `requirePasswordOnPc` หากล้าง `sessions.json` ล้มเหลว)** (ดูสัญญาโค้ดละเอียดใน [03-implementation-plan.md](./03-implementation-plan.md) §3.4.1)
 
 ---
 
