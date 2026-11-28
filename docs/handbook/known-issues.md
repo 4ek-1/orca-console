@@ -13,18 +13,23 @@ server ยังไม่ส่ง CSP, `X-Content-Type-Options`, `X-Frame-Optio
 และ `src-tauri/tauri.conf.json` ตั้ง `"csp": null`
 ต้องออกแบบ CSP ให้เข้ากับ inline style ที่ component สร้าง และทดสอบทั้งหน้าเว็บและเดสก์ท็อป
 
-## 2. คิวเดียวสำหรับ `settings.json`
+## 2. คิวเขียน `settings.json` ยังไม่รวมทุกเส้นทาง
 
-`saveSettings`, `setupPasswordAtomic`, `changePassword`, `importBackup` ต่างอ่าน-แก้-เขียนไฟล์เดียวกัน
-มีเพียง setup/password queue ภายใน `Store` และคิว `sessions.json` (ต่อ DATA_DIR จริง) เท่านั้นที่ serialize
-การเขียน settings พร้อมกันอาจสูญค่า ต้องทำ write queue ระดับไฟล์หรือระดับ DATA_DIR
+`saveSettings` (สลับโหมดระยะไกล) และส่วน `settings` ของ `importBackup` ตอนนี้ serialize
+read+write ด้วยคิว `settings.json` ร่วมเดียวกันต่อ DATA_DIR จริง (`serializeSettingsMutation`)
+แล้ว — จึงไม่แย่งกันอ่าน/เขียนโหมด `remoteAccess.mode`
 
-## 3. ขอบเขต token ใน JSON ของ login/setup/pairing/change-password
+แต่ `setupPasswordAtomic` (คิว setup + `setup.lock`) และ `changePassword` (คิว `passwordChangeQueue`)
+ยังอ่าน-แก้-เขียน `settings.json` ภายใต้คิวของตัวเองแยกจากคิว settings การเขียน settings พร้อมกัน
+ระหว่างเส้นทางที่เหลือเหล่านี้อาจสูญค่า ต้องรวมทุกเส้นทางเข้า write queue ระดับไฟล์/ระดับ DATA_DIR เดียวกัน
 
-`POST /api/login`, `POST /api/setup`, `POST /api/pairing/redeem` (`src/routes.ts:504`) และกรณี
-`POST /api/change-password` ที่ผู้เรียกเป็นอุปกรณ์จับคู่และติ๊กเพิกถอนอุปกรณ์ (`src/routes.ts:704-709`)
-คืน `token` ใน body พร้อม cookie ฝั่ง browser ใช้ cookie แต่ token ใน body อาจรั่วผ่าน
-log/extension/XSS ได้ ต้องตัดสินใจว่าจะคงไว้สำหรับ API client หรือเอาออก
+## 3. ขอบเขต token ใน JSON ของ login/setup/pairing
+
+`POST /api/login` (`src/routes.ts:469`), `POST /api/setup` (`src/routes.ts:415`) และ
+`POST /api/pairing/redeem` (`src/routes.ts:504`) คืน `token` ใน body พร้อม cookie
+ฝั่ง browser ใช้ cookie แต่ token ใน body อาจรั่วผ่าน log/extension/XSS ได้
+ต้องตัดสินใจว่าจะคงไว้สำหรับ API client หรือเอาออก
+(`POST /api/change-password` ไม่คืน `token` ใน body อีกต่อไป — ดู [`security.md`](./security.md) §2)
 
 ## 4. `logout allPasswordSessions` จากมือถือ
 

@@ -43,6 +43,14 @@ async function newStore(): Promise<{ dir: string; store: Store }> {
   return { dir, store };
 }
 
+/** ปล่อย event loop หลายรอบ (I/O poll + check) เพื่อให้ async fs ที่ pending รันจนครบก่อนตรวจ race */
+async function settleEventLoop(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 const IDS = [
   '11111111-1111-4111-8111-111111111111',
   '22222222-2222-4222-8222-222222222222',
@@ -845,7 +853,7 @@ test('importBackup ที่แข่งกับสลับโหมดต้�
 
   const backup = { schemaVersion: 2, settings: { remoteAccess: { mode: 'cloudflare-tunnel' } } };
 
-  // นับการเรียก getSettings เพื่อยืนยันว่า saveSettings ถูกคิว ไม่แทรกกลาง import
+  // นับการเรียก getSettings เพื่อยืนยันว่า competing write ไม่แทรกอ่านกลาง import
   let getSettingsCalls = 0;
   const originalGetSettings = store.getSettings.bind(store);
   store.getSettings = function () {
@@ -853,16 +861,17 @@ test('importBackup ที่แข่งกับสลับโหมดต้�
     return originalGetSettings();
   };
 
-  // Gate การ commit (rename) settings.json ของ import เพื่อค้างไว้ก่อนเขียน
+  // Gate การ commit (rename) ของ settings.json ทุกครั้ง และนับว่ามีการเขียนถึงขั้น commit
+  // กี่ครั้ง — competing write ที่ไม่มีคิวจะถึง commit ทันทีแม้ import ยังค้างอยู่
   let releaseRename!: () => void;
   const renameGate = new Promise<void>((resolve) => { releaseRename = resolve; });
+  let renameReachedCount = 0;
   let signalRename!: () => void;
   const renameReached = new Promise<void>((resolve) => { signalRename = resolve; });
   const originalRename = fsp.rename;
-  let gated = false;
   (fsp as any).rename = async (from: any, to: any) => {
-    if (!gated && typeof to === 'string' && to.endsWith('settings.json')) {
-      gated = true;
+    if (typeof to === 'string' && to.endsWith('settings.json')) {
+      renameReachedCount += 1;
       signalRename();
       await renameGate;
     }
@@ -871,11 +880,16 @@ test('importBackup ที่แข่งกับสลับโหมดต้�
 
   try {
     const importPromise = store.importBackup(backup);
-    await renameReached; // import อ่านโหมด (funnel) แล้ว ค้างก่อนเขียน settings.json
+    await renameReached; // import อ่านโหมด (funnel) แล้ว ถึงขั้น commit settings.json (ค้าง)
 
     // สลับโหมดระหว่างที่ import ยังค้าง — ต้องถูกคิวต่อท้าย ไม่แทรกอ่าน/เขียนกลางทาง
     const switchPromise = store.saveSettings({ remoteAccess: { ...baseRemote, mode: 'tailscale-serve' } });
-    assert.equal(getSettingsCalls, 1, 'saveSettings ต้องถูก serialize ต่อท้าย import ไม่แทรกอ่านกลาง');
+
+    // ปล่อยให้ competing write ผ่าน canonicalRootKey (mkdir + realpath) และเข้าแถวจริงก่อนตรวจ —
+    // ไม่เช่นนั้นการตรวจจะทำก่อนที่ competing write มีโอกาสรัน จึงไม่พิสูจน์การ serialize
+    await settleEventLoop();
+    assert.equal(renameReachedCount, 1, 'competing write ต้องไม่ถึง commit settings.json ขณะ import ยังค้าง');
+    assert.equal(getSettingsCalls, 1, 'competing write ต้องไม่แทรกอ่าน settings กลางทาง import');
 
     releaseRename();
     await Promise.all([importPromise, switchPromise]);
