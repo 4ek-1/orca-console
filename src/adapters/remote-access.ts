@@ -449,9 +449,14 @@ function urlForMode(mode: RemoteAccessMode, settings: RemoteAccessSettings, dnsN
  * `mode`/`preferredMode` are the saved configuration; `active`, `activeUrl`
  * and `cloudflare.running` describe what is actually serving right now.
  */
-async function observeDoors(settings: Settings, cliRunner: CliRunner): Promise<DoorObservations> {
+async function observeDoors(settings: Settings, cliRunner: CliRunner, listenPort?: number): Promise<DoorObservations> {
   const remoteAccess = cloneRemoteAccess(settings.remoteAccess);
-  const port = Number.isInteger(settings.server?.port) ? settings.server.port : 3000;
+  const port =
+    typeof listenPort === 'number' && Number.isInteger(listenPort) && listenPort >= 1 && listenPort <= 65535
+      ? listenPort
+      : Number.isInteger(settings.server?.port)
+        ? settings.server.port
+        : 3000;
 
   const versionResult = await tryRun(cliRunner, 'tailscale', ['version']);
   let installation: TailscaleInstallation = 'unknown';
@@ -625,8 +630,9 @@ async function observeDoors(settings: Settings, cliRunner: CliRunner): Promise<D
 export async function getRemoteAccessStatus(
   settings: Settings,
   cliRunner: CliRunner = defaultCliRunner,
+  listenPort?: number,
 ): Promise<RemoteAccessStatus> {
-  return (await observeDoors(settings, cliRunner)).status;
+  return (await observeDoors(settings, cliRunner, listenPort)).status;
 }
 
 function refForCloudflare(settings: RemoteAccessSettings): string | null {
@@ -937,9 +943,10 @@ async function applyRemoteAccessModeUnlocked(
   targetMode: RemoteAccessMode,
   settings: Settings,
   cliRunner: CliRunner,
+  listenPort?: number,
 ): Promise<ApplyRemoteAccessResult> {
   const updatedRemoteAccess = cloneRemoteAccess(settings.remoteAccess);
-  const before = await observeDoors(settings, cliRunner);
+  const before = await observeDoors(settings, cliRunner, listenPort);
   // If a later probe cannot confirm closure, never invent `off`: keep the mode
   // that was serving before teardown (or the saved mode when nothing was open).
   const modeToKeep = openDoorModes(before)[0] ?? settings.remoteAccess.mode;
@@ -948,7 +955,10 @@ async function applyRemoteAccessModeUnlocked(
     return { ok: false, status: before.status, updatedRemoteAccess, error: 'โหมดการเข้าถึงระยะไกลไม่ถูกต้อง' };
   }
 
-  const port = settings.server?.port;
+  const port =
+    typeof listenPort === 'number' && Number.isInteger(listenPort) && listenPort >= 1 && listenPort <= 65535
+      ? listenPort
+      : settings.server?.port;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { ok: false, status: before.status, updatedRemoteAccess, error: 'พอร์ตของเซิร์ฟเวอร์ไม่ถูกต้อง' };
   }
@@ -956,7 +966,7 @@ async function applyRemoteAccessModeUnlocked(
   const teardownError = await teardownDoors(cliRunner, before, targetMode);
   // The teardown verdict is never taken from command exit codes alone: a fresh
   // observation must prove every door closed. A failed probe is *not* proof.
-  const afterTeardown = await observeDoors(settings, cliRunner);
+  const afterTeardown = await observeDoors(settings, cliRunner, listenPort);
   const closure = teardownError ?? closureProblem(afterTeardown);
   if (closure !== null) {
     const openDoors = openDoorModes(afterTeardown);
@@ -983,7 +993,7 @@ async function applyRemoteAccessModeUnlocked(
 
   if (targetMode === 'off') {
     updatedRemoteAccess.mode = 'off';
-    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner, listenPort);
   } else if (targetMode === 'tailscale-funnel' || targetMode === 'tailscale-serve') {
     const opened = await openTailscaleDoor(cliRunner, before.status, port, targetMode);
     if (opened.ok) {
@@ -996,7 +1006,7 @@ async function applyRemoteAccessModeUnlocked(
       updatedRemoteAccess.mode = 'off';
       error = opened.error;
     }
-    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner, listenPort);
   } else {
     const blocker = cloudflareBlocker(afterTeardown.status, updatedRemoteAccess);
     if (blocker) {
@@ -1012,13 +1022,13 @@ async function applyRemoteAccessModeUnlocked(
         error = opened.error;
       }
     }
-    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner, listenPort);
     if (updatedRemoteAccess.mode === 'cloudflare-tunnel' && observed.cloudflare !== 'open') {
       // The readiness line arrived, but the process was already gone by the
       // time the status was read: a door that is not running is not a switch.
       error ??= 'เริ่ม Cloudflare Tunnel แล้วแต่โพรเซสหยุดทำงานก่อนยืนยันสถานะ — ยังไม่ถือว่าเปิดประตูสำเร็จ';
       updatedRemoteAccess.mode = 'off';
-      observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+      observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner, listenPort);
     }
   }
 
@@ -1032,16 +1042,18 @@ async function applyRemoteAccessModeUnlocked(
       const openDoors = openDoorModes(observed);
       if (openDoors.length > 0) updatedRemoteAccess.mode = openDoors[0];
       else if (unknownDoorModes(observed).length > 0) updatedRemoteAccess.mode = modeToKeep;
-    } else if (doorState(observed, updatedRemoteAccess.mode) === 'closed') {
-      // The door we tried to open did not come up. Never invent `off` while
-      // any other door is still unverified: report the previously-open mode
-      // (or an open door) instead of claiming everything is closed (§3.4.2 (3)).
+    } else if (doorState(observed, updatedRemoteAccess.mode) === 'closed' || doorState(observed, updatedRemoteAccess.mode) === 'unknown') {
+      // The door we tried to open either did not come up or could not be
+      // verified (malformed/unreadable final recheck). Never invent `off` or
+      // leave the unverified target mode while any door is still open or
+      // unverified: report the observed-open door or the previously-open mode
+      // (modeToKeep) instead of claiming everything is closed (§3.4.2 (3)).
       const openDoors = openDoorModes(observed);
       if (openDoors.length > 0) updatedRemoteAccess.mode = openDoors[0];
       else if (unknownDoorModes(observed).length > 0) updatedRemoteAccess.mode = modeToKeep;
       else updatedRemoteAccess.mode = 'off';
     }
-    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
+    observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner, listenPort);
     problem = claimedStateProblem(observed, updatedRemoteAccess.mode);
     if (problem !== null) error ??= problem;
   }
@@ -1059,6 +1071,7 @@ export async function applyRemoteAccessMode(
   targetMode: RemoteAccessMode,
   settings: Settings,
   cliRunner: CliRunner = defaultCliRunner,
+  listenPort?: number,
 ): Promise<ApplyRemoteAccessResult> {
   const previous = switchQueue;
   let release!: () => void;
@@ -1067,7 +1080,7 @@ export async function applyRemoteAccessMode(
   });
   await previous;
   try {
-    return await applyRemoteAccessModeUnlocked(targetMode, settings, cliRunner);
+    return await applyRemoteAccessModeUnlocked(targetMode, settings, cliRunner, listenPort);
   } finally {
     release();
   }
