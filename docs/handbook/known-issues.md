@@ -19,11 +19,12 @@ server ยังไม่ส่ง CSP, `X-Content-Type-Options`, `X-Frame-Optio
 มีเพียง setup/password queue ภายใน `Store` และคิว `sessions.json` (ต่อ DATA_DIR จริง) เท่านั้นที่ serialize
 การเขียน settings พร้อมกันอาจสูญค่า ต้องทำ write queue ระดับไฟล์หรือระดับ DATA_DIR
 
-## 3. ขอบเขต token ใน JSON ของ login/setup
+## 3. ขอบเขต token ใน JSON ของ login/setup/pairing/change-password
 
-`POST /api/login` และ `POST /api/setup` คืน `token` ใน body พร้อม cookie
-ฝั่ง browser ใช้ cookie แต่ token ใน body อาจรั่วผ่าน log/extension/XSS ได้
-ต้องตัดสินใจว่าจะคงไว้สำหรับ API client หรือเอาออก
+`POST /api/login`, `POST /api/setup`, `POST /api/pairing/redeem` (`src/routes.ts:504`) และกรณี
+`POST /api/change-password` ที่ผู้เรียกเป็นอุปกรณ์จับคู่และติ๊กเพิกถอนอุปกรณ์ (`src/routes.ts:704-709`)
+คืน `token` ใน body พร้อม cookie ฝั่ง browser ใช้ cookie แต่ token ใน body อาจรั่วผ่าน
+log/extension/XSS ได้ ต้องตัดสินใจว่าจะคงไว้สำหรับ API client หรือเอาออก
 
 ## 4. `logout allPasswordSessions` จากมือถือ
 
@@ -49,14 +50,14 @@ Tauri ปิด child ตอนออกจากโปรแกรม/ติด
 เทสต์ทั้งหมดใช้ fake CLI ต้องทดสอบ Funnel/Serve/Cloudflare Named Tunnel บนเครื่องจริง
 และสแกน QR ด้วยมือถือจริง (ระหว่างพัฒนาห้ามเปิด Funnel ค้างไว้)
 
----
-
 ## สถานะความสอดคล้องกับ design
 
 หลัง merge `4ek-1/windows-design` commit `7068b75` (merge commit `551bb6c`) เอกสาร design
-ถูกปรับให้ตรงกับโค้ดในประเด็นที่เคย گزارشไว้แล้ว: `RemoteAccessStatus` มีฟิลด์สถานะประตูครบ,
+ถูกปรับให้ตรงกับโค้ดในประเด็นชุดแรกที่รายงานไปแล้ว: `RemoteAccessStatus` มีฟิลด์สถานะประตูครบ,
 `AutoPickResult.thresholdsUsed` ถูกระบุ, เกณฑ์โควตาอ่านเฉพาะ `thresholds.json` แยกโดยไม่มี fallback,
 `POST /api/logout` รองรับ `allPasswordSessions`, การเปลี่ยนรหัสผ่านพร้อมเพิกถอนอุปกรณ์เป็น PC-only,
 และเส้นทางไฟล์ซันเดย์ทั้งสามเป็น PC-only
-**ณ เวอร์ชันนี้ไม่พบข้อที่ design กับโค้ดขัดกัน** — ถ้าพบใหม่ ให้เพิ่มหัวข้อในไฟล์นี้พร้อมไฟล์/บรรทัด
-ของทั้งสองฝั่ง แล้วแจ้งเจ้าของหรือผู้ออกแบบก่อนแก้ฝ่ายใดฝ่ายหนึ่ง
+
+**แต่ผู้ออกแบบยังกำลังไล่ปรับความต่างเล็กๆ ที่เหลืออยู่** — ระหว่างนี้ให้ยึด **โค้ดบน branch นี้เป็นความจริง**
+หากพบข้อที่ design กับโค้ดไม่ตรงกัน ให้เพิ่มหัวข้อในไฟล์นี้โดยระบุไฟล์/บรรทัดของทั้งสองฝั่ง
+แล้วรายงานเจ้าของ/ผู้ออกแบบก่อนแก้ฝั่งใดฝ่ายหนึ่ง

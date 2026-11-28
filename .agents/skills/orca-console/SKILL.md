@@ -44,7 +44,7 @@ Smoke test แบบไม่แตะข้อมูลจริง: ตั้�
   ตัวเลือกเพิกถอนอุปกรณ์ใน change-password, bulk device revoke ใน logout
 - Client key ต่อโหมด: ใช้ rightmost `X-Forwarded-For` (Tailscale) หรือ `CF-Connecting-IP`
   (Cloudflare เท่านั้น); ห้ามเชื่อค่าซ้ายของ header
-- Rate limit/login+pairing: 5 ครั้งใน 10 นาที → ล็อก 15 นาที (+ progressive delay, bucket ระยะไกล)
+- Rate limit/login+pairing+change-password: 5 ครั้งใน 10 นาที → ล็อก 15 นาที (+ progressive delay, bucket ระยะไกล)
 - เก็บเฉพาะ hash: session/device token เป็น SHA-256, pairing code เก็บ hash ในหน่วยความจำ,
   ห้าม log/เขียน raw token หรือรหัสผ่าน
 - Backup export ห้ามมี `passwordHash`/`passwordSalt`/`sessions.json`/`devices.json`;

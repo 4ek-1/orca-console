@@ -1,8 +1,8 @@
 # Orca Console — Architecture and data flow
 
-คู่มือส่วนนี้ describes the real code (version 2.0.0) for whoever continues the work.
-`docs/design/` is background; if code and design disagree, follow the code and add the difference
-to [`known-issues.md`](./known-issues.md).
+คู่มือส่วนนี้อธิบายโค้ดจริง (เวอร์ชัน 2.0.0) สำหรับคนหรือ AI ที่จะทำงานต่อ
+`docs/design/` เป็นเพียงพื้นหลัง หากโค้ดกับแบบไม่ตรงกัน ให้ยึดโค้ดและบันทึกส่วนต่างไว้ใน
+[`known-issues.md`](./known-issues.md)
 
 Index: [`docs/HANDBOOK.md`](../HANDBOOK.md)
 
@@ -38,8 +38,8 @@ Orca Console เป็น **หน้าจัดการทีมเอเจ�
 | `src/types.ts` | สัญญาข้อมูลกลาง Schema v2: `Settings`, `Profile`, `ActiveProfile`, `PairedDeviceRecord`, `SessionRecord`, `SundayThresholds`, `Choice`, `BlockedRule`, `ChangePasswordResult` และค่าคงที่ (อายุเซสชัน, อายุรหัสจับคู่, ขอบเขตรหัสผ่าน) ห้ามเปลี่ยนชื่อฟิลด์โดยไม่แก้ทุกฝ่าย |
 | `src/migration.ts` | แปลง v1 → v2 และ normalize ค่า (`migrateSettings`, `migrateProfile`, `defaultSettings`, `defaultProfile`) เติมค่าเริ่มต้นที่ปลอดภัย, บังคับ `server.bindHost = '127.0.0.1'`, ตรวจ `passwordHash`/`passwordSalt` แบบ fail-closed (`validateStoredCredentials`) |
 | `src/store.ts` | `Store` ชั้นข้อมูลจริง: `init()` (สร้างโฟลเดอร์ + migrate + สำรอง `backups/pre-v2-*`), settings read/write แบบ atomic, sessions (เก็บ hash), devices (เก็บ hash), pairing code, `changePassword` แบบ all-or-nothing + rollback, profiles/`active-profile.json`, `exportBackup`/`importBackup` |
-| `src/policy.ts` | allowed read roots + `validateAllowedReadPath` (กัน UNC/device path/symlink escape), `sanitizeOptionsPayload`, `validateProfileInput`/`validateProfile` (ขอบเขต 1..11 ตัวเลือก, escalation 1..10, swarm 2..5, quota guard 0..90), `evaluateWarnings`, `resolveModelSlug`, `isBlocked` |
-| `src/rate-limit.ts` | `InMemoryAuthRateLimiter` ใช้ร่วมกันระหว่าง login และ pairing redeem: นับผลล้มเหลวในหน้าต่าง 10 นาที, ล็อก 15 นาทีเมื่อครบ 5 ครั้ง, progressive delay, bucket รวมสำหรับ request ระยะไกล |
+| `src/policy.ts` | allowed read roots + `validateAllowedReadPath` (กัน UNC/device path/symlink escape), `sanitizeOptionsPayload`, `validateProfileInput`/`validateProfile` (ขอบเขต 0..11 ตัวเลือก — สูงสุด 11 = หลัก 1 + สำรอง 10, escalation 1..10, swarm 2..5, quota guard 0..90), `evaluateWarnings`, `resolveModelSlug`, `isBlocked` |
+| `src/rate-limit.ts` | `InMemoryAuthRateLimiter` ใช้ร่วมกันระหว่าง login, pairing redeem และการตรวจรหัสผ่านเดิมของ change-password: นับผลล้มเหลวในหน้าต่าง 10 นาที, ล็อก 15 นาทีเมื่อครบ 5 ครั้ง, progressive delay, bucket รวมสำหรับ request ระยะไกล |
 | `src/routes.ts` | route table 27 เส้นทาง + handler ทั้งหมด, `readJsonBody` พร้อมขีดจำกัดขนาด, cookie helpers, error classes (`PayloadTooLargeError`, `InvalidJsonError`, `UnsupportedMediaTypeError`), การตรวจ PC-only ภายใน handler |
 | `src/server-v2.ts` | HTTP server จริง: Gate 0–3, `isLoopbackDirect`, `getClientKey`, การอ่าน cookie/Bearer, static file server ของ `public/`, บังคับ bind `127.0.0.1` (`startServerV2`) |
 | `src/server.ts` | entry point ของ `npm start`: สร้าง `Store`, `init()`, `startServerV2()` และพิมพ์ URL ออกมา; ยังเก็บ `createAppServer` รุ่นเก่าไว้ให้ `src/app.test.ts` เท่านั้น |
@@ -171,7 +171,7 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 | `devices.json` | `{ schemaVersion: 1, devices: [...] }` เก็บเฉพาะ `tokenHash` (SHA-256), ชื่อ, `lastUsedAt`, user-agent summary |
 | `departments-config.json` | `version: 1`, `hidden`, `overrides`, `custom`, `discoveredBotsCache` |
 | `backups/pre-v2-<timestamp>/` | สำเนาไฟล์ก่อน migrate v1 → v2 |
-| `setup.lock` | lockfile ชั่วคราว أثناءตั้งรหัสครั้งแรก (ถูกลบใน `finally`) |
+| `setup.lock` | lockfile ชั่วคราว ระหว่างตั้งรหัสครั้งแรก (ถูกลบใน `finally`) |
 
 ### 4.3 ไฟล์ภายนอกที่อ่านอย่างเดียว
 

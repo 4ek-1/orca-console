@@ -58,13 +58,16 @@ Routes ที่ประกาศ `loopbackOnly` ใน `API_ROUTES`:
 
 ## 4. Rate limit / lockout
 
-ใช้ limiter เดียวร่วมกันทั้ง `POST /api/login` และ `POST /api/pairing/redeem` (`src/rate-limit.ts`):
+ใช้ limiter เดียวร่วมกันทั้ง `POST /api/login`, `POST /api/pairing/redeem` และการตรวจรหัสผ่านเดิมของ
+`POST /api/change-password` (`src/rate-limit.ts`; handler อยู่ `src/routes.ts`):
 
+- `change-password` ตรวจ lockout ก่อนตรวจรหัส (`rateLimiter.check`), บันทึก failure + progressive delay
+  เมื่อ `INVALID_CURRENT_PASSWORD`, และล้างสถานะเมื่อเปลี่ยนรหัสสำเร็จ
 - หน้าต่างนับผลล้มเหลว: **10 นาที**
 - ครบ **5 ครั้ง** ในหน้าต่าง → ล็อก key นั้น **15 นาที** (ตอบ `429` + `Retry-After`)
 - ครั้งที่ 3 และ 4 ของชุด มี progressive delay **1,000 ms** และ **3,000 ms**
 - request ที่มาจากระยะไกล (`isRemote`) ยังมี bucket รวม: 15 ครั้งใน 10 นาที → ล็อกทั้ง bucket 10 นาที
-- login สำเร็จล้างสถานะ key นั้น
+- การยืนยันตัวตนสำเร็จ (login / pairing / change-password) ล้างสถานะ key นั้น
 - scrypt ถูกจำกัดให้รันพร้อมกันไม่เกิน 2 งาน (`ScryptSemaphore`) เกินแล้วตอบ `429`
 
 ห้ามลดจำนวนครั้ง/เวลาล็อกโดยไม่แก้ docs และเทสต์ (`server-v2.test.ts`)

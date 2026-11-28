@@ -52,8 +52,9 @@ real IPs, owner paths, or `%USERPROFILE%` values other than the documented place
   backup import with settings, the revoke-devices option in change-password, and bulk device revoke in logout.
 - Keep the trusted client-IP rules: rightmost `X-Forwarded-For` for Tailscale modes,
   `CF-Connecting-IP` only in Cloudflare mode; never trust the left side of a proxy header.
-- Keep rate limiting and lockout: 5 failures in 10 minutes → 15-minute lockout, shared by login and
-  pairing redeem, plus progressive delay and the remote global bucket.
+- Keep rate limiting and lockout: 5 failures in 10 minutes → 15-minute lockout, shared by login,
+  pairing redeem, and the current-password check in change-password, plus progressive delay and
+  the remote global bucket.
 - Store only hashes: sessions and device passes are SHA-256, pairing codes live in memory as a hash.
   Never write or log raw tokens/passwords.
 - Backup export must never contain `passwordHash`, `passwordSalt`, `sessions.json` or `devices.json`;
@@ -65,4 +66,5 @@ real IPs, owner paths, or `%USERPROFILE%` values other than the documented place
 ## Data
 
 `data/` and `%USERPROFILE%\.orca\console-data` are runtime data, never committed. See
-`docs/HANDBOOK.md` §4 for the precedence of `DATA_DIR` / `ORCA_CONSOLE_DATA_DIR` and the file list.
+`docs/handbook/architecture.md` §4 for the precedence of `DATA_DIR` / `ORCA_CONSOLE_DATA_DIR`
+and the file list.
