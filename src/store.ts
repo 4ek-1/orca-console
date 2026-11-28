@@ -192,8 +192,12 @@ function validDeviceRecord(raw: unknown): raw is PairedDeviceRecord {
     && typeof raw.userAgentSummary === 'string';
 }
 
-export function defaultDataDir(): string {
-  return process.env.ORCA_CONSOLE_DATA_DIR || process.env.DATA_DIR || path.resolve('data');
+export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const dataDir = env.DATA_DIR?.trim();
+  if (dataDir) return dataDir;
+  const orcaDir = env.ORCA_CONSOLE_DATA_DIR?.trim();
+  if (orcaDir) return orcaDir;
+  return path.resolve('data');
 }
 
 function timestampSlug(date: Date): string {

@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { defaultProfile, passwordRecord, Store, validateOptions, verifyPassword, warnings, type Profile } from './app';
-import { Store as StoreV2 } from './store';
+import { Store as StoreV2, defaultDataDir } from './store';
 import { startServerV2 } from './server-v2';
 
 const SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -131,7 +131,7 @@ export function createAppServer(store: Store) { return createServer(async (req, 
 // Entry point: the Windows/web app runs the v2 server and always binds loopback.
 // `createAppServer` above is kept as the legacy surface used by src/app.test.ts.
 if (require.main === module) {
-  const store = new StoreV2(process.env.DATA_DIR || process.env.ORCA_CONSOLE_DATA_DIR || path.resolve('data'));
+  const store = new StoreV2(defaultDataDir());
   void (async () => {
     await store.init();
     const started = await startServerV2(store, { port, publicDir });

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   Store,
+  defaultDataDir,
   defaultProfile,
   hashPasswordAsync,
   normalizePairingCode,
@@ -1616,4 +1617,24 @@ test('H1-15 resetPassword enforces cooldown (60s), 3-in-15m window, audit cap/hy
   await writeFile(path.join(corruptDir, 'settings.json'), '{broken', 'utf8');
   const corruptCli = await runCli(corruptDir, ['--yes-physical-confirm', '--json']);
   assert.equal(corruptCli.code, 3, 'corrupt settings.json must exit 3');
+});
+
+test('Blocker 5: reset CLI and web entrypoint use the same DATA_DIR > ORCA_CONSOLE_DATA_DIR precedence', async () => {
+  const webDir = await tempDir();
+  const otherDir = await tempDir();
+  assert.equal(defaultDataDir({ DATA_DIR: webDir, ORCA_CONSOLE_DATA_DIR: otherDir }), webDir);
+  assert.equal(defaultDataDir({ DATA_DIR: '', ORCA_CONSOLE_DATA_DIR: otherDir }), otherDir);
+
+  const webStore = new Store(webDir);
+  await webStore.init();
+  await webStore.setupPasswordAtomic('web-dir-password-1');
+
+  const cliPath = path.resolve('dist/reset-password-cli.js');
+  const out = await execFileAsync(process.execPath, [cliPath, '--yes-physical-confirm', '--json'], {
+    env: { ...process.env, DATA_DIR: webDir, ORCA_CONSOLE_DATA_DIR: otherDir },
+  });
+  const parsed = JSON.parse(out.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal((await webStore.getSettings()).passwordHash, undefined, 'DATA_DIR credentials must be cleared');
+  assert.equal(fs.existsSync(path.join(otherDir, 'settings.json')), false, 'ORCA_CONSOLE_DATA_DIR must remain untouched');
 });
