@@ -1173,6 +1173,10 @@ export class Store {
         nextSettings.passwordHash = current.passwordHash;
         nextSettings.passwordSalt = current.passwordSalt;
       }
+      // ห้ามให้ไฟล์สำรองเปลี่ยนโหมดประตูระยะไกลจริงของเครื่อง — คงโหมดปัจจุบัน
+      // เสมอ เพื่อให้ getClientKey ใช้โหมดที่ตรงกับประตูที่เปิดจริง (ไฟล์สำรองที่ตั้ง
+      // cloudflare-tunnel ขณะเครื่องเปิด Funnel อยู่จะไม่ทำให้เชื่อ CF-Connecting-IP ปลอม)
+      nextSettings.remoteAccess.mode = current.remoteAccess.mode;
       for (const candidate of [nextSettings.optionsPath, nextSettings.sundayThresholdsPath, nextSettings.sundayLatestReadingPath]) {
         if (candidate) validateAllowedReadPath(candidate, roots);
       }

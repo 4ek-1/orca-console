@@ -39,6 +39,9 @@ Routes ที่ประกาศ `loopbackOnly` ใน `API_ROUTES`:
 - `POST /api/backup/import`: ถ้า payload มี `settings` ต้องเป็น direct loopback เท่านั้น
 - `POST /api/change-password`: ตัวเลือกเพิกถอนอุปกรณ์ที่จับคู่ (`signOutAllDevices` /
   `revokePairedDevices` / `allDevices`) เป็น PC-only; มือถือเปลี่ยนรหัสผ่านได้แต่ต้องไม่ติ๊ก
+- เมื่อติ๊ก `signOutAllDevices` บนเครื่องคอมหลัก จะออกจากระบบทุกเครื่อง**รวมผู้เรียก** —
+  ไม่สร้างเซสชันใหม่, ไม่คืน raw token ใน JSON body, ล้าง cookie `orca_session` แล้วพา UI กลับหน้า login;
+  เปลี่ยนรหัสผ่านโดยไม่ติ๊กยังคงเซสชันผู้เรียกเดิม (cookie เดิมใช้ได้) และไม่คืน token ใน body
 - `POST /api/logout`: `allDevices` ล้างเซสชันรหัสผ่านทั้งหมดเสมอ แต่จะล้างอุปกรณ์ที่จับคู่ทั้งหมด
   เฉพาะ direct loopback; มือถือจึงเพิกถอน per-device pass ของเครื่องอื่นไม่ได้
   (แต่ล้างเซสชันรหัสผ่านได้ — ดู [`known-issues.md`](./known-issues.md))
@@ -98,6 +101,8 @@ Routes ที่ประกาศ `loopbackOnly` ใน `API_ROUTES`:
 
 - export ตัด `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` ออกเสมอ
 - import **ห้ามเขียนทับ credential ของเครื่องนี้** ไม่ว่าไฟล์จะแนบมาแบบใด
+- import **ห้ามรับ `remoteAccess.mode` จากไฟล์สำรอง** — คงโหมดประตูจริงของเครื่องเสมอ
+  (ไม่ให้ backup เปลี่ยนโหมดที่ `getClientKey` ใช้ตัดสินว่า header ใดเชื่อถือได้)
 - import จะตรวจทุกส่วนให้ผ่านก่อน แล้วจึงเขียน (ไม่เขียนบางส่วนถ้าตรวจไม่ผ่าน)
 - remote caller นำเข้า backup ที่มี `settings` ไม่ได้ (PC-only)
 

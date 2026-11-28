@@ -10,7 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { isIP } from 'node:net';
 import { promises as fs, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_BIND_HOST, SettingsCorruptError, SetupConflictError } from './types';
+import { DEFAULT_BIND_HOST, SettingsCorruptError, SetupConflictError, type RemoteAccessMode } from './types';
 import type { Store } from './store';
 import { InMemoryAuthRateLimiter, type AuthRateLimiter } from './rate-limit';
 import { defaultCliRunner, type CliRunner } from './adapters/orca-cli';
@@ -181,7 +181,7 @@ export function isLoopbackDirect(
  */
 export function getClientKey(
   req: IncomingMessage,
-  activeMode: string = 'off',
+  activeMode: RemoteAccessMode = 'off',
   listenPort: number = req.socket.localPort ?? 0,
 ): string {
   const socketIp = normalizeClientIp(req.socket.remoteAddress ?? '') ?? 'unknown';
@@ -487,7 +487,7 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
 
       // Mode is read fail-closed; a corrupt settings file falls back to `off`
       // for client-key selection (handlers still surface the 503).
-      let activeMode = 'off';
+      let activeMode: RemoteAccessMode = 'off';
       try {
         activeMode = (await store.getSettings()).remoteAccess.mode;
       } catch {

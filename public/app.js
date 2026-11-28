@@ -1529,7 +1529,12 @@
       App.toast(payload.signOutAllDevices
         ? 'เปลี่ยนรหัสผ่านแล้ว และออกจากระบบทุกเครื่องที่จับคู่ไว้'
         : 'เปลี่ยนรหัสผ่านแล้ว (มือถือที่จับคู่ไว้ยังใช้งานได้)', 'ok');
-      if (payload.signOutAllDevices) await App.refreshDevices(true);
+      if (payload.signOutAllDevices) {
+        // เซิร์ฟเวอร์ออกจากระบบทุกเครื่องรวมเครื่องนี้และล้าง cookie แล้ว — พาผู้ใช้กลับหน้า login
+        App.authenticated = false;
+        global.location.reload();
+        return;
+      }
       App.renderView();
     } catch (error) { App.toast(error.message, 'danger'); }
   };

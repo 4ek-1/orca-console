@@ -817,6 +817,23 @@ test('backup ที่แนบ passwordHash/passwordSalt ต่างเคร�
   assert.equal(freshSettings.passwordSalt, undefined);
 });
 
+// Part B r2 Fix: importBackup ต้องไม่รับโหมดประตูระยะไกลจากไฟล์สำรอง — คงโหมดจริงของเครื่อง
+test('importBackup คง remoteAccess.mode จริงของเครื่อง ไม่รับโหมดจากไฟล์สำรอง', async () => {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('password-16chars');
+  await store.saveSettings({ remoteAccess: { ...(await store.getSettings()).remoteAccess, mode: 'tailscale-funnel' } });
+
+  const backup = {
+    schemaVersion: 2,
+    settings: { remoteAccess: { mode: 'cloudflare-tunnel' } },
+  };
+  await store.importBackup(backup);
+
+  const persisted = JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8'));
+  assert.equal(persisted.remoteAccess.mode, 'tailscale-funnel', 'ต้องคงโหมด Funnel จริง ไม่รับ cloudflare-tunnel จาก backup');
+  assert.equal((await store.getSettings()).remoteAccess.mode, 'tailscale-funnel');
+});
+
 // R2-#7: เปลี่ยน settings path แล้ว source provenance ของ active ต้องตาม settings ใหม่
 test('เปลี่ยน optionsPath แล้ว active-profile อัปเดต sources แต่คง metadata แผนก', async () => {
   const { dir, store } = await newStore();

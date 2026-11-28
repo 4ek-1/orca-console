@@ -527,7 +527,12 @@ test('เปลี่ยนรหัสผ่าน: ไม่เพิกถอ
     revokePairedDevices: true,
   }, { cookie });
   assert.equal(secondChange.status, 200);
-  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie } })).status, 200);
+  const secondBody = await secondChange.json();
+  assert.equal(secondBody.signedOut, true);
+  assert.equal('token' in secondBody, false, 'ห้ามคืน raw token ใน body');
+  assert.match(secondChange.headers.get('set-cookie') || '', /Max-Age=0/);
+  // ผู้เรียกก็ถูกออกจากระบบด้วย — session เดิมใช้ไม่ได้แล้ว
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie } })).status, 401);
   assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${deviceToken}` } })).status, 401);
   assert.equal((await login(base, PASSWORD)).status, 401);
   assert.equal((await login(base, 'another-password-123')).status, 200);
@@ -601,10 +606,15 @@ test('เปลี่ยนรหัสผ่านจากมือถือ: 
     signOutAllDevices: true,
   }, { cookie: desktop2 });
   assert.equal(checkedDesktop.status, 200);
-  assert.equal((await checkedDesktop.json()).revokedDeviceCount, 2);
+  const checkedBody = await checkedDesktop.json();
+  assert.equal(checkedBody.revokedDeviceCount, 2);
+  assert.equal(checkedBody.signedOut, true);
+  assert.equal('token' in checkedBody, false, 'ห้ามคืน raw token ใน body');
+  assert.match(checkedDesktop.headers.get('set-cookie') || '', /Max-Age=0/);
   assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 401);
   assert.equal((await fetch(`${base}/api/state`, { headers: bearer(secondPhoneToken) })).status, 401);
-  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktop2 } })).status, 200);
+  // ผู้เรียก (desktop2) ก็ถูกออกจากระบบด้วย
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktop2 } })).status, 401);
   assert.equal((await login(base, 'phone-change-456')).status, 200);
   assert.equal((await login(base, 'phone-change-123')).status, 401);
 });
@@ -820,15 +830,64 @@ test('backup import จากมือถือ: ไฟล์ที่มีก�
   assert.equal(profilesOnly.status, 200);
   assert.equal(await persistedMode(), 'off');
 
-  // Direct loopback restores the settings block as before.
+  // Direct loopback restores the settings block, but the machine's real
+  // remote-access door mode is never taken from the backup file.
   const desktop = await post(base, '/api/backup/import', staleBackup, { cookie });
   assert.equal(desktop.status, 200);
-  assert.equal(await persistedMode(), 'tailscale-funnel');
+  assert.equal(await persistedMode(), 'off');
 
   const unc = await post(base, '/api/backup/import', {
     settings: { ...current, optionsPath: '\\\\server\\share\\options.json' },
   }, { cookie });
   assert.equal(unc.status, 400);
+});
+
+test('backup import ไม่รับโหมดจากไฟล์: CF-Connecting-IP ปลอมไม่ถูกเชื่อเมื่อเครื่องเปิด Funnel', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  await setRemoteMode(store, 'tailscale-funnel');
+  const settingsFile = path.join(store.root, 'settings.json');
+  const current = JSON.parse(await readFile(settingsFile, 'utf8'));
+
+  // ไฟล์สำรองพยายามตั้ง cloudflare-tunnel ขณะที่ประตูจริงคือ Funnel
+  const backup = {
+    settings: { ...current, remoteAccess: { ...current.remoteAccess, mode: 'cloudflare-tunnel' } },
+  };
+  const response = await post(base, '/api/backup/import', backup, { cookie });
+  assert.equal(response.status, 200);
+
+  // โหมดที่เขียนลงดิสก์ต้องยังเป็น Funnel (ไม่รับ cloudflare-tunnel จากไฟล์)
+  const persisted = JSON.parse(await readFile(settingsFile, 'utf8')).remoteAccess.mode as string;
+  assert.equal(persisted, 'tailscale-funnel');
+
+  // activeMode ที่ server อ่านได้จึงเป็น Funnel → CF-Connecting-IP ปลอมถูกเมิน
+  // (เชื่อเฉพาะ rightmost X-Forwarded-For) ไม่ใช่ถูกเชื่อเป็น client IP
+  const req = {
+    headers: { 'cf-connecting-ip': '203.0.113.66', 'x-forwarded-for': '198.51.100.10' },
+    socket: { remoteAddress: '127.0.0.1' },
+  } as never;
+  assert.equal(getClientKey(req, persisted as Settings['remoteAccess']['mode'], 3000), 'ip:198.51.100.10');
+  assert.notEqual(getClientKey(req, persisted as Settings['remoteAccess']['mode'], 3000), 'ip:203.0.113.66');
+});
+
+test('GET /api/state คืน dataDir เป็นข้อความแสดงผล ไม่ใช่ path จริง (B3)', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  // direct loopback → คืนข้อความแสดงผลเท่านั้น ไม่ใช่ store.root
+  const direct = await fetch(`${base}/api/state`, { headers: { cookie } });
+  assert.equal(direct.status, 200);
+  const directBody = await direct.json();
+  assert.equal(directBody.dataDir, '%USERPROFILE%\\.orca\\console-data');
+  assert.notEqual(directBody.dataDir, store.root);
+
+  // ผ่าน proxy → ละฟิลด์ dataDir
+  const proxied = await fetch(`${base}/api/state`, { headers: { ...proxyHeaders, cookie } });
+  assert.equal(proxied.status, 200);
+  const proxiedBody = await proxied.json();
+  assert.equal('dataDir' in proxiedBody, false);
 });
 
 test('logout allDevices จากมือถือไม่เพิกถอนอุปกรณ์ แต่ direct loopback เพิกถอนได้', async () => {
