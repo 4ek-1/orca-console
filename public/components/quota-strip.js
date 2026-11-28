@@ -21,7 +21,7 @@
   var STATUS = {
     ready: { label: 'พร้อม', cls: 'ok' },
     high: { label: 'สูง', cls: 'warn' },
-    reserve: { label: 'สำรองผู้ประสาน (ห้ามคนทำ)', cls: 'warn', unit: 'reserve' },
+    reserve: { label: 'สำรองผู้ประสาน', cls: 'warn', unit: 'reserve' },
     stop: { label: 'ถึงเกณฑ์หยุด (รอรีเซ็ต)', cls: 'danger', unit: 'stop' },
     unreadable: { label: 'อ่านไม่ได้', cls: 'danger', unit: 'stop' }
   };
@@ -83,10 +83,14 @@
       var title = unit.status === 'reserve'
         ? 'สำรองผู้ประสาน (คนทำ/คนตรวจห้ามใช้ · ผู้ประสานทำงานต่อได้)'
         : meta.label;
+      var note = unit.status === 'reserve'
+        ? '<div class="quota-note">คนทำ/คนตรวจห้ามใช้ · ผู้ประสานทำงานต่อได้</div>'
+        : '';
       return '<div class="quota-unit ' + esc(meta.unit || unit.status || '') + '">' +
         '<div class="unit-head"><span class="unit-name">' + esc(unitName(unit)) + '</span>' +
         '<span class="pill ' + esc(meta.cls) + '" title="' + esc(title) + '">' + esc(meta.label) + '</span></div>' +
         '<div class="windows">' + esc(windowsText(unit)) + '</div>' +
+        note +
         '</div>';
     }).join('') : '<span class="quota-empty">ยังไม่มีข้อมูลค่ายในโควตา</span>';
 

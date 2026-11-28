@@ -153,6 +153,7 @@
     setupMode: false,
     canManageRemoteAccess: false,
     remote: null,
+    remoteError: null,
     health: null,
     deptBots: {},
     deptRecords: [],
@@ -1380,6 +1381,7 @@
       if (response.status) App.remote = response.status;
       else if (response.remoteAccess) App.remote = null;
       if (!App.remote) await App.refreshRemote(null, true);
+      App.remoteError = null;
       App.ui.selectedMode = App.remote ? App.remote.mode : mode;
       if (App.remote) {
         App.state.settings.remoteAccess.mode = App.remote.mode;
@@ -1388,6 +1390,11 @@
       renderAll();
       App.toast('สลับโหมดการเข้าถึงระยะไกลแล้ว', 'ok');
     } catch (error) {
+      var status = error && error.data && error.data.status ? error.data.status : null;
+      if (status) App.remote = status;
+      App.remoteError = { mode: mode, message: error.message, status: status };
+      App.ui.selectedMode = mode;
+      renderAll();
       App.toast(error.message, 'danger');
     }
   };

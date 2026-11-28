@@ -116,6 +116,37 @@
     }).join('');
   }
 
+  function remoteFailureBox(app, status) {
+    var failure = app.remoteError;
+    if (!failure) return '';
+    if (failure.mode !== 'tailscale-funnel' && failure.mode !== 'tailscale-serve') return '';
+    var tailscale = (status && status.tailscale) || {};
+    // กรณี logged out มีกล่องขั้นตอนด้านล่างอยู่แล้ว
+    if (tailscale.loggedIn === false) return '';
+    var title = failure.mode === 'tailscale-funnel'
+      ? 'เปิด Tailscale Funnel ไม่สำเร็จ'
+      : 'เปิด Tailscale ส่วนตัว (Serve) ไม่สำเร็จ';
+    var steps = failure.mode === 'tailscale-funnel'
+      ? [
+        'เปิด Tailscale Admin Console แล้วไปที่ Access Controls (ACL): https://login.tailscale.com/admin/acls',
+        'อนุญาต Funnel ให้เครื่องนี้ใน nodeAttrs (เพิ่ม attr “funnel” ให้เครื่องหรือ tag ที่ใช้)',
+        'เปิด MagicDNS และ HTTPS Certificates ของ tailnet นี้',
+        'ตรวจว่าคอมหลักล็อกอิน Tailscale อยู่ จากนั้นกด “ตรวจสถานะ”',
+        'กลับมากด “บันทึกและสลับโหมด” อีกครั้ง'
+      ]
+      : [
+        'ตรวจว่าโปรแกรม Tailscale บนคอมหลักล็อกอินบัญชีของคุณอยู่',
+        'เปิด MagicDNS และ HTTPS Certificates ของ tailnet นี้',
+        'ตรวจสิทธิ์การเข้าถึง tailnet ของอุปกรณ์นี้ใน Tailscale Admin Console',
+        'กด “ตรวจสถานะ” แล้วกลับมาเลือกโหมดนี้ใหม่'
+      ];
+    return '<div class="steps" role="alert">' +
+      '<strong>' + esc(title) + '</strong>' +
+      '<p>' + esc(failure.message) + '</p>' +
+      '<ol>' + steps.map(function (step) { return '<li>' + esc(step) + '</li>'; }).join('') + '</ol>' +
+      '</div>';
+  }
+
   function remoteSection(app, status) {
     var canManage = app.canManage();
     var selected = app.ui.selectedMode ||
@@ -136,6 +167,7 @@
       (canManage ? '' : '<div class="readonly-note">เพื่อความปลอดภัย การสร้างรหัสจับคู่มือถือและการเปิด/ปิดช่องทางระยะไกลทำได้เฉพาะบนเครื่องคอมหลักเท่านั้น</div>') +
 
       '<div class="mode-list" role="radiogroup" aria-label="ช่องทางเข้าถึงระยะไกล">' + modeCards(app, status, selected) + '</div>' +
+      remoteFailureBox(app, status) +
 
       (canManage
         ? '<div class="form-actions">' +
@@ -319,7 +351,11 @@
           return;
         }
         if (button.hasAttribute('data-refresh-remote')) { app.refreshRemote(); return; }
-        if (button.hasAttribute('data-save-mode')) { app.applyRemoteMode(app.ui.selectedMode); return; }
+        if (button.hasAttribute('data-save-mode')) {
+          var checkedMode = root.querySelector('input[data-mode]:checked');
+          app.applyRemoteMode(checkedMode ? checkedMode.value : app.ui.selectedMode);
+          return;
+        }
         if (button.hasAttribute('data-open-pairing')) { app.openPairing(); return; }
         if (button.hasAttribute('data-refresh-devices')) { app.refreshDevices(); return; }
         if (button.hasAttribute('data-revoke-device')) { app.revokeDevice(button.getAttribute('data-revoke-device')); return; }

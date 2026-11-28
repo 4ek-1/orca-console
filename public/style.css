@@ -317,6 +317,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.6; cursor: not-a
 .quota-unit.reserve { border-color: rgba(251, 191, 36, 0.5); }
 .quota-unit.stop { border-color: rgba(248, 113, 113, 0.55); }
 .quota-unit.high { border-color: rgba(251, 191, 36, 0.35); }
+.quota-note { margin-top: 2px; color: var(--warn); font-size: 0.78rem; line-height: 1.35; }
 .quota-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .quota-head .spacer { margin-inline-start: auto; }
 .quota-empty { color: var(--muted); font-size: 0.88rem; }
