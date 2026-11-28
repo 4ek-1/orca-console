@@ -640,7 +640,6 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   const revokeDevices = body?.signOutAllDevices === true
     || body?.revokePairedDevices === true
     || body?.allDevices === true;
-  const callerIsPairedDevice = ctx.auth.method === 'device';
 
   // Owner decision (28 Nov): signing out all paired devices is a PC-only action,
   // exactly like POST /api/devices/revoke-all. A phone or proxied caller may
@@ -667,7 +666,12 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   let result;
   try {
     result = await ctx.store.changePassword(currentPassword, newPassword, {
-      keepSessionToken: ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined,
+      // เมื่อติ๊ก "ออกจากระบบทุกเครื่อง" ผู้เรียกก็ต้องถูกออกจากระบบด้วย — ไม่ส่ง
+      // keepSessionToken เพื่อให้ store ล้างทุกเซสชันรหัสผ่าน (รวมของผู้เรียก)
+      // และไม่สร้างเซสชันใหม่
+      keepSessionToken: revokeDevices
+        ? undefined
+        : (ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined),
       revokeDevices,
     });
   } finally {
@@ -694,22 +698,20 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
     return;
   }
   ctx.rateLimiter.recordSuccess(ctx.clientKey);
-  // The caller's own password session is kept by the store; the session
-  // cookie on this browser therefore stays valid without a new one.
-  if (callerIsPairedDevice && revokeDevices) {
-    // The checkbox revokes the caller's own per-device pass along with every
-    // other phone. The owner asked that the device making the change stays
-    // signed in (the design does not state it), so hand that browser a fresh
-    // password session instead of dropping it at the login screen.
-    const session = await ctx.store.createSession(false, 'web', 'เปลี่ยนรหัสผ่าน', ctx.now());
-    sendJson(
-      ctx.res,
-      200,
-      { ok: true, token: session.token, expiresAt: session.expiresAt, revokedDeviceCount: result.revokedDeviceCount },
-      { 'set-cookie': sessionCookie(session.token, SESSION_WEB_MS / 1000, ctx.https) },
-    );
+  // `signOutAllDevices` ออกจากระบบทุกเครื่อง รวมผู้เรียกด้วย: store ล้างอุปกรณ์
+  // ที่จับคู่ทั้งหมดและ (เพราะไม่ส่ง keepSessionToken) ล้างทุกเซสชันรหัสผ่าน
+  // แล้ว — ไม่สร้างเซสชันใหม่, ไม่คืน raw token ใน body, และล้าง cookie เพื่อให้
+  // UI พาผู้ใช้กลับหน้า login
+  if (revokeDevices) {
+    sendJson(ctx.res, 200, {
+      ok: true,
+      revokedDeviceCount: result.revokedDeviceCount,
+      signedOut: true,
+    }, { 'set-cookie': clearSessionCookie(ctx.https) });
     return;
   }
+  // เปลี่ยนรหัสผ่านโดยไม่ติ๊ก: store คงเซสชันรหัสผ่านของผู้เรียกไว้ (cookie เดิม
+  // ยังใช้ได้) และไม่คืน token ใน body
   sendJson(ctx.res, 200, { ok: true, revokedDeviceCount: result.revokedDeviceCount });
 }
 
@@ -746,7 +748,8 @@ async function handleState(ctx: ApiRouteContext): Promise<void> {
     remoteAccess,
     devices: ctx.store.listPairedDevices(ctx.auth.deviceId ?? undefined),
     canManageRemoteAccess: ctx.loopbackDirect,
-    ...(ctx.loopbackDirect ? { dataDir: ctx.store.root } : {}),
+    // ห้ามเปิดเผย path จริงของโฟลเดอร์ข้อมูล — ส่งเฉพาะข้อความแสดงผล (B3)
+    ...(ctx.loopbackDirect ? { dataDir: '%USERPROFILE%\\.orca\\console-data' } : {}),
   });
 }
 

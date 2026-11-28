@@ -214,6 +214,14 @@ function isV2ActiveProfile(raw: unknown): boolean {
  */
 const sessionMutationQueues = new Map<string, Promise<unknown>>();
 
+/**
+ * คิว mutation ของ settings.json ใช้ร่วมกันทั้งโปรเซสต่อ "โฟลเดอร์จริง" ของ DATA_DIR
+ * (เหมือน sessionMutationQueues) เพื่อให้ read-modify-write ของ settings — โดยเฉพาะ
+ * `remoteAccess.mode` — ไม่แย่งกัน: importBackup กับ saveSettings (สลับโหมดระยะไกล)
+ * ต้องอ่านค่าโหมด ณ ขณะเขียน ไม่ใช่ค่าที่อ่านไว้ก่อนแล้วถูกสลับแทรกกลางทาง
+ */
+const settingsMutationQueues = new Map<string, Promise<unknown>>();
+
 /** คีย์คิวจาก realpath ของ DATA_DIR ( junction/symlink alias และตัวพิมพ์ต่างกันต้องได้คีย์เดียว ) */
 async function canonicalRootKey(root: string): Promise<string> {
   const resolved = path.resolve(root);
@@ -404,11 +412,13 @@ export class Store {
   }
 
   async saveSettings(patch: Partial<Settings>): Promise<Settings> {
-    const current = await this.getSettings();
-    const next = this.composeSettings(current, patch);
-    this.assertSettingsPathsAllowed(next);
-    await this.writeSettingsAndSync(next);
-    return next;
+    return this.serializeSettingsMutation(async () => {
+      const current = await this.getSettings();
+      const next = this.composeSettings(current, patch);
+      this.assertSettingsPathsAllowed(next);
+      await this.writeSettingsAndSync(next);
+      return next;
+    });
   }
 
   /** Atomic setup: mutex ในโปรเซส + lockfile `wx` + ตรวจซ้ำใน critical section */
@@ -908,6 +918,23 @@ export class Store {
     return run;
   }
 
+  /**
+   * Serialize การอ่าน-แก้-เขียน settings.json ด้วยคิวร่วมต่อ DATA_DIR จริง
+   * เพื่อให้ `saveSettings` (เช่น สลับโหมดระยะไกล) กับ `importBackup` อ่านโหมด
+   * ณ ขณะเขียนเสมอ — ไม่มีทางที่ import จะเขียนโหมดเก่าที่อ่านไว้ก่อนทับโหมดใหม่
+   */
+  private async serializeSettingsMutation<T>(task: () => Promise<T>): Promise<T> {
+    const key = await canonicalRootKey(this.root);
+    const previous = settingsMutationQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(() => task(), () => task());
+    const tail = run.then(() => undefined, () => undefined);
+    settingsMutationQueues.set(key, tail);
+    void tail.then(() => {
+      if (settingsMutationQueues.get(key) === tail) settingsMutationQueues.delete(key);
+    });
+    return run;
+  }
+
   /** สร้างเซสชันรหัสผ่านสำรอง — เก็บเฉพาะ SHA-256(token) ลง sessions.json */
   async createSession(
     rememberMe: boolean,
@@ -1166,13 +1193,8 @@ export class Store {
     if (isObject(payload.settings)) {
       // backup ไม่เก็บ passwordHash/passwordSalt (exportBackup ตัดออก) และห้ามเขียนทับ credential
       // ของเครื่องนี้ไม่ว่ากรณีใด — ทิ้งฟิลด์ credential ที่ติดมากับไฟล์ แล้วเติมของเดิมกลับตอนเขียน
-      const current = await this.getSettings();
       const { passwordHash: _ignoredHash, passwordSalt: _ignoredSalt, ...importedSettings } = payload.settings;
       nextSettings = migrateSettings(importedSettings);
-      if (current.passwordHash && current.passwordSalt) {
-        nextSettings.passwordHash = current.passwordHash;
-        nextSettings.passwordSalt = current.passwordSalt;
-      }
       for (const candidate of [nextSettings.optionsPath, nextSettings.sundayThresholdsPath, nextSettings.sundayLatestReadingPath]) {
         if (candidate) validateAllowedReadPath(candidate, roots);
       }
@@ -1199,7 +1221,21 @@ export class Store {
 
     let restored = 0;
     if (nextSettings) {
-      await this.atomicWrite(this.file('settings.json'), JSON.stringify(nextSettings, null, 2));
+      const next = nextSettings;
+      // อ่านค่า credential + remoteAccess.mode ปัจจุบัน และเขียน settings.json ภายใน
+      // critical section เดียวกับ saveSettings (สลับโหมดระยะไกล) เพื่อให้โหมดที่เขียนเป็น
+      // ค่าจริง ณ ขณะเขียน ไม่ใช่ค่าที่อ่านไว้ตอนต้นแล้วถูกสลับแทรกกลางทาง (ไฟล์สำรองที่ตั้ง
+      // cloudflare-tunnel ขณะเครื่องเปิด Funnel จะไม่เปลี่ยนโหมด และโหมดที่สลับระหว่าง
+      // import จะไม่ถูกเขียนทับด้วยค่าเก่า)
+      await this.serializeSettingsMutation(async () => {
+        const current = await this.getSettings();
+        if (current.passwordHash && current.passwordSalt) {
+          next.passwordHash = current.passwordHash;
+          next.passwordSalt = current.passwordSalt;
+        }
+        next.remoteAccess.mode = current.remoteAccess.mode;
+        await this.atomicWrite(this.file('settings.json'), JSON.stringify(next, null, 2));
+      });
       // settings ใหม่อาจเปลี่ยน source/coordinator/provider ของ active profile ที่มีอยู่
       if (!activeProfile) await this.syncActiveProfileBestEffort({ refreshSources: true });
       restored += 1;

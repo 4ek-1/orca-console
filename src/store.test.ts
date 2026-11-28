@@ -817,6 +817,77 @@ test('backup ที่แนบ passwordHash/passwordSalt ต่างเคร�
   assert.equal(freshSettings.passwordSalt, undefined);
 });
 
+// Part B r2 Fix: importBackup ต้องไม่รับโหมดประตูระยะไกลจากไฟล์สำรอง — คงโหมดจริงของเครื่อง
+test('importBackup คง remoteAccess.mode จริงของเครื่อง ไม่รับโหมดจากไฟล์สำรอง', async () => {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('password-16chars');
+  await store.saveSettings({ remoteAccess: { ...(await store.getSettings()).remoteAccess, mode: 'tailscale-funnel' } });
+
+  const backup = {
+    schemaVersion: 2,
+    settings: { remoteAccess: { mode: 'cloudflare-tunnel' } },
+  };
+  await store.importBackup(backup);
+
+  const persisted = JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8'));
+  assert.equal(persisted.remoteAccess.mode, 'tailscale-funnel', 'ต้องคงโหมด Funnel จริง ไม่รับ cloudflare-tunnel จาก backup');
+  assert.equal((await store.getSettings()).remoteAccess.mode, 'tailscale-funnel');
+});
+
+// Regression: importBackup เดิมอ่านโหมดไว้ตอนต้นแล้วเขียนทีหลัง จึงอาจเขียนโหมดเก่าทับโหมด
+// ที่สลับระหว่างทาง — ต้อง serialize read+write ของ settings.json กับ saveSettings
+// (อ่านโหมด ณ ขณะเขียน ภายใน critical section เดียวกัน)
+test('importBackup ที่แข่งกับสลับโหมดต้อง serialize และไม่ทับโหมดใหม่', async () => {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('password-16chars');
+  const baseRemote = (await store.getSettings()).remoteAccess;
+  await store.saveSettings({ remoteAccess: { ...baseRemote, mode: 'tailscale-funnel' } });
+
+  const backup = { schemaVersion: 2, settings: { remoteAccess: { mode: 'cloudflare-tunnel' } } };
+
+  // นับการเรียก getSettings เพื่อยืนยันว่า saveSettings ถูกคิว ไม่แทรกกลาง import
+  let getSettingsCalls = 0;
+  const originalGetSettings = store.getSettings.bind(store);
+  store.getSettings = function () {
+    getSettingsCalls += 1;
+    return originalGetSettings();
+  };
+
+  // Gate การ commit (rename) settings.json ของ import เพื่อค้างไว้ก่อนเขียน
+  let releaseRename!: () => void;
+  const renameGate = new Promise<void>((resolve) => { releaseRename = resolve; });
+  let signalRename!: () => void;
+  const renameReached = new Promise<void>((resolve) => { signalRename = resolve; });
+  const originalRename = fsp.rename;
+  let gated = false;
+  (fsp as any).rename = async (from: any, to: any) => {
+    if (!gated && typeof to === 'string' && to.endsWith('settings.json')) {
+      gated = true;
+      signalRename();
+      await renameGate;
+    }
+    return originalRename(from, to);
+  };
+
+  try {
+    const importPromise = store.importBackup(backup);
+    await renameReached; // import อ่านโหมด (funnel) แล้ว ค้างก่อนเขียน settings.json
+
+    // สลับโหมดระหว่างที่ import ยังค้าง — ต้องถูกคิวต่อท้าย ไม่แทรกอ่าน/เขียนกลางทาง
+    const switchPromise = store.saveSettings({ remoteAccess: { ...baseRemote, mode: 'tailscale-serve' } });
+    assert.equal(getSettingsCalls, 1, 'saveSettings ต้องถูก serialize ต่อท้าย import ไม่แทรกอ่านกลาง');
+
+    releaseRename();
+    await Promise.all([importPromise, switchPromise]);
+  } finally {
+    store.getSettings = originalGetSettings;
+    (fsp as any).rename = originalRename;
+  }
+
+  const persisted = JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8'));
+  assert.equal(persisted.remoteAccess.mode, 'tailscale-serve', 'โหมดสุดท้ายต้องเป็นโหมดที่สลับ ไม่ใช่โหมดเก่าที่ import เขียนทับ');
+});
+
 // R2-#7: เปลี่ยน settings path แล้ว source provenance ของ active ต้องตาม settings ใหม่
 test('เปลี่ยน optionsPath แล้ว active-profile อัปเดต sources แต่คง metadata แผนก', async () => {
   const { dir, store } = await newStore();

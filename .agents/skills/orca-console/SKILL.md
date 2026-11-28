@@ -48,7 +48,10 @@ Smoke test แบบไม่แตะข้อมูลจริง: ตั้�
 - เก็บเฉพาะ hash: session/device token เป็น SHA-256, pairing code เก็บ hash ในหน่วยความจำ,
   ห้าม log/เขียน raw token หรือรหัสผ่าน
 - Backup export ห้ามมี `passwordHash`/`passwordSalt`/`sessions.json`/`devices.json`;
-  import ห้ามทับ credential ของเครื่อง
+  import ห้ามทับ credential และห้ามรับ `remoteAccess.mode` จากไฟล์สำรอง (คงโหมดจริงของเครื่อง,
+  serialize read+write กับ `saveSettings` ด้วยคิว `settings.json` ร่วมเดียวกันกัน race)
+- change-password ที่ติ๊ก `signOutAllDevices`: ออกจากระบบทุกเครื่องรวมผู้เรียก ไม่สร้างเซสชันใหม่
+  และไม่คืน raw token ใน JSON body (UI พากลับหน้า login)
 - อ่านไฟล์ภายนอกได้เฉพาะ `.json` ใต้ allowed roots ผ่าน `validateAllowedReadPath`
 - ห้าม commit secret, key, token, อีเมลจริง, IP จริง หรือ path ผู้ใช้จริง
 

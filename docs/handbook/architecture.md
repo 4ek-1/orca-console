@@ -118,7 +118,8 @@ Frontend ไม่มี build step: `npm run build` แปลงเฉพาะ
    → สร้าง `ApiRouteContext` (รวม `clientKey`, `isRemote`, `listenPort`, `delay`) → handler
 5. **`GET /api/state`** ประกอบข้อมูลหน้าจอ: settings ที่ตัด credential แล้ว, profiles, active profile,
    options (อ่านผ่าน path guard), departments (CLI + Sunday + config), warnings, quota, remote status,
-   devices, `canManageRemoteAccess`; `dataDir` ใส่ให้เฉพาะ direct loopback
+   devices, `canManageRemoteAccess`; `dataDir` ใส่ให้เฉพาะ direct loopback และเป็นข้อความแสดงผล
+   `%USERPROFILE%\.orca\console-data` (ไม่ใช่ path จริงของเครื่อง)
 6. **บันทึกโปรไฟล์** — `POST /api/profiles` → `validateProfileInput` (ตรวจค่าที่ส่งมาก่อน) → `migrateProfile`
    → `validateProfile` → กันชื่อซ้ำ → เขียน atomic ลง `profiles/` → ถ้าเป็นโปรไฟล์ที่ active อยู่
    จะเขียน `active-profile.json` ใหม่พร้อม `resolvedSlug` และ `effectiveStrategy`
