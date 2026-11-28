@@ -715,9 +715,26 @@ export class Store {
           acquired = true;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          const isContention = code === 'EEXIST' || code === 'ENOTEMPTY'
-            || ((code === 'EPERM' || code === 'EACCES') && Boolean(await fsp.stat(guardDir).catch(() => null)));
-          if (!isContention) throw error;
+          if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+            const existsNow = Boolean(await fsp.stat(guardDir).catch(() => null));
+            if (!existsNow) {
+              // บน Windows NTFS, guardDir อาจถูกเจ้าของเดิมปล่อยไประหว่าง rename() กับ stat()
+              // ลอง rename ซ้ำอีกครั้งก่อนถือว่าเป็น permission error จริง
+              try {
+                await fsp.rename(stagingDir, guardDir);
+                acquired = true;
+                continue;
+              } catch (retryError) {
+                const retryCode = (retryError as NodeJS.ErrnoException).code;
+                const retryContention = retryCode === 'EEXIST' || retryCode === 'ENOTEMPTY'
+                  || ((retryCode === 'EPERM' || retryCode === 'EACCES' || retryCode === 'EBUSY')
+                    && Boolean(await fsp.stat(guardDir).catch(() => null)));
+                if (!retryContention) throw retryError;
+              }
+            }
+          } else if (code !== 'EEXIST' && code !== 'ENOTEMPTY') {
+            throw error;
+          }
           const reaped = await this.tryReapStaleGuardDir(guardDir, lockPath);
           if (reaped) continue;
           if (Date.now() >= deadline) throw new SettingsLockTimeoutError();

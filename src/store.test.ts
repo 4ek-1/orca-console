@@ -1931,29 +1931,77 @@ test('Blocker 3: settings.lock recovers from a killed owner while respecting a l
   });
 
   const storeModulePath = path.resolve('dist/store.js');
-  const srvContenderScript = [
-    'const fs = require("fs"), path = require("path");',
-    'const { Store } = require(process.argv[1]);',
-    'const dir = process.argv[2];',
-    '(async () => {',
-    '  const s = new Store(dir);',
-    '  const release = await s.acquireServerOwnership();',
-    '  if (!release) { process.stdout.write("LOST\\n"); return; }',
-    '  const lockPath = path.join(dir, "server.lock");',
-    '  const before = fs.readFileSync(lockPath, "utf8");',
-    '  await new Promise((r) => setTimeout(r, 200));',
-    '  const after = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, "utf8") : "MISSING";',
-    '  await release();',
-    '  process.stdout.write(before === after ? "WON_INTACT\\n" : "STOLEN\\n");',
-    '})().catch((e) => { console.error(e); process.exit(1); });',
-  ].join('\n');
+  const runSynchronizedServerLockContention = async (
+    targetDir: string,
+    count: number,
+    strategy: 'auto' | 'directory',
+  ): Promise<string[]> => {
+    const barrierDir = await tempDir();
+    const script = [
+      'const fs = require("fs"), path = require("path");',
+      'const { Store } = require(process.argv[1]);',
+      'const dir = process.argv[2];',
+      'const barrier = process.argv[3];',
+      'const idx = process.argv[4];',
+      'const strategy = process.argv[5];',
+      'async function waitForFile(p, ms) {',
+      '  const end = Date.now() + ms;',
+      '  while (!fs.existsSync(p)) {',
+      '    if (Date.now() >= end) throw new Error("timeout waiting for " + path.basename(p));',
+      '    await new Promise((r) => setTimeout(r, 10));',
+      '  }',
+      '}',
+      '(async () => {',
+      '  fs.writeFileSync(path.join(barrier, "ready-" + idx), "1");',
+      '  await waitForFile(path.join(barrier, "go"), 5000);',
+      '  const s = new Store(dir, { lockGuardStrategy: strategy });',
+      '  const release = await s.acquireServerOwnership();',
+      '  if (!release) {',
+      '    fs.writeFileSync(path.join(barrier, "done-" + idx), "1");',
+      '    process.stdout.write("LOST\\n");',
+      '    return;',
+      '  }',
+      '  const lockPath = path.join(dir, "server.lock");',
+      '  const before = fs.readFileSync(lockPath, "utf8");',
+      '  fs.writeFileSync(path.join(barrier, "acquired-" + idx), "1");',
+      '  await waitForFile(path.join(barrier, "release"), 5000);',
+      '  const after = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, "utf8") : "MISSING";',
+      '  await release();',
+      '  process.stdout.write(before === after ? "WON_INTACT\\n" : "STOLEN\\n");',
+      '})().catch((e) => { console.error(e); process.exit(1); });',
+    ].join('\n');
 
-  const srvOutcomes = await Promise.all(
-    Array.from({ length: 6 }, () =>
-      execFileAsync(process.execPath, ['-e', srvContenderScript, storeModulePath, srvContendDir])
+    const children = Array.from({ length: count }, (_, idx) =>
+      execFileAsync(process.execPath, ['-e', script, storeModulePath, targetDir, barrierDir, String(idx), strategy])
         .then((o) => o.stdout.trim()),
-    ),
-  );
+    );
+
+    const waitForCount = async (prefix: string[], expected: number, label: string) => {
+      const end = Date.now() + 5_000;
+      while (true) {
+        const names = await fsp.readdir(barrierDir);
+        const matched = names.filter((n) => prefix.some((p) => n.startsWith(p))).length;
+        if (matched >= expected) return;
+        if (Date.now() >= end) throw new Error(`Timed out waiting for ${label} (${matched}/${expected})`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    try {
+      await waitForCount(['ready-'], count, 'all contenders ready');
+      await writeFile(path.join(barrierDir, 'go'), '1', 'utf8');
+      await waitForCount(['acquired-', 'done-'], count, 'all contenders settled');
+      await writeFile(path.join(barrierDir, 'release'), '1', 'utf8');
+    } catch (err) {
+      await writeFile(path.join(barrierDir, 'go'), '1', 'utf8').catch(() => undefined);
+      await writeFile(path.join(barrierDir, 'release'), '1', 'utf8').catch(() => undefined);
+      await Promise.allSettled(children);
+      throw err;
+    }
+    return Promise.all(children);
+  };
+
+  const srvOutcomes = await runSynchronizedServerLockContention(srvContendDir, 6, 'auto');
   assert.equal(srvOutcomes.filter((o) => o === 'WON_INTACT').length, 1, `expected exactly 1 intact winner, got ${JSON.stringify(srvOutcomes)}`);
   assert.equal(srvOutcomes.filter((o) => o === 'LOST').length, 5, `expected exactly 5 losers, got ${JSON.stringify(srvOutcomes)}`);
   assert.equal(srvOutcomes.includes('STOLEN'), false, 'no contender may steal a newly acquired server.lock');
@@ -2001,6 +2049,20 @@ test('Blocker 3: settings.lock recovers from a killed owner while respecting a l
 });
 
 test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner and prevents concurrent reapers from removing a fresh guard', async () => {
+  const waitBounded = async <T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   // Exercise BOTH server.lock and settings.lock through the forced fallback directory guard on Windows CI
   for (const lockName of ['server.lock', 'settings.lock'] as const) {
     // (1) Slow live holder whose guard directory is backdated 60s (far past UNREADABLE_LOCK_STALE_MS)
@@ -2028,7 +2090,7 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
       recordedOwnerAfter = await readFile(ownerPath, 'utf8');
     });
 
-    await holderEntered;
+    await waitBounded(holderEntered, `${lockName} slow live holder entry`);
     await assert.rejects(
       contender.withLockGuardForTest(lockName, async () => 'stolen'),
       (err: any) => err && err.name === 'SettingsLockTimeoutError',
@@ -2084,7 +2146,7 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     const reaperAAndOwnerC = new Store(raceDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 2_000 });
 
     const reaperBPromise = reaperB.withLockGuardForTest(lockName, async () => 'reaper-b-stole-it');
-    await reaperBPaused;
+    await waitBounded(reaperBPaused, `${lockName} dead-owner Reaper B pause`);
 
     // Reaper A recovers dead-guard-1 and Fresh Owner C acquires and holds guardDir
     let ownerCReady!: () => void;
@@ -2102,7 +2164,7 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
       assert.deepEqual(entries, ['owner.json'], `no stray reap claim file may remain inside Fresh Owner C ${lockName}.guard`);
     });
 
-    await ownerCHolding;
+    await waitBounded(ownerCHolding, `${lockName} Fresh Owner C acquire`);
     // Now let paused Reaper B run its reap attempt while Fresh Owner C still holds guardDir
     resumeReaperB();
     await assert.rejects(
@@ -2116,7 +2178,7 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     assert.equal(fs.existsSync(raceGuardDir), false);
 
     // (2b) Process exit before owner.json publication (aged legacy empty guardDir) recovers cleanly
-    //      without rejecting its own claim via mtime change, AND concurrent reaper still leaves a fresh owner intact
+    //      for ordinary acquisition, AND non-empty unreadable legacy guardDir exercises reaping on ALL platforms (POSIX + Windows)
     const emptyDir = await tempDir();
     const emptyGuardDir = path.join(emptyDir, `${lockName}.guard`);
     await fsp.mkdir(emptyGuardDir, { recursive: true });
@@ -2155,10 +2217,15 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
       assert.ok((await e2eStore.getSettings()).passwordHash, 'settings.lock must recover aged empty settings.lock.guard');
     }
 
-    // Concurrent reaper race on aged empty guardDir: paused Reaper B must NOT remove Fresh Owner C's guard
+    // Concurrent reaper race on NON-empty legacy guard with unreadable owner.json:
+    // non-empty destination guarantees rename() fails on POSIX (ENOTEMPTY/EEXIST) as well as Windows (EPERM),
+    // so every platform MUST exercise tryReapStaleGuardDir + external claim, and paused Reaper B must NOT remove Fresh Owner C's guard
     const emptyRaceDir = await tempDir();
     const emptyRaceGuard = path.join(emptyRaceDir, `${lockName}.guard`);
+    const emptyRaceOwnerPath = path.join(emptyRaceGuard, 'owner.json');
     await fsp.mkdir(emptyRaceGuard, { recursive: true });
+    await writeFile(emptyRaceOwnerPath, '{corrupt-unreadable-owner', 'utf8');
+    await fsp.utimes(emptyRaceOwnerPath, agedDate, agedDate);
     await fsp.utimes(emptyRaceGuard, agedDate, agedDate);
 
     let emptyReaperBPausedResolve!: () => void;
@@ -2180,8 +2247,8 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     });
     const emptyOwnerC = new Store(emptyRaceDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 2_000 });
 
-    const emptyReaperBPromise = emptyReaperB.withLockGuardForTest(lockName, async () => 'stole-fresh-after-empty');
-    await emptyReaperBPaused;
+    const emptyReaperBPromise = emptyReaperB.withLockGuardForTest(lockName, async () => 'stole-fresh-after-uninit');
+    await waitBounded(emptyReaperBPaused, `${lockName} unreadable-legacy Reaper B pause`);
 
     let emptyOwnerCReady!: () => void;
     const emptyOwnerCHolding = new Promise<void>((resolve) => { emptyOwnerCReady = resolve; });
@@ -2189,18 +2256,18 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     const emptyOwnerCGate = new Promise<void>((resolve) => { releaseEmptyOwnerC = resolve; });
     let emptyFreshOwner = '';
     const emptyOwnerCPromise = emptyOwnerC.withLockGuardForTest(lockName, async () => {
-      emptyFreshOwner = await readFile(path.join(emptyRaceGuard, 'owner.json'), 'utf8');
+      emptyFreshOwner = await readFile(emptyRaceOwnerPath, 'utf8');
       emptyOwnerCReady();
       await emptyOwnerCGate;
-      assert.equal(await readFile(path.join(emptyRaceGuard, 'owner.json'), 'utf8'), emptyFreshOwner);
+      assert.equal(await readFile(emptyRaceOwnerPath, 'utf8'), emptyFreshOwner);
     });
 
-    await emptyOwnerCHolding;
+    await waitBounded(emptyOwnerCHolding, `${lockName} Fresh Owner C acquire after unreadable legacy guard`);
     resumeEmptyReaperB();
     await assert.rejects(
       emptyReaperBPromise,
       (err: any) => err && err.name === 'SettingsLockTimeoutError',
-      `paused empty-guard reaper must not remove Fresh Owner C's ${lockName}.guard`,
+      `paused unreadable-legacy reaper must not remove Fresh Owner C's ${lockName}.guard`,
     );
     releaseEmptyOwnerC();
     await emptyOwnerCPromise;
@@ -2208,11 +2275,12 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     assert.deepEqual(
       raceLeftovers.filter((name) => name.includes('.guard')),
       [],
-      `no stray external claim/init files may remain after empty-guard race on ${lockName}`,
+      `no stray external claim/init files may remain after unreadable-legacy race on ${lockName}`,
     );
   }
 
   // (3) Multi-process simultaneous stale-lock contention using the forced fallback directory guard
+  //     Uses a synchronized start/release barrier so all 5 contenders compete simultaneously while server.lock is held
   const storeModulePath = path.resolve('dist/store.js');
   const dirSrv = await tempDir();
   const doomedSrv = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -2227,29 +2295,67 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     doomedSrv.kill('SIGKILL');
   });
 
+  const dirBarrier = await tempDir();
   const dirSrvScript = [
     'const fs = require("fs"), path = require("path");',
     'const { Store } = require(process.argv[1]);',
     'const dir = process.argv[2];',
+    'const barrier = process.argv[3];',
+    'const idx = process.argv[4];',
+    'async function waitForFile(p, ms) {',
+    '  const end = Date.now() + ms;',
+    '  while (!fs.existsSync(p)) {',
+    '    if (Date.now() >= end) throw new Error("timeout waiting for " + path.basename(p));',
+    '    await new Promise((r) => setTimeout(r, 10));',
+    '  }',
+    '}',
     '(async () => {',
+    '  fs.writeFileSync(path.join(barrier, "ready-" + idx), "1");',
+    '  await waitForFile(path.join(barrier, "go"), 5000);',
     '  const s = new Store(dir, { lockGuardStrategy: "directory" });',
     '  const release = await s.acquireServerOwnership();',
-    '  if (!release) { process.stdout.write("LOST\\n"); return; }',
+    '  if (!release) {',
+    '    fs.writeFileSync(path.join(barrier, "done-" + idx), "1");',
+    '    process.stdout.write("LOST\\n");',
+    '    return;',
+    '  }',
     '  const lockPath = path.join(dir, "server.lock");',
     '  const before = fs.readFileSync(lockPath, "utf8");',
-    '  await new Promise((r) => setTimeout(r, 150));',
+    '  fs.writeFileSync(path.join(barrier, "acquired-" + idx), "1");',
+    '  await waitForFile(path.join(barrier, "release"), 5000);',
     '  const after = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, "utf8") : "MISSING";',
     '  await release();',
     '  process.stdout.write(before === after ? "WON_INTACT\\n" : "STOLEN\\n");',
     '})().catch((e) => { console.error(e); process.exit(1); });',
   ].join('\n');
 
-  const dirSrvOutcomes = await Promise.all(
-    Array.from({ length: 5 }, () =>
-      execFileAsync(process.execPath, ['-e', dirSrvScript, storeModulePath, dirSrv])
-        .then((o) => o.stdout.trim()),
-    ),
+  const dirSrvChildren = Array.from({ length: 5 }, (_, idx) =>
+    execFileAsync(process.execPath, ['-e', dirSrvScript, storeModulePath, dirSrv, dirBarrier, String(idx)])
+      .then((o) => o.stdout.trim()),
   );
+  const waitBarrierCount = async (prefixes: string[], expected: number, label: string) => {
+    const end = Date.now() + 5_000;
+    while (true) {
+      const names = await fsp.readdir(dirBarrier);
+      const count = names.filter((n) => prefixes.some((p) => n.startsWith(p))).length;
+      if (count >= expected) return;
+      if (Date.now() >= end) throw new Error(`Timed out waiting for ${label} (${count}/${expected})`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  let dirSrvOutcomes: string[];
+  try {
+    await waitBarrierCount(['ready-'], 5, 'directory server.lock contenders ready');
+    await writeFile(path.join(dirBarrier, 'go'), '1', 'utf8');
+    await waitBarrierCount(['acquired-', 'done-'], 5, 'directory server.lock contenders settled');
+    await writeFile(path.join(dirBarrier, 'release'), '1', 'utf8');
+    dirSrvOutcomes = await Promise.all(dirSrvChildren);
+  } catch (err) {
+    await writeFile(path.join(dirBarrier, 'go'), '1', 'utf8').catch(() => undefined);
+    await writeFile(path.join(dirBarrier, 'release'), '1', 'utf8').catch(() => undefined);
+    await Promise.allSettled(dirSrvChildren);
+    throw err;
+  }
   assert.equal(dirSrvOutcomes.filter((o) => o === 'WON_INTACT').length, 1, `directory guard server.lock expected 1 winner, got ${JSON.stringify(dirSrvOutcomes)}`);
   assert.equal(dirSrvOutcomes.filter((o) => o === 'LOST').length, 4);
   assert.equal(fs.existsSync(path.join(dirSrv, 'server.lock')), false);
