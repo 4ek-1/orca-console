@@ -853,6 +853,12 @@ test('การสลับโหมดถูกจัดคิว ทับซ�
   const settings = settingsFor(dir);
   let active = 0;
   let maxActive = 0;
+  const state = { funnel: false, serve: false };
+  const funnelJson = JSON.stringify({
+    AllowFunnel: { 'node.tailnet.ts.net:443': true },
+    Web: { 'node.tailnet.ts.net:443': { Handlers: {} } },
+  });
+  const serveJson = JSON.stringify({ Web: { 'node.tailnet.ts.net:443': { Handlers: {} } } });
   const { runner } = mockRunner(async (file, args) => {
     active += 1;
     maxActive = Math.max(maxActive, active);
@@ -863,8 +869,26 @@ test('การสลับโหมดถูกจัดคิว ทับซ�
     if (key === 'tailscale status --json') {
       return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
     }
-    if (key.endsWith(' status --json')) return ok('{}');
-    if (key.endsWith(' reset') || args.includes('--bg')) return ok();
+    if (key === 'tailscale funnel status --json') return ok(state.funnel ? funnelJson : '{}');
+    if (key === 'tailscale serve status --json') return ok(state.serve ? serveJson : '{}');
+    if (key === 'tailscale funnel reset') {
+      state.funnel = false;
+      return ok();
+    }
+    if (key === 'tailscale serve reset') {
+      state.serve = false;
+      return ok();
+    }
+    if (args[0] === 'funnel' && args.includes('--bg')) {
+      state.funnel = true;
+      state.serve = false;
+      return ok();
+    }
+    if (args[0] === 'serve' && args.includes('--bg')) {
+      state.serve = true;
+      state.funnel = false;
+      return ok();
+    }
     if (key === 'cloudflared --version') return fail('ไม่ติดตั้ง');
     return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
   });
@@ -936,6 +960,142 @@ test('Off ต้องล้มเหลวและไม่รายงาน�
   assert.equal(result.status.options.find((option) => option.mode === 'tailscale-funnel')?.active, true);
   assert.equal(result.status.options.find((option) => option.mode === 'off')?.active, false);
   assert.equal(result.updatedRemoteAccess.mode, 'tailscale-funnel', 'ต้องรายงานโหมดที่ยังเปิดจริง');
+});
+
+test('Off ต้องไม่รายงานสำเร็จเมื่อตรวจสอบสถานะหลัง reset ล้มเหลว', async () => {
+  const dir = await tempDir();
+  const funnelJson = JSON.stringify({
+    AllowFunnel: { 'node.tailnet.ts.net:443': true },
+    TCP: { '443': { HTTPS: true } },
+    Web: { 'node.tailnet.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } },
+  });
+  let resetDone = false;
+  const { runner } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') return ok('{}');
+    if (key === 'tailscale funnel status --json') {
+      // ก่อน reset เห็น Funnel จริง หลัง reset คำสั่งตรวจสถานะล้มเหลว
+      return resetDone ? fail('ตรวจสถานะ Funnel ไม่สำเร็จ') : ok(funnelJson);
+    }
+    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') {
+      resetDone = true;
+      return ok();
+    }
+    if (key === 'cloudflared --version') return fail('ไม่ติดตั้ง');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+
+  const result = await applyRemoteAccessMode('off', settingsFor(dir), runner);
+  assert.equal(result.ok, false, 'ตรวจสถานะไม่สำเร็จต้องไม่ถูกตีความว่าปิดประตูแล้ว');
+  assert.match(result.error ?? '', /ปิดประตูเดิมไม่ครบถ้วน/);
+  assert.match(result.error ?? '', /ตรวจสอบสถานะประตูไม่ได้/);
+  assert.equal(
+    result.updatedRemoteAccess.mode,
+    'tailscale-funnel',
+    'ยืนยันการปิดไม่ได้ ต้องไม่บันทึกว่าปิด (off) — คงประตูที่เคยเห็นเปิดไว้',
+  );
+  assert.equal(result.status.tailscale.funnelState, 'unknown', 'ต้องเก็บผลการตรวจที่ไม่รู้สถานะไว้');
+  assert.deepEqual(result.status.unverifiedDoors, ['tailscale-funnel']);
+  assert.equal(result.status.options.find((option) => option.mode === 'off')?.active, false, 'Off ต้องไม่ active เมื่อยืนยันการปิดไม่ได้');
+  assert.equal(result.status.activeUrl, null);
+  assert.match(result.status.mismatch ?? '', /ตรวจสอบสถานะประตูไม่ได้/);
+});
+
+test('ต้องไม่เปิดประตูใหม่เมื่อตรวจสอบการปิดประตูเดิมไม่ได้', async () => {
+  const dir = await tempDir();
+  const funnelJson = JSON.stringify({
+    AllowFunnel: { 'node.tailnet.ts.net:443': true },
+    Web: { 'node.tailnet.ts.net:443': { Handlers: {} } },
+  });
+  let resetDone = false;
+  const { runner, calls } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') return ok('{}');
+    if (key === 'tailscale funnel status --json') {
+      return resetDone ? fail('ตรวจสถานะ Funnel ไม่สำเร็จ') : ok(funnelJson);
+    }
+    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') {
+      resetDone = true;
+      return ok();
+    }
+    if (args.includes('--bg')) return ok();
+    if (key === 'cloudflared --version') return fail('ไม่ติดตั้ง');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+
+  const result = await applyRemoteAccessMode('tailscale-serve', settings, runner);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /ปิดประตูเดิมไม่ครบถ้วน/);
+  assert.equal(result.updatedRemoteAccess.mode, 'tailscale-funnel', 'ไม่มีการพิสูจน์ว่าประตูปิด จึงไม่เปลี่ยนโหมดที่บันทึก');
+  assert.ok(
+    !calls.some((call) => call.file === 'tailscale' && call.args[0] === 'serve' && call.args.includes('--bg')),
+    'ห้ามเปิด Serve ก่อนยืนยันว่าปิดประตูเดิมแล้ว',
+  );
+});
+
+test('ต้องไม่เปิด Serve ทับเมื่อ Funnel เดิมยังเปิดอยู่หลัง reset', async () => {
+  const dir = await tempDir();
+  const funnelJson = JSON.stringify({
+    AllowFunnel: { 'node.tailnet.ts.net:443': true },
+    Web: { 'node.tailnet.ts.net:443': { Handlers: {} } },
+  });
+  const { runner, calls } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') return ok('{}');
+    if (key === 'tailscale funnel status --json') return ok(funnelJson);
+    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') return ok();
+    if (args.includes('--bg')) return ok();
+    if (key === 'cloudflared --version') return fail('ไม่ติดตั้ง');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+
+  const result = await applyRemoteAccessMode('tailscale-serve', settings, runner);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /ยังตรวจพบประตูเปิดอยู่/);
+  assert.equal(result.updatedRemoteAccess.mode, 'tailscale-funnel', 'ต้องรายงานประตูที่ยังเปิดจริง');
+  assert.equal(result.status.tailscale.funnelEnabled, true);
+  assert.equal(result.status.options.find((option) => option.mode === 'off')?.active, false);
+  assert.ok(
+    !calls.some((call) => call.file === 'tailscale' && call.args[0] === 'serve' && call.args.includes('--bg')),
+    'ห้ามเปิดประตูใหม่ก่อนปิดประตูเดิมสำเร็จ',
+  );
+});
+
+test('สถานะที่อ่านไม่ได้ต้องไม่ถูกตีความว่าประตูปิด', async () => {
+  const dir = await tempDir();
+  const { runner } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') return ok('{}');
+    if (key === 'tailscale funnel status --json') return ok('ไม่ใช่ JSON');
+    if (key === 'cloudflared --version') return fail('ไม่ติดตั้ง');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+
+  const status = await getRemoteAccessStatus(settingsFor(dir), runner);
+  assert.equal(status.tailscale.funnelState, 'unknown');
+  assert.equal(status.tailscale.funnelEnabled, false);
+  assert.equal(status.activeUrl, null);
+  assert.deepEqual(status.unverifiedDoors, ['tailscale-funnel']);
+  assert.equal(status.options.find((option) => option.mode === 'off')?.active, false);
+  assert.match(status.mismatch ?? '', /ตรวจสอบสถานะประตูไม่ได้/);
 });
 
 test('ACL ล้มเหลวใช้ลิงก์เปิดสิทธิ์จาก stderr ของ Tailscale และมีลิงก์สำรอง', async () => {
@@ -1186,6 +1346,42 @@ test('หยุด cloudflared ไม่สำเร็จต้องไม่�
   assert.ok(!calls.some((call) => call.args[0] === 'funnel' && call.args.includes('--bg')), 'ห้ามเปิดประตูใหม่');
 });
 
+test('หยุด cloudflared โดยไม่มีสัญญาณยืนยันการจบโปรเซสต้องไม่ถือว่าปิดแล้ว', async () => {
+  const dir = await tempDir();
+  const settings = settingsFor(dir, {
+    remoteAccess: remoteAccess({
+      cloudflareTunnel: { configured: true, hostname: 'console.example.com', tunnelName: 'home-tunnel', accessConfigured: true },
+    }),
+  });
+  const { runner, calls } = mockRunner((file, args, options) => {
+    if (file === 'tailscale') {
+      if (args.join(' ') === 'version') return ok('1.104.7');
+      if (args.join(' ') === 'status --json') return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+      if (args.join(' ') === 'serve status --json' || args.join(' ') === 'funnel status --json') return ok('{}');
+      return ok();
+    }
+    if (file === 'cloudflared' && args.join(' ') === '--version') return ok('cloudflared version 2026.1.0');
+    if (file === 'cloudflared' && args.join(' ') === 'tunnel run home-tunnel') {
+      assert.equal(options?.background, true);
+      // ไม่มี waitExit: ตัวรันยืนยันการจบโปรเซสไม่ได้
+      return { stdout: '', stderr: 'INF Registered tunnel connection connIndex=0', pid: 999_997, ready: true, stop: () => undefined };
+    }
+    return fail(`ไม่คาดคิดคำสั่ง: ${file} ${args.join(' ')}`);
+  });
+
+  const opened = await applyRemoteAccessMode('cloudflare-tunnel', settings, runner);
+  assert.equal(opened.ok, true);
+
+  const settingsWithTunnel: Settings = { ...settings, remoteAccess: opened.updatedRemoteAccess };
+  const switched = await applyRemoteAccessMode('tailscale-funnel', settingsWithTunnel, runner);
+  assert.equal(switched.ok, false);
+  assert.match(switched.error ?? '', /ปิดประตูเดิมไม่ครบถ้วน/);
+  assert.match(switched.error ?? '', /ยืนยันการหยุด cloudflared ไม่ได้/);
+  assert.equal(switched.updatedRemoteAccess.mode, 'cloudflare-tunnel', 'ยังไม่มีหลักฐานว่าประตูปิด');
+  assert.equal(switched.status.cloudflare.running, true);
+  assert.ok(!calls.some((call) => call.args[0] === 'funnel' && call.args.includes('--bg')), 'ห้ามเปิดประตูใหม่');
+});
+
 // ------------------------------------------------------- background runner
 
 test('defaultCliRunner ปฏิเสธคำสั่งพื้นหลังที่จบการทำงานทันที', async () => {
@@ -1250,6 +1446,43 @@ test('defaultCliRunner คืน ready=true หลังเห็นสัญญ
   });
   assert.equal(started.ready, true);
   assert.match(started.stderr, /Registered tunnel connection/);
+  const exited = started.waitExit!();
+  started.stop!();
+  await exited;
+});
+
+test('defaultCliRunner สแกนสัญญาณพร้อมต่อเนื่องแม้เอาต์พุตยาวเกินเพดาน diagnostics', async () => {
+  const script =
+    "process.stdout.write('x'.repeat(5000));" +
+    "setTimeout(() => console.log('INF Registered tunnel connection connIndex=0 event=0 protocol=quic'), 120);" +
+    ' setTimeout(() => {}, 5000)';
+  const started = await defaultCliRunner(process.execPath, ['-e', script], {
+    background: true,
+    readyPattern: CLOUDFLARE_READY_PATTERN,
+    startupTimeoutMs: 4000,
+    timeoutMs: 4000,
+  });
+  assert.equal(started.ready, true, 'บรรทัดพร้อมที่มาหลังเอาต์พุต 5,000 ตัวอักษรต้องถูกตรวจพบ');
+  assert.ok(started.stdout.length <= 4_000, 'diagnostics ต้องถูกจำกัดความยาว');
+  assert.match(started.stdout, /Registered tunnel connection/);
+  const exited = started.waitExit!();
+  started.stop!();
+  await exited;
+});
+
+test('defaultCliRunner ตรวจสัญญาณพร้อมที่ถูกแบ่งมาสอง chunk ได้', async () => {
+  const script =
+    "process.stdout.write('y'.repeat(5000));" +
+    "setTimeout(() => process.stdout.write('INF Registered tunnel con'), 120);" +
+    "setTimeout(() => process.stdout.write('nection connIndex=0 event=0'), 220);" +
+    ' setTimeout(() => {}, 5000)';
+  const started = await defaultCliRunner(process.execPath, ['-e', script], {
+    background: true,
+    readyPattern: CLOUDFLARE_READY_PATTERN,
+    startupTimeoutMs: 4000,
+    timeoutMs: 4000,
+  });
+  assert.equal(started.ready, true, 'บรรทัดพร้อมที่ถูกแบ่งระหว่าง chunk ต้องยังตรวจพบ');
   const exited = started.waitExit!();
   started.stop!();
   await exited;

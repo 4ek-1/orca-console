@@ -55,7 +55,19 @@ export const CLI_TIMEOUT_MS = 10_000;
 /** A background door must survive this long before it counts as started. */
 export const BACKGROUND_STARTUP_GRACE_MS = 500;
 const CLI_MAX_BUFFER = 4 * 1024 * 1024;
+/**
+ * Diagnostics returned to the caller stay small. Readiness scanning is *not*
+ * bounded by this: every chunk is checked and only the matching window is
+ * trimmed (see `BACKGROUND_MATCH_OVERLAP`), so a verbose startup can never hide
+ * a late readiness line.
+ */
 const BACKGROUND_OUTPUT_CAPTURE_LIMIT = 4_000;
+const BACKGROUND_STDERR_CAPTURE_LIMIT = 2_000;
+/**
+ * Characters kept between chunks so a readiness line split across two writes
+ * still matches. Independent of the diagnostics caps above.
+ */
+const BACKGROUND_MATCH_OVERLAP = 2_048;
 
 /** `RegExp.test` with `g`/`y` flags keeps state; always start from index 0. */
 function matchesPattern(pattern: RegExp, text: string): boolean {
@@ -67,26 +79,37 @@ export const defaultCliRunner: CliRunner = (file, args, options = {}) =>
   new Promise<CliRunResult>((resolve, reject) => {
     if (options.background) {
       const child = execFile(file, args, { windowsHide: true, encoding: 'utf8' });
+      const readyPattern = options.readyPattern;
       let stdoutText = '';
       let stderrText = '';
-      let combinedText = '';
-      const appendForReadiness = (text: string): void => {
-        if (combinedText.length >= BACKGROUND_OUTPUT_CAPTURE_LIMIT) return;
-        combinedText += text;
-        if (!settled && readyPattern && matchesPattern(readyPattern, combinedText)) settleReady();
+      // Rolling window used only for readiness matching. It is trimmed to the
+      // overlap size, never dropped, so every incoming chunk is scanned for the
+      // whole startup window even after the diagnostics caps are full.
+      let matchWindow = '';
+      let settled = false;
+      const scanForReadiness = (text: string): void => {
+        if (settled || !readyPattern) return;
+        const window = matchWindow + text;
+        if (matchesPattern(readyPattern, window)) {
+          settleReady();
+          return;
+        }
+        matchWindow = window.slice(-BACKGROUND_MATCH_OVERLAP);
+      };
+      const keepTail = (current: string, text: string, limit: number): string => {
+        const next = current + text;
+        return next.length > limit ? next.slice(next.length - limit) : next;
       };
       const captureStdout = (chunk: unknown): void => {
         const text = String(chunk);
-        if (stdoutText.length < BACKGROUND_OUTPUT_CAPTURE_LIMIT) stdoutText += text;
-        appendForReadiness(text);
+        stdoutText = keepTail(stdoutText, text, BACKGROUND_OUTPUT_CAPTURE_LIMIT);
+        scanForReadiness(text);
       };
       const captureStderr = (chunk: unknown): void => {
         const text = String(chunk);
-        if (stderrText.length < 2000) stderrText += text;
-        appendForReadiness(text);
+        stderrText = keepTail(stderrText, text, BACKGROUND_STDERR_CAPTURE_LIMIT);
+        scanForReadiness(text);
       };
-      child.stdout?.on('data', captureStdout);
-      child.stderr?.on('data', captureStderr);
 
       let exited = false;
       const exitWaiters: Array<() => void> = [];
@@ -97,14 +120,12 @@ export const defaultCliRunner: CliRunner = (file, args, options = {}) =>
       const waitExit = (): Promise<void> =>
         exited ? Promise.resolve() : new Promise<void>((done) => exitWaiters.push(done));
 
-      const readyPattern = options.readyPattern;
       const graceMs = Math.min(
         options.startupGraceMs ?? BACKGROUND_STARTUP_GRACE_MS,
         options.timeoutMs ?? CLI_TIMEOUT_MS,
       );
       const readyDeadlineMs = Math.max(graceMs, options.startupTimeoutMs ?? options.timeoutMs ?? CLI_TIMEOUT_MS);
 
-      let settled = false;
       const cleanup = (): void => {
         clearTimeout(timer);
         child.stdout?.removeListener('data', captureStdout);
@@ -154,6 +175,8 @@ export const defaultCliRunner: CliRunner = (file, args, options = {}) =>
           { exitCode: code },
         );
       };
+      child.stdout?.on('data', captureStdout);
+      child.stderr?.on('data', captureStderr);
       child.on('error', onError);
       child.on('exit', onExit);
       return;
