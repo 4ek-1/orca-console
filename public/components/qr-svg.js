@@ -3,6 +3,12 @@
  * Copyright (c) Project Nayuki.
  * https://www.nayuki.io/page/qr-code-generator-library
  *
+ * Provenance note:
+ * public/components/qr-svg.js is an adapted minimal subset (byte mode, EC level M,
+ * versions 1-10) derived from Project Nayuki's QR Code generator library. It was
+ * first introduced into this repository in commit 89a7a08 without a recorded
+ * upstream commit SHA or release version tag.
+ *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights

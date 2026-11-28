@@ -39,10 +39,13 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-test('B2 includes the full Nayuki MIT notice in QR source and installer resources', async () => {
+test('B2 includes the full Nayuki MIT notice and provenance in QR source and installer resources', async () => {
   const notice = (await readFile('THIRD_PARTY_NOTICES.txt', 'utf8')).trim();
   const mitBody = (await readFile('LICENSE', 'utf8')).split(/\r?\n\r?\n/).slice(2).join('\n\n').trim();
   assert.match(notice, /Copyright \(c\) Project Nayuki\./);
+  assert.match(notice, /adapted minimal subset/i);
+  assert.match(notice, /89a7a08/);
+  assert.match(notice, /without a recorded\s+upstream commit SHA or release version tag/i);
   assert.ok(notice.replaceAll('\r\n', '\n').endsWith(mitBody.replaceAll('\r\n', '\n')));
   const source = await readFile('public/components/qr-svg.js', 'utf8');
   const header = source.match(/^\/\*\r?\n([\s\S]*?)\r?\n \*\//)?.[1] ?? '';
