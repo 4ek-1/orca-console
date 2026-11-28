@@ -26,7 +26,7 @@ npm install
 npm start                 # web: build + node dist/server.js (127.0.0.1:3000, env PORT/DATA_DIR)
 npm run reset-password    # รีเซ็ตรหัสผ่านบนคอมหลักแบบออฟไลน์ (ต้องปิดเซิร์ฟเวอร์ก่อน; exit 6 ถ้ารันอยู่; ล้าง sessions/pending pairing, คงมือถือที่จับคู่)
 npm run build && npm run tauri:dev   # desktop dev (ต้องมี Rust + VS Build Tools + tauri-cli v2)
-npm test                  # build + node --test 4 ไฟล์ (198 เทสต์)
+npm test                  # build + node --test 4 ไฟล์ (199 เทสต์)
 cd src-tauri && cargo test           # 32 เทสต์
 npm run tauri:build:unsigned   # local installer, no signing key
 npm run tauri:build            # signed release, needs TAURI_SIGNING_PRIVATE_KEY

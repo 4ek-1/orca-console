@@ -2167,3 +2167,10 @@ test('Blocker 2 routes: DELETE /api/pairing/pending and POST /api/pairing/redeem
     (fs as any).unlinkSync = origUnlinkSync;
   }
 });
+
+test('narrow-screen CSS lets the department card header wrap instead of squeezing the title', () => {
+  const css = fs.readFileSync(path.resolve('public/style.css'), 'utf8');
+  const media = css.slice(css.indexOf('@media (max-width: 700px)'));
+  assert.match(media, /\.dept-head\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(media, /\.dept-head \.dept-main\s*\{[^}]*flex:\s*1 1 100%/);
+});
