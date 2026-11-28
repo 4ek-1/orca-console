@@ -65,12 +65,8 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 2. **ฟังเฉพาะ `127.0.0.1` ทุกโหมด:** ไม่ว่าผู้ใช้เลือก `Tailscale Funnel`, `Tailscale Serve`, `Cloudflare Tunnel`, หรือ `Off` ตัวเซิร์ฟเวอร์ Node ยังคงฟังเฉพาะ `127.0.0.1:<port>` เสมอ ไม่มี HTTP เปล่าออกวง LAN และไม่ต้องเปิด Windows Firewall พอร์ต 3000
 3. **รันเบื้องหลัง (Background & Tray):** เมื่อกดปุ่มกากบาท (`X`) ปิดหน้าต่าง โปรแกรมจะ **ซ่อนหน้าต่างลง System Tray** เพื่อให้ Backend ยังทำงานต่อสำหรับมือถือและบอท จะปิดโปรแกรมจริงเมื่อเลือก **"ออกจากโปรแกรม"** จากเมนู Tray เท่านั้น
 4. **เปิดเองตอนเปิดเครื่อง (Autostart):** ใช้ `tauri-plugin-autostart` (`HKCU\...\Run`) พร้อม argument `--minimized` เพื่อเปิดทำงานเงียบๆ ที่ System Tray
-5. **ใช้ Node.js บนเครื่องพร้อมแจ้งเตือน:** Tauri ตรวจและเรียก `node.exe` 22+ ตัวเดียวกันจาก Program Files ที่ Windows ระบุ.
-   รุ่นติดตั้งโหลด backend จาก `server/` ใน resource bundle. Dev โหลดจาก checkout ตอน compile.
-   ถ้าขาด Node หรือไฟล์ bundle ให้แจ้งวิธีแก้ด้วย Dialog ภาษาไทยแล้วปิดโปรแกรม.
+5. **ใช้ Node.js บนเครื่องพร้อมแจ้งเตือนชัดเจน:** Tauri เรียก `node.exe` ที่ติดตั้งบนเครื่อง (ขั้นต่ำ **Node.js 22 LTS** ขึ้นไป) หากไม่พบหรือเวอร์ชันต่ำกว่าเกณฑ์ ต้องแสดง **หน้าต่างแจ้งเตือนภาษาไทยพร้อมลิงก์ `https://nodejs.org/`** และ **ห้ามปิดเงียบ**
 6. **รุ่นหน้าเว็บเดิมยังใช้ได้:** รัน `npm start` (`node dist/server.js`) ได้ตามปกติโดยไม่ต้องเปิด Tauri (ค่าเริ่มต้นฟัง `127.0.0.1:3000` เช่นเดียวกัน)
-7. **Desktop IPC:** ให้เฉพาะ WebView `main` บน HTTP loopback origin ที่พอร์ต backend จริง.
-   UI ขออ่าน/ตั้ง autostart, เปิดโฟลเดอร์ข้อมูล และขอให้ Rust ตรวจอัปเดตและแสดง Dialog ยืนยันก่อนติดตั้งได้.
 
 ---
 
@@ -101,14 +97,13 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
   - `POST /api/pairing/create` & `DELETE /api/pairing/pending` — สร้าง/ยกเลิก QR และรหัสจับคู่มือถือได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
   - `POST /api/remote-access/mode` — เปิด/ปิด/สลับ Funnel, Serve, Cloudflare Tunnel, Off ได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
   - `POST /api/devices/revoke-all` — เพิกถอนทุกอุปกรณ์พร้อมกันได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
-  - `DELETE /api/devices/:id` — คอมหลักเพิกถอนได้ทุกเครื่อง. ผู้เรียกระยะไกลต้องใช้ pass ของเครื่องที่กำลังเพิกถอน.
   - `POST /api/change-password` **เฉพาะเมื่อส่งตัวเลือก `signOutAllDevices: true`** (รวม alias `revokePairedDevices` / `allDevices`) — เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดพร้อมเปลี่ยนรหัสทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy; การเปลี่ยนรหัสผ่านโดยไม่ติ๊กตัวเลือกนี้ยังทำได้จากมือถือ)
   - `POST /api/settings` **เฉพาะฟิลด์ที่คุมประตูเครือข่าย โปรแกรมเดสก์ท็อป และเส้นทางไฟล์ซันเดย์:**
     - ห้ามส่ง/แก้ไข `remoteAccess`, **`server`** (รวม `server.port`, `server.bindHost`), หรือ **`desktop`** (รวม `desktop.autoStart`, `desktop.minimizeToTray`, `desktop.autoCheckUpdates`) จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (นอกจากนี้คำสั่งเปิดประตู Funnel/Serve ต้องใช้ **พอร์ตที่เซิร์ฟเวอร์ฟังอยู่จริง `listenPort`** เสมอ ไม่ดึง `settings.server.port` ไปชี้บริการอื่นบนเครื่อง)
-    - เส้นทางซันเดย์ทั้งสาม (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) แก้ได้เฉพาะคอมหลัก.
-      ตัดออกจาก patch ระยะไกลก่อนเขียน และตัดออกจาก state, ผลบันทึก settings และ export ระยะไกล รวมถึง `sources` ใน active-profile.
+    - **เส้นทางไฟล์แหล่งข้อมูลซันเดย์ (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`)** แก้ไขได้ **เฉพาะเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น** — หากคำขอจากมือถือหรือผ่าน proxy พยายามเปลี่ยนค่าฟิลด์ใดในสามตัวนี้ให้ตอบ **`403 Forbidden`** โดยไม่แก้ `settings.json` (แต่หากส่งค่าเดิมเท่าเดิมกลับมา เช่น ตอนฟอร์มมือถือบันทึกฟิลด์อื่นอย่าง `coordinatorProvider` ยังยอมรับและตอบ `200` ได้ตามปกติ)
   - `POST /api/backup/import` **เมื่อไฟล์สำรองมีส่วน `settings`** — ทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
-- **ทุก `/api/*` อื่นทั้งหมด** (`/api/state`, `/api/profiles*`, `/api/active`, `/api/warnings`, `/api/settings` เฉพาะฟิลด์ที่ไม่ใช่ PC-only, `/api/departments*`, `/api/quota`, `/api/autopick/preview`, `/api/devices`, `/api/remote-access`, `/api/backup/*`, `/api/change-password`, `/api/logout`) ต้องยืนยันตัวตนด้วย Cookie `orca_session` หรือ `Authorization: Bearer <token>` ที่ตรงกับ `sessions.json` หรือ `devices.json` มิฉะนั้นตอบ **`401 Unauthorized`** ทันที
+  - `POST /api/auth/pc-policy` — เปิด/ปิดตัวเลือก **"ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก"** (`settings.auth.requirePasswordOnPc`) ทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy หรือมือถือ); เช่นเดียวกัน `POST /api/settings` ที่ส่งฟิลด์ `auth` จากมือถือหรือผ่าน proxy ต้องตอบ **`403 Forbidden`** ทันที
+- **ทุก `/api/*` อื่นทั้งหมด** (`/api/state`, `/api/profiles*`, `/api/active`, `/api/warnings`, `/api/settings` เฉพาะฟิลด์ที่ไม่ใช่ PC-only, `/api/departments*`, `/api/quota`, `/api/autopick/preview`, `/api/devices`, `/api/remote-access`, `/api/backup/*`, `/api/change-password`, `/api/logout`) ต้องยืนยันตัวตนด้วย Cookie `orca_session` หรือ `Authorization: Bearer <token>` ที่ตรงกับ `sessions.json` หรือ `devices.json` มิฉะนั้นตอบ **`401 Unauthorized`** ทันที *(ข้อยกเว้นเดียว: เมื่อเจ้าของปิดตัวเลือก `settings.auth.requirePasswordOnPc === false` บนเครื่องคอมหลัก คำขอที่ผ่าน Gate 0–3 และ `isLoopbackDirect === true` ครบทุกข้อจะได้รับสิทธิ์ `authMethod: 'loopback-bypass'` โดยอัตโนมัติ — แต่คำขอจากภายนอก/proxy ทุกชนิดยังคงต้องยืนยันตัวตนเสมอตามข้อ 7)*
 
 ### 3. ระบบจับคู่มือถือสไตล์ Orca (Orca-style Phone Pairing)
 1. **สร้างรหัสจับคู่ (PC Loopback-only):**
@@ -116,7 +111,6 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    - สร้างรหัสสุ่มความเอนโทรปีสูง: `crypto.randomBytes(15)` (120-bit) เข้ารหัสเป็น **Crockford Base32 24 ตัวอักษร** จัดกลุ่ม `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (ตัดตัวอักษรสับสน `I, L, O, U` ออก, ตอนกรอกไม่สนตัวพิมพ์เล็ก/ใหญ่หรือขีด `-`)
    - เก็บในหน่วยความจำเฉพาะ **`SHA-256(normalizedCode)`** + `expiresAt = now + 10 นาที (600,000 ms)` (สร้างใหม่จะยกเลิกรหัสค้างเก่าทันที ไม่เขียนรหัสจับคู่ลงดิสก์)
    - UI บนคอมสร้าง **SVG QR Code ในเครื่อง** (`public/components/qr-svg.js` — **ไม่ส่งข้อมูลออก, ไม่ใช้ CDN**) เข้ารหัสเป็น `https://<active-remote-url>/#pair=<code>` และแสดง **รหัสคัดลอกได้** + ตัวนับถอยหลัง 10 นาที
-   - คงประกาศ MIT ของ Project Nayuki ไว้ในซอร์สและ `THIRD_PARTY_NOTICES.txt` ในชุดติดตั้ง.
    - *เหตุผลที่ใช้ URL Fragment (`#pair=...`):* ส่วนหลัง `#` ไม่ถูกส่งไปยัง proxy logs หรือ `Referer` header และเบราว์เซอร์ลบ fragment ออกจากแถบ URL ทันทีด้วย `history.replaceState` หลังอ่านค่า
 2. **แลกรหัสจับคู่บนมือถือ (`POST /api/pairing/redeem` — ไม่ใช้ GET เพื่อกัน link preview bot):**
    - มือถือสแกน QR (หน้าเว็บอ่าน `#pair=<code>` ขึ้นมาเติมให้พร้อมชื่อเครื่องเริ่มต้นที่แก้ได้) หรือวางรหัสเอง แล้วกดปุ่ม **"ยืนยันจับคู่อุปกรณ์นี้"** → ส่ง `POST /api/pairing/redeem { code, deviceName }`
@@ -128,9 +122,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 3. **การจัดการและการเพิกถอนสิทธิ์ (Device Management & Revocation):**
    - ทุกครั้งที่มือถือใช้ per-device pass ระบบอัปเดต `lastUsedAt` (throttle ไม่เกิน 1 ครั้งต่อ 5 นาที เพื่อลดการเขียนดิสก์)
    - หน้าตั้งค่าแสดงรายการอุปกรณ์ที่จับคู่ (ชื่อ, เวลาใช้งานล่าสุด) พร้อมปุ่ม **"เพิกถอนสิทธิ์"** ทีละเครื่อง (`DELETE /api/devices/:id`) ซึ่งลบ hash ออกจาก `devices.json` แบบ atomic ทันที → คำขอถัดไปจากอุปกรณ์นั้นได้ **`401 Unauthorized`** ทันที
-   - `POST /api/logout` ปกติเพิกถอน pass บน server และล้าง cookie. อายุ pass ฝั่ง server เป็นงานหลัง 2.0.0.
-   - Session รหัสผ่านอายุ 7 วัน / จำ 30 วัน. การออก session ตรวจ hash/salt ที่ผู้เรียกเพิ่งยืนยันในคิว settings
-     เดียวกับการเปลี่ยนรหัสผ่านและการเพิกถอน session. ผลยืนยันรหัสเดิมที่มาถึงหลังเปลี่ยนรหัสออก session ไม่ได้.
+   - ระบบรหัสผ่านเดิม (คำตัดสินข้อ 8, อายุ 7 วัน / จำ 30 วันใน `sessions.json`) คงอยู่ครบถ้วนเป็นทางสำรอง
 
 ### 4. การตัดสินว่าคำขอมาจากเครื่องคอมหลักจริง (`isLoopbackDirect`), กฎ Host/Origin/Content-Type (กัน Cross-Origin & DNS Rebinding) และ Cookie Policy
 
@@ -138,7 +130,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 1. **นิยามพื้นฐาน:**
    - `isLoopbackAddress(addr)` = `addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'`
-   - `PROXY_HEADERS` = `['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'forwarded', 'tailscale-user-login', 'tailscale-funnel-request', 'cf-connecting-ip', 'cf-ray', 'cf-access-jwt-assertion']`
+   - `PROXY_HEADERS` = `['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'forwarded', 'tailscale-user-login', 'cf-connecting-ip', 'cf-ray', 'cf-access-jwt-assertion']`
    - `hasProxyHeaders(req)` = ตรวจพบ header ใดๆ ใน `PROXY_HEADERS` (`req.headers[name] !== undefined`)
    - **รายการ `Host` ที่อนุญาตสำหรับเครื่องคอมหลัก (`allowedLoopbackHosts(listenPort)`):** โดย `listenPort` คือพอร์ต TCP จริงที่เซิร์ฟเวอร์ bind อยู่ (`server.address().port` ไม่ hardcode `3000`):
      - กรณี `listenPort !== 80` (กรณีปกติ เช่น `3000` หรือพอร์ตทดสอบ): **อนุญาตเฉพาะ 3 ค่านี้เท่านั้น** (เทียบแบบ lowercase หลัง trim):
@@ -149,12 +141,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
      - **ปฏิเสธทุกค่าอื่นทั้งหมด** (เช่น `attacker.example:3000`, `127.0.0.1.nip.io:3000`, `sub.localhost:3000`, พอร์ตไม่ตรง, หรือไม่มี `:3000` เมื่อฟังที่พอร์ต `3000`)
    - **`expectedRequestOrigin(req, listenPort)`:**
      - คำขอตรง (ไม่มี proxy header): `new URL('http://' + normalizedHost).origin` (เมื่อ `normalizedHost` อยู่ใน `allowedLoopbackHosts(listenPort)`)
-     - คำขอผ่าน loopback proxy ที่ผ่าน Gate 0 ใช้ HTTPS origin ของ hostname ที่ตั้งค่าไว้.
-       Gate 0 ตรวจ `X-Forwarded-Proto: https` ค่าเดียวและ host ตามชนิด proxy. Tailscale ใช้ `X-Forwarded-Host`
-       ของชื่อ `.ts.net` ที่กำหนดและ `Host` เดียวกันหรือ host loopback ที่พอร์ตจริง. Serve ปฏิเสธ Funnel marker.
-       Cloudflare ต้องส่ง `Host` ของโดเมนที่กำหนด, `Cf-Access-Jwt-Assertion` และ `X-Forwarded-Host` ที่ตรงกันหากมี.
-       ผู้ดูแลต้องเปิด Protect with Access ใน `cloudflared` เพื่อยืนยัน JWT ของ audience และ issuer ที่กำหนด และบังคับ HTTPS ที่ edge.
-       [Cloudflare origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)
+     - คำขอผ่าน trusted loopback proxy (`isLoopbackAddress && hasProxyHeaders`): `scheme = isRequestHttps(req) ? 'https' : 'http'`, `externalHost = firstHeaderValue(req.headers['x-forwarded-host']) || normalizedHost` → `new URL(scheme + '://' + externalHost).origin`
    - **เงื่อนไขครบ 5 ข้อของ `isLoopbackDirect(req, listenPort) === true` (ต้องผ่านครบทุกข้อ):**
      1. `isLoopbackAddress(req.socket.remoteAddress) === true`
      2. `hasProxyHeaders(req) === false`
@@ -171,8 +158,6 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    1. **Gate 0 — Host & Anti-DNS-Rebinding (ทุกคำขอ ทั้ง static `/` และ `/api/*`):**
       - `Host` หาย / ว่าง / รูปแบบผิด (มีช่องว่าง, `@`, `/`, `\`, `?`, `#`, control char หรือหลายค่าไม่ตรงกัน) → **`400 Bad Request`**
       - `isLoopbackAddress(remoteAddress) && !hasProxyHeaders(req) && !isAllowedLoopbackHost(req.headers.host, listenPort)` → **`403 Forbidden`** ทันที (**หยุดทั้ง static และทุก `/api/*` รวมถึง `/api/auth-state`, `/api/health`, `/api/setup`, `/api/login`, `/api/pairing/create`**)
-      - Loopback ที่มี proxy header และยังยืนยัน proxy ไม่ได้ หรือ mode เป็น `off` → `403` สำหรับ static และ API.
-        การสลับเป็น Off ยังต้องปิด ingress ใน adapter.
    2. **Static Shell (`!pathname.startsWith('/api/')`):** เฉพาะ `GET`/`HEAD` (อื่น `404`) — ไม่บังคับ `Sec-Fetch-Site` กับการเปิดหน้าแรก `GET /` เพื่อให้มือถือเปิดลิงก์ QR จากกล้อง/แอปภายนอกได้
    3. **Gate 1 — Cross-Origin / CSRF Gate (ทุก `/api/*` ทั้ง `GET` และ mutating):**
       - ถ้ามี `Origin` และไม่ตรง `expectedRequestOrigin(req, listenPort)` (รวม `Origin: null`) → **`403 Forbidden`** ทันที
@@ -203,7 +188,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 | แอป Android native ผ่าน Funnel/Serve/Cloudflare (`Bearer`) | Loopback (proxy) | มี | `pc-home.tailnet.ts.net` | *(ไม่มี)* | *(ไม่มี)* | `application/json` | **`false`** | **ผ่าน Gate 0–3** → ปฏิเสธ PC-only routes ด้วย **`403`**, route ปกติผ่านด้วย Bearer token |
 
 5. **HTTPS Detection & Cookie Policy:**
-   - `isRequestHttps(req)` ใช้ TLS ของ socket หรือผลตรวจ trusted HTTPS proxy จาก Gate 0.
+   - `isRequestHttps(req)` = `Boolean(req.socket.encrypted) || (isLoopbackAddress(req.socket.remoteAddress) && firstProto(req.headers['x-forwarded-proto']) === 'https')` — **ห้ามเชื่อ `X-Forwarded-Proto` หาก TCP socket ไม่ใช่ loopback**
    - Cookie `orca_session` ตั้ง **`HttpOnly; SameSite=Strict; Path=/`** เสมอ และเพิ่ม **`Secure`** ทุกครั้งที่ `isRequestHttps(req) === true`
 
 ### 5. Rate Limiting, Progressive Delay, Temporary Lockout & Anti-DoS (สำหรับ Public Funnel)
@@ -211,7 +196,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 1. **การเชื่อ Header ที่อยู่ต้นทางตามโหมดการเข้าถึง (Trusted Client-Address Headers Per Access Mode — กันปลอม Header หลบ Lockout):**
    ห้ามเชื่อ `CF-Connecting-IP` นอกโหมด `cloudflare-tunnel` และห้ามใช้ค่า **ตัวแรก** ของ `X-Forwarded-For` เพราะ Tailscale ส่งต่อ header จากไคลเอนต์ตรงๆ ทำให้ผู้โจมตีปลอม `CF-Connecting-IP` หรือเติมค่าต้นทางใน `X-Forwarded-For` เพื่อเปลี่ยนคีย์ทุกครั้งได้
-   - **การเลือกแหล่ง IP:** ใช้โหมดที่ผ่านการตรวจ proxy ใน Gate 0. Settings ที่อ่านไม่ได้ทำให้ Gate 0 ปฏิเสธ proxy.
+   - **การอ่านโหมดปัจจุบัน (`activeMode`):** อ่าน `settings.remoteAccess.mode` แบบ **fail-closed** (หาก `settings.json` อ่านไม่ได้หรือเสียหายให้ถือเป็น `'off'`)
    - **การตรวจและจัดรูปแบบ IP (`normalizeClientIp(raw)`):** trim + lowercase → ถ้าขึ้นต้น `::ffff:` ตัด prefix ให้เหลือ IPv4 มาตรฐาน → ตรวจด้วย `net.isIP(candidate) !== 0` (หากไม่ผ่านคืน `null`)
    - **กฎอ่าน `X-Forwarded-For` (`rightmostXffIp`):** รวมค่า header `x-forwarded-for` (กรณีมีหลายบรรทัด Node รวมด้วย `,`) → แยกด้วย `,` แล้วตรวจ **เฉพาะ token สุดท้าย (ขวาสุด) ตัวเดียวเท่านั้น** ซึ่งเป็น hop ที่ local proxy (`tailscaled` / `cloudflared`) ต่อท้ายให้ — **ห้ามใช้ token แรก และห้ามไล่ย้อนไปทางซ้ายหาก token ขวาสุดไม่ใช่ IP ที่ถูกต้อง** (ถ้าขวาสุดว่างหรือผิดรูปแบบให้คืน `null` → ตกลงคีย์สำรอง `"proxy-unknown"` เพื่อไม่ให้ผู้โจมตีเลือกคีย์เองได้)
 
@@ -223,7 +208,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    | `tailscale-funnel` | Loopback (`tailscaled`) | `true` | **ไม่เชื่อ / เมินเฉย** *(ผู้โจมตีปลอมผ่าน Funnel ได้)* | **เชื่อเฉพาะค่าขวาสุด (Last Entry)** *(ห้ามใช้ค่าแรก, ห้ามไล่ซ้าย)* | `"ip:" + lastXffIp` (ถ้าไม่มี/ผิดรูป → `"proxy-unknown"`) | `true` |
    | `tailscale-serve` | Loopback (`tailscaled`) | `true` | **ไม่เชื่อ / เมินเฉย** | **เชื่อเฉพาะค่าขวาสุด (Last Entry)** | `"ip:" + lastXffIp` (ถ้าไม่มี/ผิดรูป → `"proxy-unknown"`) | `true` |
    | `cloudflare-tunnel` | Loopback (`cloudflared`) | `true` | **เชื่อถือ** *(Cloudflare Edge เขียนทับให้; ต้องเป็น single IP ที่ผ่าน `net.isIP`)* | **สำรองเฉพาะค่าขวาสุดเมื่อไม่มี/ผิดรูปใน `CF-Connecting-IP`** *(เมินเฉยทันทีเมื่อ `CF-Connecting-IP` ถูกต้อง)* | `"ip:" + cfIp` → มิฉะนั้น `"ip:" + lastXffIp` → มิฉะนั้น `"proxy-unknown"` | `true` |
-   | `off` หรือ proxy ที่ยืนยันไม่ได้ | Loopback | `true` | เมินเฉย | เมินเฉย | ปฏิเสธที่ Gate 0 ด้วย `403` | – |
+   | `off` *(ปิดประตู / เฉพาะ PC)* | Loopback | `true` *(proxy header แปลกปลอมขณะปิดประตู)* | **ไม่เชื่อ / เมินเฉย** | **ไม่เชื่อ / เมินเฉย** | `"untrusted-proxy:" + normalizedSocketIp` *(คีย์เดียวตายตัว ปลอม header เปลี่ยนคีย์ไม่ได้)* | `true` |
    | ทุกโหมด *(ป้องกันเชิงลึก / LAN)* | Non-loopback | `true` หรือ `false` | **ไม่เชื่อ / เมินเฉย** | **ไม่เชื่อ / เมินเฉย** | `"ip:" + normalizedSocketIp` | `true` |
 
 2. **กฎ Rate Limit + หน่วงเวลา + ล็อกชั่วคราวรายคีย์ (ตรงตามคำตัดสินเจ้าของ 28 พ.ย.):**
@@ -250,11 +235,65 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    - ใช้ `crypto.scrypt` แบบ **async** พร้อม concurrency semaphore สูงสุด **2 งานพร้อมกัน** แชร์ร่วมระหว่าง `/api/login`, `/api/setup`, และ `/api/change-password` (เกินตอบ **`429`** ทันที)
 
 ### 6. Fail-closed Settings, Path Guard (ห้าม UNC) และ Public Repo Hygiene
-- **Fail-closed:** หากไฟล์ `settings.json` มีอยู่แล้วแต่เปิดอ่านไม่ได้หรือ JSON เสียหาย ห้ามถอยกลับเป็น `needsSetup: true` และห้ามเขียนทับไฟล์เดิม → คืน `settingsError: true` และตอบ **`503`** ที่ `/api/setup`, `/api/login`, `/api/pairing/redeem` พร้อมคำแนะนำกู้คืนจาก `backups/` บนคอมหลัก
-- **Allowed Read Roots และ PC-only paths:** ทุก source path ต้องผ่าน `validateAllowedReadPath` (ปฏิเสธ null byte, UNC,
-  device path, ไฟล์ที่ไม่ใช่ `.json` และ symlink escape จาก allowed roots). คอมหลักเท่านั้นที่เขียน path ผ่าน settings ได้.
-  คำขอระยะไกลตัด path ออกจาก patch เสมอ. Static files ต้องอยู่ใต้ `public/` หลัง `realpathSync`.
+- **Fail-closed:** หากไฟล์ `settings.json` มีอยู่แล้วแต่เปิดอ่านไม่ได้หรือ JSON เสียหาย ห้ามถอยกลับเป็น `needsSetup: true`, ห้ามอนุญาต `loopback-bypass` (แม้เคยตั้ง `requirePasswordOnPc: false`), และห้ามเขียนทับไฟล์เดิม → คืน `settingsError: true` และตอบ **`503`** ที่ `/api/setup`, `/api/login`, `/api/pairing/redeem` พร้อมคำแนะนำกู้คืนจาก `backups/` บนคอมหลัก
+- **Allowed Read Roots (ห้าม UNC / Device Path / Symlink Escape) & PC-Only Path Editing:** ทุก path ไฟล์ JSON ภายนอก (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) ต้องผ่าน `validateAllowedReadPath(p, allowedRoots)` (ปฏิเสธ `\0`, UNC `\\...`/`//...`, device path `\\?\...`/`\\.\...`, ไฟล์ที่ไม่ใช่ `.json`, และตรวจ `fs.realpathSync` ให้อยู่ใน `%USERPROFILE%\.orca\` หรือ `<DATA_DIR>` หรือ `ORCA_CONSOLE_ALLOWED_READ_ROOTS` เท่านั้น) และการเปลี่ยนค่า path ทั้งสามผ่าน `POST /api/settings` ทำได้เฉพาะบนเครื่องคอมหลัก (`isLoopbackDirect === true`, อื่นได้ `403`); static file server ของ `public/` ใช้ `realpathSync` ตรวจขอบเขตเช่นเดียวกัน
 - **Public Repo & Minisign Signing:** มี `LICENSE` (MIT), `.gitignore` กัน `.env`, `.env.*`, `.npmrc`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `keystore.properties`, `data/`, `src-tauri/target/`; เก็บ private signing keys นอก repo ที่ `%USERPROFILE%\.orca\secrets\orca-console\`; ห้ามมี path เครื่องจริง, IP จริง, หรืออีเมลส่วนตัวในโค้ดและเอกสาร
+
+### 7. ตัวเลือกการถามรหัสผ่านบนเครื่องคอมหลัก (`settings.auth.requirePasswordOnPc` — คำตัดสิน 28 พ.ย.)
+
+เจ้าของยอมรับความเสี่ยงจากมัลแวร์หรือความผิดพลาดบนเครื่องคอมของตัวเอง แต่กังวลการถูกเจาะจากภายนอก ดังนั้นจึงเพิ่มตัวเลือกบนเครื่องคอมหลัก **"ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก" (`settings.auth.requirePasswordOnPc`)** ภายใต้ขอบเขตความปลอดภัยที่ชัดเจน:
+
+1. **ค่าเริ่มต้นหลังติดตั้งและหน้าตั้งค่าครั้งแรก:**
+   - **ค่าเริ่มต้น (แนะนำ):** `settings.auth.requirePasswordOnPc = true` (**เปิด = ต้องใช้รหัสผ่านบนคอมหลัก** — Secure by Default)
+   - **First-run setup (`POST /api/setup`):** ยังคงให้เจ้าของตั้งรหัสผ่าน (8–128 ตัวอักษร) บนหน้าตั้งค่าครั้งแรก เพื่อรับประกันว่ารหัสผ่านสำรองสำหรับมือถือพร้อมใช้เสมอ โดยมีช่องติ๊กเพิ่มเติม (ค่าเริ่มต้นไม่ติ๊ก) `"ไม่ต้องถามรหัสผ่านเมื่อเปิดบนเครื่องคอมนี้"` ซึ่งส่ง `requirePasswordOnPc: false` มาพร้อมรหัสผ่านใน `POST /api/setup` ได้ทันที (ดูตัวเลือกทางเลือกเรื่องข้ามการตั้งรหัสผ่านใน [02-decisions-and-tradeoffs.md](./02-decisions-and-tradeoffs.md) §2.9 และ [07-owner-decisions.md](./07-owner-decisions.md))
+2. **สิทธิ์แก้ไขและการยืนยันรหัสผ่านปัจจุบัน:**
+   - **แก้ไขได้เฉพาะบนเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น:**
+     - เปลี่ยนผ่านเส้นทางเฉพาะ `POST /api/auth/pc-policy` (`access: 'auth'`, `loopbackOnly: true`) → หากเรียกจากมือถือหรือผ่าน proxy ได้ **`403 Forbidden`** ที่ Gate 2 ก่อนแตะ rate limit หรือ `scrypt`
+     - หากเรียก `POST /api/settings` แล้วส่งฟิลด์ `auth` จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (เช่นเดียวกับ `remoteAccess`, `server`, `desktop`) โดยไม่แก้ `settings.json`; หากเรียกจาก PC แล้วส่ง `body.auth.requirePasswordOnPc` ที่เปลี่ยนค่าผ่าน `POST /api/settings` ให้ปฏิเสธด้วย **`400`** แนะนำให้ใช้ `POST /api/auth/pc-policy` เพื่อกันการข้ามขั้นยืนยันรหัสผ่าน
+   - **เมื่อปิดการถามรหัสผ่านบนคอม (`true → false` — แนะนำ):** บังคับยืนยัน `currentPassword` (เมื่อมี `passwordHash` อยู่แล้ว) ภายใต้ shared `rateLimiter` (`5/10m → 15m`) และ shared `ScryptSemaphore` (max 2) เพื่อป้องกันการกดพลาดหรือคนเดินผ่านหน้าจอที่เปิดค้างไว้กดปิดสิทธิ์เอง
+   - **เมื่อเปิดกลับมาบังคับรหัสผ่าน (`false → true`):** ไม่ต้องกรอกรหัสผ่านซ้ำ (การเพิ่มความปลอดภัยทำได้ใน 1 คลิก) แต่ต้องมี `passwordHash` อยู่แล้ว (หากยังไม่มี ตอบ `400` `PASSWORD_NOT_SET` เพื่อให้ตั้งรหัสผ่านก่อน); หากผู้เรียกบนคอมเข้ามาด้วย `loopback-bypass` (ไม่มี session cookie) ให้คืน `{ ok: true, settings, requiresLogin: true }` โดย **ไม่สร้าง session token แทน** เพื่อให้หน้าจอพากลับไปหน้าล็อกอินยืนยันรหัสผ่านทันที
+3. **ผลกระทบต่อหน้าเว็บอื่นบนเบราว์เซอร์เครื่องคอม (Anti-CSRF & Anti-DNS-Rebinding ยังคงทำงาน 100%):**
+   - เมื่อ `requirePasswordOnPc === false` ระบบอนุญาต `authMethod: 'loopback-bypass'` เฉพาะหลังผ่าน **Gate 0 (Host allowlist & ห้าม proxy header)**, **Gate 1 (`Origin` ตรงเป๊ะ & `Sec-Fetch-Site ∈ {'same-origin','none'}`)** และผ่าน `isLoopbackDirect(req, listenPort) === true` ครบทุกข้อแล้วเท่านั้น และ **Gate 3 (`Content-Type: application/json` → `415`)** ยังคงบังคับใช้บนทุก mutating `/api/*` เหมือนเดิม
+   - ดังนั้นหน้าเว็บภายนอกที่เปิดอยู่ในเบราว์เซอร์เครื่องคอมเดียวกันที่ยิง cross-origin `POST`/`GET` (`Origin: https://evil.example`, `Origin: null`, `Sec-Fetch-Site: cross-site`) หรือใช้ DNS Rebinding (`Host: evil.example:<port>`) จะถูกตัดทิ้งด้วย **`403 Forbidden`** ที่ Gate 0 / Gate 1 เสมอ แม้ปิดรหัสผ่านบนคอมไว้แล้วก็ตาม
+   - **การเข้าถึงจากภายนอก (Funnel / Serve / Cloudflare / มือถือที่จับคู่แล้วหรือยังไม่จับคู่):** มี `isLoopbackDirect === false` เสมอ → **ไม่มีวันได้รับ `loopback-bypass`** และต้องยืนยันตัวตนด้วย per-device pass หรือ password session ทุกคำขอไม่ว่า `requirePasswordOnPc` จะเป็น `true` หรือ `false`
+4. **ตารางสถานะครบทุกกรณี (Auth State Matrix — S1 ถึง S5):**
+
+| สถานะ | `hasPassword` | `requirePasswordOnPc` | เครื่องคอมหลัก (`isLoopbackDirect === true` หลัง Gate 0–1) | ภายนอก / Proxy (`isLoopbackDirect === false`) |
+|---|---|---|---|---|
+| **S1** *(ค่าเริ่มต้นหลังติดตั้ง)* | `false` | `true` | ยังไม่ล็อกอิน → หน้าตั้งรหัสครั้งแรก; `GET /api/auth-state` คืน `authenticated: false, needsSetup: true, hasPassword: false, requirePasswordOnPc: true, isLoopbackDirect: true, setupRequiredOnPc: true`; `/api/*` อื่นได้ `401` | **ห้ามเข้าโดยไม่ล็อกอินเด็ดขาด**; `GET /api/auth-state` คืนเฉพาะ 4 ฟิลด์ขั้นต่ำ `{ authenticated: false, needsSetup: false, settingsError: false, isLoopbackDirect: false }` (ไม่รั่ว `hasPassword`/`requirePasswordOnPc`); ทุก `/api/*` อื่นได้ `401`; `/api/login` ปฏิเสธ |
+| **S2** *(ค่าเริ่มต้นปลอดภัยหลังตั้งรหัส)* | `true` | `true` | ต้องมี session/device token ที่ถูกต้อง มิฉะนั้น `401`; `GET /api/auth-state` คืน `hasPassword: true, requirePasswordOnPc: true` | ต้องมี session/device token เสมอ มิฉะนั้น `401`; เมื่อไม่ล็อกอิน `/api/auth-state` คืนเฉพาะ 4 ฟิลด์ขั้นต่ำ |
+| **S3** *(ปิดถามรหัสบนคอม + มีรหัสสำรอง — สถานะ OFF ที่แนะนำ)* | `true` | `false` | **เข้าอัตโนมัติ** (`authMethod: 'loopback-bypass'` หากไม่มี session/device cookie ที่ใช้งานได้); `GET /api/auth-state` คืน `authenticated: true, needsSetup: false, hasPassword: true, requirePasswordOnPc: false, authMethod: 'loopback-bypass', isLoopbackDirect: true`; Gate 0–3 ยังบังคับครบ | **ต้องยืนยันตัวตนเสมอ (Zero Bypass)** — เข้าได้ด้วย per-device pass หรือล็อกอินรหัสผ่านสำรอง (`POST /api/login`) เท่านั้น มิฉะนั้น `401`; เมื่อไม่ล็อกอิน `/api/auth-state` คืนเฉพาะ 4 ฟิลด์ขั้นต่ำ |
+| **S4** *(ปิดถามรหัสบนคอม + ยังไม่มีรหัสผ่าน)* | `false` | `false` | **เข้าอัตโนมัติ** (`authMethod: 'loopback-bypass'`); `GET /api/auth-state` คืน `authenticated: true, needsSetup: false, hasPassword: false, requirePasswordOnPc: false, authMethod: 'loopback-bypass', isLoopbackDirect: true`; สร้างรหัสจับคู่มือถือและเปิดโหมดระยะไกลได้ และสามารถตั้งรหัสสำรองภายหลังผ่าน `POST /api/setup` ได้จากหน้าตั้งค่า | **ต้องยืนยันตัวตนเสมอ (Zero Bypass)** — มือถือที่จับคู่ไว้แล้วเข้าได้ปกติด้วย `devices.json`; เครื่องที่ไม่จับคู่ได้ `401`; ช่องทางรหัสผ่านสำรอง (`POST /api/login`) ใช้งานไม่ได้จนกว่าจะตั้งรหัสบนคอม (ตอบ `401` ข้อความรวมเมื่อเรียกจากภายนอกเพื่อไม่รั่วสถานะ `hasPassword`); มือถือใหม่ยังจับคู่ได้ถ้าเจ้าของกดสร้างรหัสบนคอม |
+| **S5** *(`settings.json` เสียหาย — Fail-closed)* | *(เสียหาย)* | *(เมินเฉย)* | **ล็อกทันที — ห้าม `loopback-bypass` เด็ดขาด**; `GET /api/auth-state` คืน `authenticated: false, needsSetup: false, settingsError: true`; auth routes ตอบ `503`, protected routes ตอบ `401` | **ล็อกทันที (Fail-closed)** — ตอบ `503` / `401` |
+
+5. **พฤติกรรม Logout บนเครื่องคอมหลักเมื่อปิดการถามรหัสผ่าน (`requirePasswordOnPc === false`):**
+   - บน UI เครื่องคอมหลัก: ซ่อนปุ่ม `"ออกจากระบบ"` ที่แถบด้านบนและแสดงป้ายสถานะ **`"เข้าอัตโนมัติบนคอมนี้"`** (คลิกพาไปหน้าตั้งค่า → ความปลอดภัยเพื่อเปิดการถามรหัสผ่านกลับมาได้ทันที) เพื่อไม่ให้ผู้ใช้กดออกจากระบบแล้วเด้งกลับเข้ามาทันทีจนสับสน
+   - ระดับ API (`POST /api/logout`): ยังคงเรียกได้ปกติ (`200 { ok: true, pcAutoLoginActive: true }`) พร้อมล้าง cookie `orca_session` (`Max-Age=0`) และเพิกถอน session/device ตามพารามิเตอร์ (`{ allPasswordSessions: true }` ยังใช้เตะเซสชันรหัสผ่านฝั่งมือถือออกทั้งหมดได้โดยเครื่องคอมหลักยังเข้าใช้งานต่อได้)
+6. **ผลต่อการสำรอง/นำเข้า (`importBackup`):**
+   - เช่นเดียวกับ `passwordHash`/`passwordSalt` และ `remoteAccess.mode`: `importBackup()` **ต้องคงค่า `current.auth.requirePasswordOnPc` ของเครื่องนี้ไว้เสมอ** (ห้ามให้ไฟล์สำรองจากภายนอกแอบปิดการบังคับรหัสผ่านบนเครื่องคอมนี้)
+
+### 8. การรีเซ็ตรหัสผ่านในแอปบนเครื่องคอมหลัก (In-App Password Reset — Zero HTTP Surface)
+
+เพื่อแทนการเปิดไฟล์ `settings.json` ลบ `passwordHash` ด้วยมือเมื่อลืมรหัสผ่าน โดยยังคงหลักการว่า **หน้าเว็บหรือผู้เรียก HTTP ใดๆ (ทั้งจากภายนอกและจากเครื่องคอมเอง) ห้ามสั่งรีเซ็ตรหัสผ่านได้เด็ดขาด**:
+
+1. **กลไกพิสูจน์ว่าเจ้าของอยู่หน้าเครื่องจริง (Recommended — Method A: Native System Tray + Native OS Dialog + Offline CLI):**
+   - **ไม่มี HTTP endpoint สำหรับรีเซ็ตรหัสผ่านเลยแม้แต่เส้นทางเดียว** (ไม่สร้าง `/api/reset-password` ใน `API_ROUTES` — หากมีผู้เรียกยิงเข้ามาจะถูก default-deny `401` จากภายนอก / `404` เมื่อล็อกอินแล้ว)
+   - **ไม่มี Tauri IPC command สำหรับรีเซ็ตรหัสผ่าน** (ไม่ลงทะเบียนใน `tauri::generate_handler!` และไม่เพิ่มใน `REMOTE_PERMISSIONS` ของ WebView `main` — โค้ด JavaScript ในหน้าเว็บ/WebView ไม่มีสิทธิ์เรียกหรือแม้แต่เปิดหน้าต่างยืนยันรีเซ็ต)
+   - **รุ่นโปรแกรม Windows (Tauri):** เจ้าของคลิกขวาไอคอน **System Tray → `"รีเซ็ตรหัสผ่าน…"`** (`MENU_RESET_PASSWORD`) → Rust เปิด **Native Windows Confirmation Dialog** (`MessageDialogKind::Warning`, `YesNo`) → เมื่อเจ้าของกดยืนยัน (Yes):
+     1. Rust หยุด child process Node Backend อย่างสะอาด (`stop_child`) เพื่อป้องกันการแข่งกันของสถานะในหน่วยความจำ (`pendingPairing`, `activePasswordChangeRevocation`, rate limiter บน PC)
+     2. Rust รันตัวช่วยรีเซ็ตแบบออฟไลน์ `node.exe <bundled-dir>/dist/reset-password-cli.js --yes-physical-confirm --json` (ใช้ `node.exe` จาก Program Files และ `DATA_DIR` เดียวกับเซิร์ฟเวอร์)
+     3. Rust เริ่ม Node Backend ใหม่ (`spawn_server` + `wait_for_backend`), รีเฟรช Tray, และเปิด/โหลดหน้าต่างหลัก `http://127.0.0.1:<port>/` ใหม่ → พาเจ้าของเข้าสู่หน้า **"ตั้งรหัสผ่านครั้งแรก"** ทันที
+   - **รุ่นหน้าเว็บ (`npm start` / ไม่มี Tauri):** เจ้าของรันคำสั่งท้องถิ่นบนเครื่องคอม **`npm run reset-password`** (ตรวจว่าเป็น interactive TTY และให้พิมพ์ `RESET` เพื่อยืนยัน) ซึ่งเรียกใช้ `Store.resetPassword(...)` ตัวเดียวกันภายใต้ cross-process lockfile `settings.lock`
+   - บนหน้าล็อกอินของเครื่องคอมหลัก (`isLoopbackDirect === true`) แสดงเพียงลิงก์ข้อความให้ข้อมูล **`"ลืมรหัสผ่าน?"`** ที่เปิดกล่องคำแนะนำวิธีคลิก System Tray / รันคำสั่งใน Terminal — **ไม่มีปุ่มยิง API หรือ IPC รีเซ็ตจากหน้าเว็บ**
+2. **ผลลัพธ์หลังรีเซ็ตสำเร็จ:**
+   - ลบ `passwordHash` และ `passwordSalt` ออกจาก `settings.json` และ **คืนค่า `auth.requirePasswordOnPc = true`** (กลับเข้าสถานะ **S1** เพื่อให้หน้าต่างพาไปตั้งรหัสผ่านใหม่ทันทีและปลอดภัยตั้งแต่ค่าเริ่มต้น)
+   - **เพิกถอนเซสชันรหัสผ่านทั้งหมด (`sessions.json` → `[]`) เสมอ** และล้างรหัสจับคู่ค้างในหน่วยความจำ (`pendingPairing = null`)
+   - **อุปกรณ์ที่จับคู่ไว้ (`devices.json`):** ค่าเริ่มต้นที่แนะนำคือ **เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด (`revokeDevices: true`)** เพื่อให้เริ่มใหม่สะอาดทั้งระบบ (ออกแบบพารามิเตอร์ `revokeDevices?: boolean` รองรับทางเลือกคงอุปกรณ์ไว้ให้เจ้าของตัดสินใจใน [07-owner-decisions.md](./07-owner-decisions.md))
+   - **Fail-closed:** หาก `settings.json` เสียหาย `resetPassword()` ต้องปฏิเสธด้วย `SettingsCorruptError` (exit code `3`) ห้ามเขียนทับไฟล์ตั้งค่าที่เสียหาย
+3. **Rate Limit, Audit Log และความเข้ากันกับสัญญา `changePassword` แบบ All-or-Nothing:**
+   - **Rate Limit ของการรีเซ็ต:** จำกัด **เว้นระยะขั้นต่ำ 60 วินาที (`RESET_COOLDOWN_MS = 60_000`)** ต่อครั้ง และ **ไม่เกิน 3 ครั้งภายใน 15 นาที (`RESET_MAX_PER_WINDOW = 3`, `RESET_WINDOW_MS = 900_000`)** โดยอ้างอิงบันทึกใน `<DATA_DIR>/security-audit.jsonl`; หากเกินเกณฑ์ปฏิเสธด้วย `RESET_RATE_LIMITED` + `retryAfterSec` โดยไม่แก้ไฟล์ใด
+   - **Audit Log (`<DATA_DIR>/security-audit.jsonl`):** บันทึกแบบ JSON Lines (1 บรรทัดต่อเหตุการณ์, จำกัดขนาด/ตัดหัวเมื่อเกิน 500 รายการ) สำหรับ `password_reset` และ `pc_password_policy_changed` เก็บเฉพาะ `ts`, `event`, `trigger`, `outcome`, จำนวน session/device ที่เพิกถอน, `code`/`rollback` (เมื่อล้มเหลว) — **ห้ามบันทึกรหัสผ่าน, hash, salt, raw token, IP จริง, อีเมล หรือ path ส่วนตัว** และ **`exportBackup()` ห้ามรวม `security-audit.jsonl`**
+   - **สัญญาร่วม All-or-Nothing กับ `changePassword`:** `Store.resetPassword()` ใช้คิว `serializeSettingsMutation` + cross-process lockfile `<DATA_DIR>/settings.lock` (`flag: 'wx'`) ร่วมกับ `setupPasswordAtomic`, `changePassword`, `saveSettings`, `createVerifiedSession`, และ `importBackup` พร้อมลำดับ **Preflight → Commit 1 (`settings.json`) → Commit 2 (`devices.json`) → Commit 3 (`sessions.json`) → Rollback แยก `try/catch` อิสระ (R1 กู้รหัสเดิม + `requirePasswordOnPc` ก่อนเสมอ → R2 กู้อุปกรณ์โดยเคารพ `tombstoneIds` → R3 คืนผลแบบมี `code` และ `rollback`)** เหมือน `changePassword` ทุกประการ (ดูสัญญาโค้ดละเอียดใน [03-implementation-plan.md](./03-implementation-plan.md) §3.4.1)
 
 ---
 
@@ -274,7 +313,8 @@ orca-console/
 │   ├── app.ts                  # Entry/re-export สำหรับ backward compatibility
 │   ├── types.ts                # TypeScript interfaces กลางทั้งหมด (Schema v2, RemoteAccess, PairedDevice, SundayThresholds)
 │   ├── migration.ts            # แปลงข้อมูล v1 -> v2 อัตโนมัติแบบไม่ทำลายของเดิม
-│   ├── store.ts                # Atomic files ใน data/, fail-closed settings, atomic setup, async scrypt, sessions, pairing codes & hashed devices.json
+│   ├── store.ts                # Atomic files ใน data/, fail-closed settings, atomic setup, async scrypt, sessions, pairing codes, hashed devices.json, settings.lock, resetPassword + security-audit.jsonl
+│   ├── reset-password-cli.ts   # ★ ตัวช่วยรีเซ็ตรหัสผ่านออฟไลน์ (เรียกจาก Tauri Tray หรือ `npm run reset-password` เท่านั้น — ไม่มี HTTP route)
 │   ├── policy.ts               # กฎห้ามซ้ำ, รายการห้ามใช้, คำเตือน, validate escalation/swarm, validateAllowedReadPath (ห้าม UNC/symlink escape)
 │   ├── rate-limit.ts           # ★ Rate limiting + progressive delay + temporary lockout + global remote bucket (สำหรับ login & pairing redeem)
 │   ├── routes.ts               # REST API route handlers ทั้งหมด (รวม pairing, devices, remote-access)
@@ -328,9 +368,11 @@ orca-console/
 
 ```text
 <DATA_DIR>/   (ค่าเริ่มต้นบนโปรแกรม Windows: %USERPROFILE%\.orca\console-data\)
-├── settings.json               # การตั้งค่าระบบ (paths, coordinatorProvider, passwordHash, server, remoteAccess, desktop, globalBlocked)
+├── settings.json               # การตั้งค่าระบบ (paths, coordinatorProvider, passwordHash, auth, server, remoteAccess, desktop, globalBlocked)
 ├── devices.json                # ★ อุปกรณ์มือถือที่จับคู่แล้ว (เก็บเฉพาะ SHA-256 hash ของ per-device pass + ชื่อ + lastUsedAt)
 ├── sessions.json               # เซสชันล็อกอินด้วยรหัสผ่าน (เก็บเฉพาะ SHA-256 hash ของ token, อายุ 7d / 30d)
+├── security-audit.jsonl        # ★ บันทึกเหตุการณ์ความปลอดภัย (password_reset, pc_password_policy_changed — ไม่มีรหัส/token/path/IP จริง)
+├── settings.lock               # lockfile ชั่วคราวข้ามโปรเซส (ใช้ร่วมกันระหว่าง setup/changePassword/resetPassword/saveSettings — ลบใน finally)
 ├── departments-config.json     # รายชื่อแผนกที่ซ่อน/เปลี่ยนชื่อ/เพิ่มเอง + cache ล่าสุดจาก orca bot list
 ├── active-profile.json         # ★ ไฟล์โปรไฟล์ที่ใช้งานจริง (บอทอ่านไฟล์นี้ตรงได้เลย)
 ├── profiles/
@@ -340,7 +382,7 @@ orca-console/
     └── backup-YYYYMMDD-HHMMSS/
 ```
 
-**การสำรองแยก (Backup Policy):** ปุ่ม **"ส่งออกข้อมูลสำรอง (.json)"** และ **"นำเข้าข้อมูลสำรอง"** จะ **ไม่รวม `sessions.json`, `devices.json` และไม่รวม `passwordHash`/`passwordSalt`** เพื่อความปลอดภัย (ไม่ให้ token hash/สิทธิ์อุปกรณ์หรือแฮชรหัสผ่านหลุดออกไปกับไฟล์สำรอง)
+**การสำรองแยก (Backup Policy):** ปุ่ม **"ส่งออกข้อมูลสำรอง (.json)"** และ **"นำเข้าข้อมูลสำรอง"** จะ **ไม่รวม `sessions.json`, `devices.json`, `security-audit.jsonl` และไม่รวม `passwordHash`/`passwordSalt`** เพื่อความปลอดภัย และเมื่อนำเข้าไฟล์สำรองที่มี `settings` ระบบจะคง `passwordHash`/`passwordSalt`, `remoteAccess.mode`, และ `auth.requirePasswordOnPc` เดิมของเครื่องไว้เสมอ (ไม่ให้ไฟล์สำรองเปลี่ยนนโยบายความปลอดภัยของเครื่องนี้โดยไม่ตั้งใจ)
 
 ---
 
@@ -362,6 +404,9 @@ orca-console/
   "coordinatorProvider": "claude",
   "passwordHash": "<scrypt-hex>",
   "passwordSalt": "<16-byte-hex>",
+  "auth": {
+    "requirePasswordOnPc": true
+  },
   "server": {
     "port": 3000,
     "bindHost": "127.0.0.1"
