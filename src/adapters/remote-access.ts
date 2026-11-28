@@ -156,6 +156,11 @@ export interface RunOutcome {
   stderr: string;
   /** The executable could not be spawned at all (ENOENT), so it is absent. */
   notFound: boolean;
+  /**
+   * The command hit its timeout and was killed. A timeout is never proof of a
+   * closed door, even when it left a partial/empty diagnostic behind.
+   */
+  timedOut?: boolean;
 }
 
 async function tryRun(runner: CliRunner, file: string, args: string[]): Promise<RunOutcome> {
@@ -164,11 +169,18 @@ async function tryRun(runner: CliRunner, file: string, args: string[]): Promise<
     return { ok: true, stdout: result.stdout ?? '', stderr: result.stderr ?? '', notFound: false };
   } catch (error) {
     const record = asRecord(error);
+    const message = error instanceof Error ? error.message : String(error ?? '');
+    const timedOut = record?.timedOut === true
+      || record?.code === 'ETIMEDOUT'
+      || record?.killed === true
+      || record?.signal === 'SIGTERM'
+      || /timed?\s*out|timeout/i.test(message);
     return {
       ok: false,
       stdout: String(record?.stdout ?? ''),
       stderr: String(record?.stderr ?? error ?? ''),
       notFound: record?.code === 'ENOENT',
+      timedOut,
     };
   }
 }
@@ -276,6 +288,10 @@ function classifyServeConfig(payload: Record<string, unknown>): ServeConfigClass
     }
   }
 
+  // A non-empty Foreground/Services map is itself an active serve surface.
+  // Only `undefined`/`null`/`{}` may count as both doors closed (§3.4.2 (2b)).
+  let hasActiveContainers = false;
+
   const foreground = payload.Foreground;
   const foregroundConfigs: Record<string, unknown>[] = [];
   if (foreground !== undefined && foreground !== null) {
@@ -283,27 +299,26 @@ function classifyServeConfig(payload: Record<string, unknown>): ServeConfigClass
     for (const value of Object.values(foreground)) {
       if (!isPlainObject(value) || classifyServeConfig(value) === null) return null;
       foregroundConfigs.push(value);
+      hasActiveContainers = true;
     }
   }
 
   const services = payload.Services;
   const serviceConfigs: Record<string, unknown>[] = [];
-  let serviceIsOpen = false;
   if (services !== undefined && services !== null) {
     if (!isPlainObject(services)) return null;
     for (const value of Object.values(services)) {
       if (!isPlainObject(value)) return null;
+      hasActiveContainers = true;
       if (['Web', 'TCP', 'AllowFunnel'].some((key) => key in value)) {
         if (classifyServeConfig(value) === null) return null;
         serviceConfigs.push(value);
-      } else {
-        serviceIsOpen = true;
       }
     }
   }
 
   let funnelOpen = false;
-  let serveOpen = serviceIsOpen;
+  let serveOpen = hasActiveContainers;
   const webPorts = new Set<string>();
 
   const webEntries = isPlainObject(web) ? Object.entries(web) : [];
@@ -350,7 +365,19 @@ function classifyServeConfig(payload: Record<string, unknown>): ServeConfigClass
 export function parseTailscaleServeConfig(outcome: RunOutcome): ServeConfigClassification {
   const unknown: ServeConfigClassification = { funnel: 'unknown', serve: 'unknown' };
   if (!outcome.ok) {
-    if (saysNothingConfigured(outcome.stderr) || saysNothingConfigured(outcome.stdout)) {
+    // A timeout is not a CLI exit: it never proves closure, even when the
+    // killed process left the empty diagnostic on stderr.
+    if (outcome.timedOut === true) return unknown;
+    const stderrText = outcome.stderr.trim();
+    const stdoutText = outcome.stdout.trim();
+    // A failed probe may only be read as "nothing configured" when neither
+    // stream carries anything except the whole-line diagnostic. Partial JSON
+    // on stdout (for example `{"Web":`) always means unknown.
+    const stderrDiagnostic = stderrText !== '' && saysNothingConfigured(stderrText);
+    const stdoutDiagnostic = stdoutText !== '' && saysNothingConfigured(stdoutText);
+    const stderrClean = stderrText === '' || stderrDiagnostic;
+    const stdoutClean = stdoutText === '' || stdoutDiagnostic;
+    if (stderrClean && stdoutClean && (stderrDiagnostic || stdoutDiagnostic)) {
       return { funnel: 'closed', serve: 'closed' };
     }
     return unknown;
@@ -897,6 +924,9 @@ async function applyRemoteAccessModeUnlocked(
 ): Promise<ApplyRemoteAccessResult> {
   const updatedRemoteAccess = cloneRemoteAccess(settings.remoteAccess);
   const before = await observeDoors(settings, cliRunner);
+  // If a later probe cannot confirm closure, never invent `off`: keep the mode
+  // that was serving before teardown (or the saved mode when nothing was open).
+  const modeToKeep = openDoorModes(before)[0] ?? settings.remoteAccess.mode;
 
   if (!MODES.includes(targetMode)) {
     return { ok: false, status: before.status, updatedRemoteAccess, error: 'โหมดการเข้าถึงระยะไกลไม่ถูกต้อง' };
@@ -985,6 +1015,7 @@ async function applyRemoteAccessModeUnlocked(
     if (updatedRemoteAccess.mode === 'off') {
       const openDoors = openDoorModes(observed);
       if (openDoors.length > 0) updatedRemoteAccess.mode = openDoors[0];
+      else if (unknownDoorModes(observed).length > 0) updatedRemoteAccess.mode = modeToKeep;
     } else if (doorState(observed, updatedRemoteAccess.mode) === 'closed') {
       updatedRemoteAccess.mode = 'off';
     }

@@ -1759,3 +1759,131 @@ test('H2-8 parseTailscaleServeConfig ปฏิเสธข้อมูลผิ�
     { funnel: 'unknown', serve: 'unknown' },
   );
 });
+
+test('H2-8 failed/timed-out probe with partial stdout is never closed, even with an empty diagnostic', () => {
+  const unknown = { funnel: 'unknown', serve: 'unknown' };
+  // Truncated JSON on stdout + a whitelisted diagnostic on stderr.
+  assert.deepEqual(
+    parseTailscaleServeConfig({ ok: false, stdout: '{"Web":', stderr: 'No serve config.', notFound: false }),
+    unknown,
+  );
+  // Same partial output after a timeout: a killed probe proves nothing.
+  assert.deepEqual(
+    parseTailscaleServeConfig({
+      ok: false,
+      stdout: '{"Web":',
+      stderr: 'No serve config.',
+      notFound: false,
+      timedOut: true,
+    }),
+    unknown,
+  );
+  assert.deepEqual(
+    parseTailscaleServeConfig({
+      ok: false,
+      stdout: '',
+      stderr: 'No serve config.',
+      notFound: false,
+      timedOut: true,
+    }),
+    unknown,
+  );
+  // Sanity: a clean non-zero exit with the anchored diagnostic is still closed.
+  assert.deepEqual(
+    parseTailscaleServeConfig({ ok: false, stdout: '', stderr: 'No serve config.', notFound: false }),
+    { funnel: 'closed', serve: 'closed' },
+  );
+});
+
+test('H2-8 truncated stdout with diagnostic blocks Off and never launches a replacement', async () => {
+  const dir = await tempDir();
+  const { runner, calls } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json' || key === 'tailscale funnel status --json') {
+      throw Object.assign(new Error('timed out'), {
+        stdout: '{"Web":',
+        stderr: 'No serve config.',
+        killed: true,
+      });
+    }
+    if (key === 'tailscale serve reset' || key === 'tailscale funnel reset') return ok();
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+
+  const off = await applyRemoteAccessMode('off', settings, runner);
+  assert.equal(off.ok, false);
+  assert.notEqual(off.updatedRemoteAccess.mode, 'off');
+  assert.deepEqual(off.status.unverifiedDoors, ['tailscale-funnel', 'tailscale-serve']);
+
+  const open = await applyRemoteAccessMode('tailscale-serve', settings, runner);
+  assert.equal(open.ok, false);
+  assert.ok(!calls.some((call) => call.args.includes('--bg')), 'ห้ามเปิดประตูใหม่เมื่อตรวจสถานะไม่ได้');
+});
+
+test('H2-8 non-empty Foreground/Services are not a both-closed shape', () => {
+  const cases = [
+    '{"Foreground":{"session-a":{}}}',
+    '{"Services":{"svc:a":{"TCP":{}}}}',
+  ];
+  for (const stdout of cases) {
+    const parsed = parseTailscaleServeConfig(outcome(stdout));
+    assert.notDeepEqual(parsed, { funnel: 'closed', serve: 'closed' }, stdout);
+    assert.equal(parsed.serve, 'open', `${stdout} ต้องไม่ถูกนับว่าปิด`);
+  }
+  assert.deepEqual(
+    parseTailscaleServeConfig(outcome('{"Foreground":{},"Services":{}}')),
+    { funnel: 'closed', serve: 'closed' },
+    'เฉพาะ Foreground/Services ว่าง/null/ไม่มีคีย์เท่านั้นที่นับว่าปิด',
+  );
+});
+
+test('H2-8 non-empty Foreground/Services are refused by Off', async () => {
+  for (const payload of ['{"Foreground":{"session-a":{}}}', '{"Services":{"svc:a":{"TCP":{}}}}']) {
+    const dir = await tempDir();
+    const { runner, calls } = fixtureRunner(outcome(payload));
+    const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-serve' }) });
+    const off = await applyRemoteAccessMode('off', settings, runner);
+    assert.equal(off.ok, false, payload);
+    assert.notEqual(off.updatedRemoteAccess.mode, 'off', payload);
+    assert.ok(!calls.some((call) => call.args.includes('--bg')), 'ห้ามเปิดประตูใหม่');
+  }
+});
+
+test('H2-7 unverified final probe after a clean teardown keeps the previous mode', async () => {
+  const dir = await tempDir();
+  let statusCalls = 0;
+  const { runner } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json' || key === 'tailscale funnel status --json') {
+      statusCalls += 1;
+      // first observation + post-teardown observation are clean, then the
+      // final verification probes are malformed/timed out.
+      if (statusCalls <= 4) return ok('{}');
+      throw Object.assign(new Error('timed out'), {
+        stdout: '{"Web":',
+        stderr: 'No serve config.',
+        killed: true,
+      });
+    }
+    if (key === 'tailscale serve reset' || key === 'tailscale funnel reset') return ok();
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+
+  const result = await applyRemoteAccessMode('off', settings, runner);
+  assert.equal(result.ok, false);
+  assert.equal(result.updatedRemoteAccess.mode, 'tailscale-funnel', 'ห้ามบันทึก off เมื่อตรวจสถานะสุดท้ายไม่ได้');
+  assert.deepEqual(result.status.unverifiedDoors, ['tailscale-funnel', 'tailscale-serve']);
+  assert.match(result.error ?? '', /ยืนยัน|ตรวจสอบสถานะ/);
+});
