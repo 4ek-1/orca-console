@@ -235,6 +235,7 @@
   function windowsSection(app) {
     if (!app.isDesktop()) return '';
     var desktop = app.desktopSettings();
+    var dataDir = (app.state && app.state.dataDir) || (app.health && app.health.dataDir) || '%USERPROFILE%\\.orca\\console-data';
     return '<section class="settings-section" aria-labelledby="winTitle">' +
       '<div class="card-head"><h2 id="winTitle">4. โปรแกรม Windows</h2></div>' +
       '<div class="card panel sub">' +
@@ -245,7 +246,7 @@
       '<label class="check"><input type="checkbox" data-desktop-autostart' + (desktop.autoStart ? ' checked' : '') + '>' +
       '<span>เปิดอัตโนมัติพร้อม Windows (พับลง System Tray)</span></label>' +
       '<div class="inline-fields">' +
-      '<div class="field" style="flex:1"><span>ตำแหน่งโฟลเดอร์ data/</span><code>%USERPROFILE%\\.orca\\console-data</code></div>' +
+      '<div class="field" style="flex:1"><span>ตำแหน่งโฟลเดอร์ข้อมูล</span><code dir="ltr">' + esc(dataDir) + '</code></div>' +
       '<button type="button" class="ghost small" data-open-data-dir>เปิดโฟลเดอร์</button>' +
       '</div></div></section>';
   }
