@@ -828,3 +828,110 @@ test('changePassword ที่ติ๊กเพิกถอนอุปกร�
   }), true);
   assert.equal(store.verifyDeviceToken(phoneToken), null);
 });
+
+// R3-#1: changePassword ต้องตรวจ settings (allowed read paths) ก่อนเพิกถอนมือถือใด ๆ
+test('changePassword ที่ติ๊กเพิกถอนมือถือแต่ settings path หลุด allowed roots ต้องถูกปฏิเสธก่อนเพิกถอน', async () => {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('old-password-1');
+  const caller = await store.createSession(true, 'web', 'caller');
+  const pairing = store.createPairingCode(1_000);
+  const redeemed = store.redeemPairingCodeAtomic(pairing.code, 'มือถือ', 'Android · Chrome', 1_000);
+  assert.equal(redeemed.ok, true);
+  const phoneToken = redeemed.ok ? redeemed.token : '';
+
+  // settings ที่เคยใช้งานได้ (migrate จาก web-v1) แต่ optionsPath อยู่นอก allowed roots แล้ว
+  const outside = await tempDir();
+  const settingsFile = path.join(dir, 'settings.json');
+  const before = JSON.parse(await readFile(settingsFile, 'utf8'));
+  await writeFile(settingsFile, JSON.stringify({ ...before, optionsPath: path.join(outside, 'options.json') }, null, 2));
+  const bytesBefore = await readFile(settingsFile, 'utf8');
+
+  await assert.rejects(store.changePassword('old-password-1', 'new-password-2', {
+    keepSessionToken: caller.token,
+    revokeDevices: true,
+  }), /นอกโฟลเดอร์/);
+
+  assert.equal(await readFile(settingsFile, 'utf8'), bytesBefore, 'คำขอที่ถูกปฏิเสธต้องไม่เขียน settings');
+  assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'ห้ามเพิกถอนมือถือก่อน validation ผ่าน');
+  assert.equal(await store.verifySession(caller.token), true, 'เซสชันผู้เรียกต้องยังใช้ได้');
+
+  // รหัสเดิมต้องยังใช้ได้จริงหลังคำขอที่ถูกปฏิเสธ
+  await store.saveSettings({ optionsPath: path.join(dir, 'options.json') });
+  assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+    keepSessionToken: caller.token,
+    revokeDevices: true,
+  }), true);
+  assert.equal(store.verifyDeviceToken(phoneToken), null);
+});
+
+// R3-#1: ถ้าเพิกถอนอุปกรณ์ล้มเหลวหลังเขียนรหัสใหม่ ต้องย้อนรหัสเดิม (ไม่เหลือสถานะครึ่งเดียว)
+test('changePassword ที่เขียน devices.json ไม่ได้ต้องย้อนรหัสเดิมและคงมือถือไว้', async () => {
+  const { store } = await newStore();
+  await store.setupPasswordAtomic('old-password-1');
+  const caller = await store.createSession(true, 'web', 'caller');
+  const pairing = store.createPairingCode(1_000);
+  const redeemed = store.redeemPairingCodeAtomic(pairing.code, 'มือถือ', 'Android · Chrome', 1_000);
+  assert.equal(redeemed.ok, true);
+  const phoneToken = redeemed.ok ? redeemed.token : '';
+
+  const original = fs.writeFileSync;
+  (fs as any).writeFileSync = (file: any, ...args: any[]) => {
+    if (String(file).includes('devices.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return (original as any)(file, ...args);
+  };
+  try {
+    assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: caller.token,
+      revokeDevices: true,
+    }), false, 'ต้องไม่รายงานสำเร็จเมื่อเพิกถอนมือถือไม่ได้');
+  } finally {
+    (fs as any).writeFileSync = original;
+  }
+
+  // ต้องไม่เหลือรหัสใหม่ค้างอยู่ และไม่มีอะไรถูกเพิกถอน
+  const settings = await store.getSettings();
+  assert.equal(await verifyPasswordAsync('old-password-1', settings.passwordHash || '', settings.passwordSalt || ''), true);
+  assert.equal(await verifyPasswordAsync('new-password-2', settings.passwordHash || '', settings.passwordSalt || ''), false);
+  assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'การเปลี่ยนที่ไม่สมบูรณ์ต้องไม่เพิกถอนมือถือ');
+  assert.equal(await store.verifySession(caller.token), true);
+
+  assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+    keepSessionToken: caller.token,
+    revokeDevices: true,
+  }), true);
+  assert.equal(store.verifyDeviceToken(phoneToken), null);
+});
+
+// R3-#2: Store ที่ชี้ DATA_DIR ผ่าน Windows junction alias ต้องใช้คิว session เดียวกับโฟลเดอร์จริง
+test('Store ผ่าน junction alias ของ DATA_DIR ต้องไม่ทำ session ที่สำเร็จหาย', async () => {
+  const realDir = await tempDir();
+  const aliasParent = await tempDir();
+  const alias = path.join(aliasParent, 'alias');
+  try {
+    await symlink(realDir, alias, 'junction');
+  } catch {
+    return; // แพลตฟอร์ม/สิทธิ์ที่ไม่รองรับ junction — ไม่มีอะไรให้ทดสอบ
+  }
+  try {
+    const storeA = new Store(realDir);
+    const storeB = new Store(alias);
+    await Promise.all([storeA.init(), storeB.init()]);
+    const created = await Promise.all(Array.from({ length: 12 }, (_, index) =>
+      (index % 2 === 0 ? storeA : storeB).createSession(true, 'web', `alias-${index}`)));
+    assert.equal(created.length, 12);
+
+    const fresh = new Store(realDir);
+    await fresh.init();
+    for (const session of created) {
+      assert.equal(await fresh.verifySession(session.token), true, 'ทุก token ที่ตอบสำเร็จต้องยังตรวจได้');
+    }
+    const saved = JSON.parse(await readFile(path.join(realDir, 'sessions.json'), 'utf8'));
+    assert.equal(saved.sessions.length, 12);
+  } finally {
+    await rm(alias, { force: true, recursive: false }).catch(() => undefined);
+  }
+});

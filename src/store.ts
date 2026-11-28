@@ -198,15 +198,25 @@ function isV2ActiveProfile(raw: unknown): boolean {
 }
 
 /**
- * คิว mutation ของ sessions.json ใช้ร่วมกันทั้งโปรเซสต่อ DATA_DIR (ไม่ใช่ต่อ Store instance)
- * เพื่อให้หลาย Store ที่ชี้โฟลเดอร์เดียวกัน — เช่น W3 สร้าง Store ในหลาย route — ไม่แย่งกัน
- * read-modify-write แล้วทำให้ token ที่ล็อกอินสำเร็จหายไป
+ * คิว mutation ของ sessions.json ใช้ร่วมกันทั้งโปรเซสต่อ "โฟลเดอร์จริง" ของ DATA_DIR
+ * (ไม่ใช่ต่อ Store instance และไม่ใช่ต่อ spelling ของ path) เพื่อให้หลาย Store ที่ชี้โฟลเดอร์
+ * เดียวกัน — เช่น W3 สร้าง Store ในหลาย route หรือผู้ใช้ส่ง path ผ่าน Windows junction/
+ * symlink alias — ไม่แย่งกัน read-modify-write แล้วทำให้ token ที่ล็อกอินสำเร็จหายไป
  */
 const sessionMutationQueues = new Map<string, Promise<unknown>>();
 
-function dataRootKey(root: string): string {
+/** คีย์คิวจาก realpath ของ DATA_DIR ( junction/symlink alias และตัวพิมพ์ต่างกันต้องได้คีย์เดียว ) */
+async function canonicalRootKey(root: string): Promise<string> {
   const resolved = path.resolve(root);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  let canonical = resolved;
+  try {
+    // สร้างโฟลเดอร์ก่อนเพื่อให้ realpath ทำงานได้ตั้งแต่ session แรก (atomicWrite จะสร้างอยู่แล้ว)
+    await fsp.mkdir(resolved, { recursive: true });
+    canonical = await fsp.realpath(resolved);
+  } catch {
+    // สร้าง/อ่านโฟลเดอร์ไม่ได้ — ใช้ spelling ที่ resolve แล้วไปก่อน (writeSessions จะรายงาน error เอง)
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 export class Store {
@@ -346,9 +356,9 @@ export class Store {
     return migrateSettings(parsed);
   }
 
-  async saveSettings(patch: Partial<Settings>): Promise<Settings> {
-    const current = await this.getSettings();
-    const next = migrateSettings({
+  /** ประกอบ Settings ถัดไปจากของเดิม + patch (ใช้ร่วมกันระหว่าง saveSettings และ preflight ของ changePassword) */
+  private composeSettings(current: Settings, patch: Partial<Settings>): Settings {
+    return migrateSettings({
       ...current,
       ...patch,
       server: { ...current.server, ...(patch.server || {}) },
@@ -362,12 +372,27 @@ export class Store {
       desktop: { ...current.desktop, ...(patch.desktop || {}) },
       globalBlocked: patch.globalBlocked ?? current.globalBlocked,
     });
+  }
+
+  /** ตรวจ allowed read paths ของ settings (โยน error โดยยังไม่เขียนอะไร) */
+  private assertSettingsPathsAllowed(settings: Settings): void {
     const roots = this.allowedRoots();
-    for (const candidate of [next.optionsPath, next.sundayThresholdsPath, next.sundayLatestReadingPath]) {
+    for (const candidate of [settings.optionsPath, settings.sundayThresholdsPath, settings.sundayLatestReadingPath]) {
       if (candidate) validateAllowedReadPath(candidate, roots);
     }
-    await this.atomicWrite(this.file('settings.json'), JSON.stringify(next, null, 2));
+  }
+
+  /** เขียน settings.json แบบ atomic แล้วซิงก์ active-profile (best effort) */
+  private async writeSettingsAndSync(settings: Settings): Promise<void> {
+    await this.atomicWrite(this.file('settings.json'), JSON.stringify(settings, null, 2));
     await this.syncActiveProfileBestEffort({ refreshSources: true });
+  }
+
+  async saveSettings(patch: Partial<Settings>): Promise<Settings> {
+    const current = await this.getSettings();
+    const next = this.composeSettings(current, patch);
+    this.assertSettingsPathsAllowed(next);
+    await this.writeSettingsAndSync(next);
     return next;
   }
 
@@ -428,8 +453,11 @@ export class Store {
   /**
    * เปลี่ยนรหัสผ่าน: async scrypt + ล้างเซสชันรหัสผ่านอื่น (คงเซสชันผู้เรียกถ้าระบุ)
    * และเพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดเมื่อ `revokeDevices` (ติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
-   * ถ้าเพิกถอนอุปกรณ์ไม่สำเร็จ (devices.json อ่าน/เขียนไม่ได้) ต้องคืน false และ **ยังไม่** เปลี่ยนรหัสผ่าน
-   * เพื่อไม่ให้รายงานว่าออกจากระบบทุกเครื่องสำเร็จทั้งที่มือถือยังใช้ token เดิมได้
+   *
+   * ลำดับที่บังคับ: ตรวจ/เตรียมทุกอย่างที่ "ปฏิเสธได้" ให้ผ่านก่อน (รหัสเดิม, ขอบเขตไฟล์ settings,
+   * อ่าน devices.json ได้) → เขียนรหัสใหม่ → เพิกถอนอุปกรณ์ → ล้างเซสชัน
+   * เพื่อให้คำขอที่ถูกปฏิเสธไม่ทิ้งผลข้างเคียง (ห้ามเพิกถอนมือถือก่อน validation ผ่าน)
+   * และถ้าขั้นหลังการเขียนรหัสล้มเหลว จะย้อนรหัสเดิม/devices.json ให้ผลลัพธ์ทั้งชุดสำเร็จหรือไม่เกิดเลย
    */
   async changePassword(
     currentPassword: string,
@@ -441,16 +469,64 @@ export class Store {
     if (!(await verifyPasswordAsync(currentPassword, settings.passwordHash, settings.passwordSalt))) return false;
     assertPasswordLength(newPassword);
     const { hash, salt } = await hashPasswordAsync(newPassword);
+
+    // --- ตรวจทุกเงื่อนไขที่ปฏิเสธได้ก่อนแตะ settings/devices/sessions (all-or-nothing) ---
+    const next = this.composeSettings(settings, { passwordHash: hash, passwordSalt: salt });
+    // ใช้ validator ชุดเดียวกับ saveSettings: path ที่หลุด allowed roots ต้องโยนที่นี่ ก่อนเพิกถอนใด ๆ
+    this.assertSettingsPathsAllowed(next);
+    let devicesSnapshot: DevicesFile | null = null;
     if (options.revokeDevices) {
       try {
-        this.revokeAllPairedDevices();
+        devicesSnapshot = this.readDevices();
       } catch {
+        // อ่าน devices.json ไม่ได้ = เพิกถอนไม่ได้ → ไม่เริ่มเปลี่ยนอะไรเลย
         return false;
       }
     }
-    await this.saveSettings({ passwordHash: hash, passwordSalt: salt });
-    await this.revokeAllSessionsExcept(options.keepSessionToken);
-    return true;
+
+    // --- commit: เขียนรหัสใหม่ก่อน (ขั้นนี้ล้มเหลว = ยังไม่มีผลข้างเคียงอื่นให้ย้อน) ---
+    await this.writeSettingsAndSync(next);
+
+    let devicesRevoked = false;
+    try {
+      if (options.revokeDevices) {
+        this.revokeAllPairedDevices();
+        devicesRevoked = true;
+      }
+      await this.revokeAllSessionsExcept(options.keepSessionToken);
+      return true;
+    } catch {
+      // ขั้นหลังเขียนรหัสล้มเหลว → ย้อนทุกอย่างเพื่อไม่ให้เหลือสถานะครึ่งเดียวหรือ sign-out ที่อธิบายไม่ได้
+      if (devicesRevoked && devicesSnapshot) {
+        try {
+          this.writeDevices(devicesSnapshot);
+        } catch {
+          throw new Error('เปลี่ยนรหัสผ่านไม่สำเร็จ และกู้คืนรายการอุปกรณ์ที่จับคู่ไม่สำเร็จ กรุณาตรวจสอบ devices.json');
+        }
+      }
+      if (!(await this.restoreStoredCredentials(settings))) {
+        throw new Error('เปลี่ยนรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json');
+      }
+      return false;
+    }
+  }
+
+  /** ย้อน credential เดิมหลัง commit ล้มเหลว — อ่าน settings ล่าสุดแล้วแก้เฉพาะ hash/salt (ไม่ทับฟิลด์อื่น) */
+  private async restoreStoredCredentials(previous: Settings): Promise<boolean> {
+    try {
+      const current = await this.getSettings();
+      const restored: Settings = {
+        ...current,
+        passwordHash: previous.passwordHash,
+        passwordSalt: previous.passwordSalt,
+      };
+      if (previous.passwordHash === undefined) delete restored.passwordHash;
+      if (previous.passwordSalt === undefined) delete restored.passwordSalt;
+      await this.atomicWrite(this.file('settings.json'), JSON.stringify(restored, null, 2));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async options(): Promise<OptionsPayload> {
@@ -667,9 +743,9 @@ export class Store {
     await this.atomicWrite(this.file('sessions.json'), JSON.stringify(file, null, 2));
   }
 
-  /** Serialize การอ่าน-แก้-เขียน sessions.json ด้วยคิวร่วมต่อ DATA_DIR กัน token ของ login ที่สำเร็จหายจาก race */
-  private serializeSessionMutation<T>(task: () => Promise<T>): Promise<T> {
-    const key = dataRootKey(this.root);
+  /** Serialize การอ่าน-แก้-เขียน sessions.json ด้วยคิวร่วมต่อ DATA_DIR จริง กัน token ของ login ที่สำเร็จหายจาก race */
+  private async serializeSessionMutation<T>(task: () => Promise<T>): Promise<T> {
+    const key = await canonicalRootKey(this.root);
     const previous = sessionMutationQueues.get(key) ?? Promise.resolve();
     const run = previous.then(() => task(), () => task());
     const tail = run.then(() => undefined, () => undefined);
