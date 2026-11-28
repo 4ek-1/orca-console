@@ -600,7 +600,13 @@ async function handlePairingRedeem(ctx: ApiRouteContext): Promise<void> {
   }
 
   const userAgent = stringValue(ctx.req.headers['user-agent'], 120);
-  const result = ctx.store.redeemPairingCodeAtomic(code, deviceName, userAgent, ctx.now());
+  let result;
+  try {
+    result = ctx.store.redeemPairingCodeAtomic(code, deviceName, userAgent, ctx.now());
+  } catch {
+    sendJson(ctx.res, 500, { error: 'ไม่สามารถยกเลิกรหัสจับคู่ที่ใช้แล้วได้ กรุณาลองใหม่' });
+    return;
+  }
   if (!result.ok) {
     const after = ctx.rateLimiter.recordFailure(ctx.clientKey, ctx.isRemote, ctx.now());
     if (after.delayMs > 0) await ctx.delay(after.delayMs);
@@ -635,7 +641,12 @@ async function handlePairingCreate(ctx: ApiRouteContext): Promise<void> {
 }
 
 async function handlePairingPendingCancel(ctx: ApiRouteContext): Promise<void> {
-  ctx.store.cancelPendingPairing();
+  try {
+    ctx.store.cancelPendingPairing();
+  } catch {
+    sendJson(ctx.res, 500, { error: 'ไม่สามารถยกเลิกรหัสจับคู่ที่ค้างอยู่ได้' });
+    return;
+  }
   sendJson(ctx.res, 200, { ok: true });
 }
 

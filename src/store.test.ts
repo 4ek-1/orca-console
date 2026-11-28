@@ -1982,3 +1982,121 @@ test('Blocker 2: cross-process reset enforces offline ownership (exit 6), invali
   assert.equal(afterChange.ok, false);
   assert.equal(afterChange.ok ? '' : afterChange.code, 'PASSWORD_NOT_SET');
 });
+
+test('Blocker 2 I/O: pairing invalidation and strict session revocation fail closed with rollback', async () => {
+  // (1) cancelPendingPairing throws on deletion failure and redeemPairingCodeAtomic issues no pass
+  const pairFail = await newStore();
+  const created = pairFail.store.createPairingCode(1_000);
+  const origUnlinkSync = (fs as any).unlinkSync;
+  (fs as any).unlinkSync = (file: unknown) => {
+    if (String(file).includes('pending-pairing.json')) {
+      throw Object.assign(new Error('locked'), { code: 'EACCES' });
+    }
+    return origUnlinkSync(file);
+  };
+  try {
+    assert.throws(() => pairFail.store.cancelPendingPairing(), /locked/);
+    assert.throws(() => pairFail.store.redeemPairingCodeAtomic(created.code, 'มือถือ', 'Android', 1_100), /locked/);
+    assert.equal(pairFail.store.listPairedDevices().length, 0, 'no device pass may be issued when invalidation fails');
+  } finally {
+    (fs as any).unlinkSync = origUnlinkSync;
+  }
+
+  // (2) resetPassword fails closed if pending-pairing deletion fails and rolls back settings + sessions
+  const resetPairFail = await newStore();
+  await resetPairFail.store.setupPasswordAtomic('pair-fail-pass-1', { requirePasswordOnPc: false });
+  const activeSession = await resetPairFail.store.createSession(false, 'web', 'pc');
+  const pendingCode = resetPairFail.store.createPairingCode(2_000);
+  (fs as any).unlinkSync = (file: unknown) => {
+    if (String(file).includes('pending-pairing.json')) {
+      throw Object.assign(new Error('cannot delete pairing'), { code: 'EACCES' });
+    }
+    return origUnlinkSync(file);
+  };
+  let pairFailRes;
+  try {
+    pairFailRes = await resetPairFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_400_000_000 });
+  } finally {
+    (fs as any).unlinkSync = origUnlinkSync;
+  }
+  assert.equal(pairFailRes.ok, false);
+  if (!pairFailRes.ok) {
+    assert.equal(pairFailRes.code, 'PAIRING_REVOKE_FAILED');
+    assert.equal(pairFailRes.rollback?.passwordRestored, true);
+    assert.equal(pairFailRes.rollback?.sessionsRestored, 'restored');
+  }
+  const restoredPairSettings = await resetPairFail.store.getSettings();
+  assert.equal(restoredPairSettings.auth.requirePasswordOnPc, false);
+  assert.equal(await verifyPasswordAsync('pair-fail-pass-1', restoredPairSettings.passwordHash || '', restoredPairSettings.passwordSalt || ''), true);
+  assert.equal(await resetPairFail.store.verifySession(activeSession.token), true);
+  assert.equal(resetPairFail.store.redeemPairingCodeAtomic(pendingCode.code, 'มือถือ', 'Android', 2_100).ok, true);
+
+  // (3) When Commit 4 (audit write) fails after invalidating pending pairing, rollback restores pending-pairing.json
+  const auditPairRollback = await newStore();
+  await auditPairRollback.store.setupPasswordAtomic('pair-audit-pass-1');
+  const pendingRollback = auditPairRollback.store.createPairingCode(3_000);
+  const origWriteFile = (fsp as any).writeFile;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('security-audit.jsonl')) {
+      throw Object.assign(new Error('audit full'), { code: 'ENOSPC' });
+    }
+    return origWriteFile(file, ...args);
+  };
+  let auditRollbackRes;
+  try {
+    auditRollbackRes = await auditPairRollback.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_410_000_000 });
+  } finally {
+    (fsp as any).writeFile = origWriteFile;
+  }
+  assert.equal(auditRollbackRes.ok, false);
+  if (!auditRollbackRes.ok) {
+    assert.equal(auditRollbackRes.code, 'AUDIT_WRITE_FAILED');
+    assert.equal(auditRollbackRes.rollback?.pairingRestored, 'restored');
+  }
+  assert.equal(auditPairRollback.store.redeemPairingCodeAtomic(pendingRollback.code, 'มือถือ', 'Android', 3_100).ok, true);
+
+  // (4) Strict session read in resetPassword: read error or corrupt sessions.json fails closed without touching settings
+  const sessReadFail = await newStore();
+  await sessReadFail.store.setupPasswordAtomic('sess-read-pass-1');
+  await writeFile(path.join(sessReadFail.dir, 'sessions.json'), '{broken-sessions', 'utf8');
+  const corruptSessRes = await sessReadFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_420_000_000 });
+  assert.equal(corruptSessRes.ok, false);
+  assert.equal(corruptSessRes.ok ? '' : corruptSessRes.code, 'SESSIONS_REVOKE_FAILED');
+  assert.ok((await sessReadFail.store.getSettings()).passwordHash, 'settings untouched on corrupt sessions.json');
+
+  await writeFile(path.join(sessReadFail.dir, 'sessions.json'), JSON.stringify({ schemaVersion: 1, sessions: [] }), 'utf8');
+  const origReadFile = (fsp as any).readFile;
+  (fsp as any).readFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('sessions.json')) {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    }
+    return origReadFile(file, ...args);
+  };
+  let readErrSessRes;
+  try {
+    readErrSessRes = await sessReadFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_430_000_000 });
+  } finally {
+    (fsp as any).readFile = origReadFile;
+  }
+  assert.equal(readErrSessRes.ok, false);
+  assert.equal(readErrSessRes.ok ? '' : readErrSessRes.code, 'SESSIONS_REVOKE_FAILED');
+  assert.ok((await sessReadFail.store.getSettings()).passwordHash, 'settings untouched on sessions.json read error');
+
+  // (5) Existing empty sessions.json that fails to write must NOT be skipped on zero count -> fails & rolls back settings
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('sessions.json')) {
+      throw Object.assign(new Error('readonly sessions'), { code: 'EACCES' });
+    }
+    return origWriteFile(file, ...args);
+  };
+  let zeroWriteErrRes;
+  try {
+    zeroWriteErrRes = await sessReadFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_440_000_000 });
+  } finally {
+    (fsp as any).writeFile = origWriteFile;
+  }
+  assert.equal(zeroWriteErrRes.ok, false);
+  assert.equal(zeroWriteErrRes.ok ? '' : zeroWriteErrRes.code, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(zeroWriteErrRes.ok ? false : zeroWriteErrRes.rollback?.passwordRestored, true);
+  assert.ok((await sessReadFail.store.getSettings()).passwordHash, 'settings rolled back when confirming empty sessions.json write fails');
+});

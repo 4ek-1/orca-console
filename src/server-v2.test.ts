@@ -2127,3 +2127,42 @@ test('Blocker 2 E2E: CLI refuses while startServerV2 is live (exit 6), succeeds 
     200,
   );
 });
+
+test('Blocker 2 routes: DELETE /api/pairing/pending and POST /api/pairing/redeem fail closed with 500 when pairing deletion fails', async () => {
+  const store = await tempStore();
+  await setRemoteMode(store, 'tailscale-funnel');
+  const started = await startServerV2(store, {
+    port: 0,
+    publicDir: path.resolve('public'),
+    cliRunner: createFakeRunner(),
+    delay: async () => undefined,
+  });
+  servers.push(started.server);
+  const base = `http://127.0.0.1:${started.port}`;
+  const desktopCookie = await setupPassword(base);
+  const createRes = await post(base, '/api/pairing/create', {}, { cookie: desktopCookie });
+  assert.equal(createRes.status, 200);
+  const { code } = await createRes.json();
+
+  const origUnlinkSync = (fs as any).unlinkSync;
+  (fs as any).unlinkSync = (file: unknown) => {
+    if (String(file).includes('pending-pairing.json')) {
+      throw Object.assign(new Error('cannot remove pending pairing'), { code: 'EACCES' });
+    }
+    return origUnlinkSync(file);
+  };
+  try {
+    const delRes = await fetch(`${base}/api/pairing/pending`, {
+      method: 'DELETE',
+      headers: { cookie: desktopCookie, origin: base },
+    });
+    assert.equal(delRes.status, 500, 'DELETE /api/pairing/pending must not report 200 when deletion fails');
+
+    const redeemRes = await post(base, '/api/pairing/redeem', { code, deviceName: 'blocked-phone' }, proxyHeaders);
+    assert.equal(redeemRes.status, 500, 'POST /api/pairing/redeem must fail closed when invalidation fails');
+    assert.equal(redeemRes.headers.get('set-cookie'), null, 'no device cookie may be issued on failed invalidation');
+    assert.equal(store.listPairedDevices().length, 0, 'no device pass may be saved when invalidation fails');
+  } finally {
+    (fs as any).unlinkSync = origUnlinkSync;
+  }
+});

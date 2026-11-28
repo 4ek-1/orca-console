@@ -893,13 +893,53 @@ export class Store {
       };
     }
 
+    // Preflight ตรวจ sessions.json และ pending-pairing.json แบบ strict ก่อนแตะ settings.json
+    let preflightSessions: { exists: boolean; file: SessionsFile };
+    try {
+      preflightSessions = await this.readSessionsStrict();
+    } catch {
+      const auditWritten = await this.appendSecurityAudit({
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'failed',
+        code: 'SESSIONS_REVOKE_FAILED',
+      }, nowMs);
+      return {
+        ok: false,
+        code: 'SESSIONS_REVOKE_FAILED',
+        message: 'ไม่สามารถอ่านไฟล์เซสชัน (sessions.json) เพื่อยืนยันการล้างเซสชันได้ (รหัสผ่านยังไม่ถูกรีเซ็ต)',
+        auditWritten,
+      };
+    }
+
+    let previousPendingPairingRaw: string | null = null;
+    try {
+      previousPendingPairingRaw = await fsp.readFile(this.file(PENDING_PAIRING_FILE), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        const auditWritten = await this.appendSecurityAudit({
+          ts: nowIso,
+          event: 'password_reset',
+          trigger: options.trigger,
+          outcome: 'failed',
+          code: 'PAIRING_REVOKE_FAILED',
+        }, nowMs);
+        return {
+          ok: false,
+          code: 'PAIRING_REVOKE_FAILED',
+          message: 'ไม่สามารถอ่านไฟล์รหัสจับคู่ที่ค้างอยู่ (pending-pairing.json) เพื่อยืนยันการยกเลิกได้ (รหัสผ่านยังไม่ถูกรีเซ็ต)',
+          auditWritten,
+        };
+      }
+    }
+
     // --- Commit 1: เขียน settings.json (ลบ hash/salt + คืน requirePasswordOnPc = true) ---
     const previousState = {
       passwordHash: settings.passwordHash,
       passwordSalt: settings.passwordSalt,
       requirePasswordOnPc: settings.auth.requirePasswordOnPc,
     };
-    const previousSessions = await this.readSessions();
     try {
       await this.writeSettingsAndSync(nextSettings);
     } catch {
@@ -918,15 +958,22 @@ export class Store {
       };
     }
 
-    // --- Commit 2: ล้าง sessions.json ทั้งหมด (ไม่แตะ devices.json ตามคำตัดสินเจ้าของ D5) ---
+    // --- Commit 2: ล้าง sessions.json แบบ strict และยืนยันการเขียนจริง (ไม่แตะ devices.json ตาม D5) ---
+    let previousSessions: SessionsFile = preflightSessions.file;
     let revokedSessionCount = 0;
+    let sessionsModified = false;
     try {
-      revokedSessionCount = await this.revokeAllSessions();
+      const revoked = await this.revokeAllSessionsStrict();
+      previousSessions = revoked.previousSessions;
+      revokedSessionCount = revoked.revokedCount;
+      sessionsModified = revoked.hadFile || revoked.revokedCount > 0;
     } catch {
       const passwordRestored = await this.restoreStoredCredentials(previousState);
       const rollback: ChangePasswordRollbackStatus = {
         passwordRestored,
         devicesRestored: 'not_needed',
+        sessionsRestored: 'not_needed',
+        pairingRestored: 'not_needed',
         preservedConcurrentRevocations: 0,
         ...(passwordRestored ? {} : { details: ['กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ'] }),
       };
@@ -958,22 +1005,13 @@ export class Store {
       };
     }
 
-    // --- Commit 3: บันทึก cooldown/audit แบบ durable ใต้ reset lock — ถ้าเขียนไม่ได้ต้อง rollback และปฏิเสธ ---
+    // --- Commit 3: ยืนยันการลบรหัสจับคู่ที่ค้างอยู่ (pending-pairing.json) เป็นส่วนหนึ่งของ transaction ---
     try {
-      await this.persistSecurityAudit(auditEntries, {
-        ts: nowIso,
-        event: 'password_reset',
-        trigger: options.trigger,
-        outcome: 'succeeded',
-        revokedSessions: revokedSessionCount,
-        pairedDevicesUntouched: true,
-        previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
-        newRequirePasswordOnPc: true,
-      }, nowMs);
+      this.cancelPendingPairing();
     } catch {
       const passwordRestored = await this.restoreStoredCredentials(previousState);
       let sessionsRestored: 'not_needed' | 'restored' | 'failed' = 'not_needed';
-      if (revokedSessionCount > 0) {
+      if (sessionsModified) {
         try {
           await this.serializeSessionMutation(() => this.writeSessions(previousSessions));
           sessionsRestored = 'restored';
@@ -988,6 +1026,95 @@ export class Store {
         passwordRestored,
         devicesRestored: 'not_needed',
         sessionsRestored,
+        pairingRestored: 'not_needed',
+        preservedConcurrentRevocations: 0,
+        ...(details.length > 0 ? { details } : {}),
+      };
+      const code = !passwordRestored
+        ? 'ROLLBACK_FAILED'
+        : sessionsRestored === 'failed'
+          ? 'ROLLBACK_PARTIAL'
+          : 'PAIRING_REVOKE_FAILED';
+      const auditWritten = await this.appendSecurityAudit({
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'failed',
+        code,
+      }, nowMs);
+      if (!passwordRestored) {
+        return {
+          ok: false,
+          code: 'ROLLBACK_FAILED',
+          causeCode: 'PAIRING_REVOKE_FAILED',
+          message: sessionsRestored === 'failed'
+            ? 'ยกเลิกรหัสจับคู่ที่ค้างอยู่ไม่สำเร็จ และกู้คืนทั้งรหัสผ่านเดิมและเซสชันเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json และ sessions.json'
+            : 'ยกเลิกรหัสจับคู่ที่ค้างอยู่ไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json',
+          rollback,
+          auditWritten,
+        };
+      }
+      if (sessionsRestored === 'failed') {
+        return {
+          ok: false,
+          code: 'ROLLBACK_PARTIAL',
+          causeCode: 'PAIRING_REVOKE_FAILED',
+          message: 'ยกเลิกรหัสจับคู่ที่ค้างอยู่ไม่สำเร็จ กู้คืนรหัสผ่านเดิมแล้ว แต่กู้คืนเซสชันเดิมใน sessions.json ไม่สำเร็จ (เซสชันเดิมอาจถูกยกเลิกไปแล้ว)',
+          rollback,
+          auditWritten,
+        };
+      }
+      return {
+        ok: false,
+        code: 'PAIRING_REVOKE_FAILED',
+        causeCode: 'PAIRING_REVOKE_FAILED',
+        message: 'ไม่สามารถยกเลิกรหัสจับคู่ที่ค้างอยู่ (pending-pairing.json) ได้ จึงย้อนการรีเซ็ตรหัสผ่านกลับแล้ว',
+        rollback,
+        auditWritten,
+      };
+    }
+
+    // --- Commit 4: บันทึก cooldown/audit แบบ durable ใต้ reset lock — ถ้าเขียนไม่ได้ต้อง rollback และปฏิเสธ ---
+    try {
+      await this.persistSecurityAudit(auditEntries, {
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'succeeded',
+        revokedSessions: revokedSessionCount,
+        pairedDevicesUntouched: true,
+        previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
+        newRequirePasswordOnPc: true,
+      }, nowMs);
+    } catch {
+      const passwordRestored = await this.restoreStoredCredentials(previousState);
+      let sessionsRestored: 'not_needed' | 'restored' | 'failed' = 'not_needed';
+      if (sessionsModified) {
+        try {
+          await this.serializeSessionMutation(() => this.writeSessions(previousSessions));
+          sessionsRestored = 'restored';
+        } catch {
+          sessionsRestored = 'failed';
+        }
+      }
+      let pairingRestored: 'not_needed' | 'restored' | 'failed' = 'not_needed';
+      if (previousPendingPairingRaw !== null) {
+        try {
+          atomicWriteSync(this.file(PENDING_PAIRING_FILE), previousPendingPairingRaw);
+          pairingRestored = 'restored';
+        } catch {
+          pairingRestored = 'failed';
+        }
+      }
+      const details: string[] = [];
+      if (!passwordRestored) details.push('กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ');
+      if (sessionsRestored === 'failed') details.push('กู้คืนเซสชันเดิมลง sessions.json ไม่สำเร็จ (เซสชันเดิมอาจถูกยกเลิกไปแล้ว)');
+      if (pairingRestored === 'failed') details.push('กู้คืนรหัสจับคู่เดิมลง pending-pairing.json ไม่สำเร็จ');
+      const rollback: ChangePasswordRollbackStatus = {
+        passwordRestored,
+        devicesRestored: 'not_needed',
+        sessionsRestored,
+        pairingRestored,
         preservedConcurrentRevocations: 0,
         ...(details.length > 0 ? { details } : {}),
       };
@@ -1003,12 +1130,14 @@ export class Store {
           auditWritten: false,
         };
       }
-      if (sessionsRestored === 'failed') {
+      if (sessionsRestored === 'failed' || pairingRestored === 'failed') {
         return {
           ok: false,
           code: 'ROLLBACK_PARTIAL',
           causeCode: 'AUDIT_WRITE_FAILED',
-          message: 'บันทึกประวัติความปลอดภัยไม่สำเร็จ กู้คืนรหัสผ่านเดิมแล้ว แต่กู้คืนเซสชันเดิมใน sessions.json ไม่สำเร็จ (เซสชันเดิมอาจถูกยกเลิกไปแล้ว)',
+          message: sessionsRestored === 'failed'
+            ? 'บันทึกประวัติความปลอดภัยไม่สำเร็จ กู้คืนรหัสผ่านเดิมแล้ว แต่กู้คืนเซสชันเดิมใน sessions.json ไม่สำเร็จ (เซสชันเดิมอาจถูกยกเลิกไปแล้ว)'
+            : 'บันทึกประวัติความปลอดภัยไม่สำเร็จ กู้คืนรหัสผ่านและเซสชันเดิมแล้ว แต่กู้คืนรหัสจับคู่ค้างใน pending-pairing.json ไม่สำเร็จ',
           rollback,
           auditWritten: false,
         };
@@ -1023,8 +1152,6 @@ export class Store {
       };
     }
 
-    // --- Cleanup ---
-    this.cancelPendingPairing();
     return {
       ok: true,
       revokedSessionCount,
@@ -1449,15 +1576,42 @@ export class Store {
     return this.getSettings().then((settings) => evaluateWarnings(profile, settings, options, departmentList));
   }
 
+  /** อ่าน sessions.json แบบ strict สำหรับ resetPassword: อ่านไม่ได้หรือโครงสร้างเสียต้องโยน error (ห้ามตีความเป็นลิสต์ว่าง) */
+  private async readSessionsStrict(): Promise<{ exists: boolean; file: SessionsFile }> {
+    let text: string;
+    try {
+      text = await fsp.readFile(this.file('sessions.json'), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { exists: false, file: { schemaVersion: 1, sessions: [] } };
+      }
+      throw error;
+    }
+    const raw = JSON.parse(text);
+    if (!isObject(raw) || !Array.isArray(raw.sessions)) {
+      throw new Error('ไฟล์ sessions.json มีรูปแบบไม่ถูกต้อง');
+    }
+    const sessions: SessionRecord[] = [];
+    for (const entry of raw.sessions) {
+      if (
+        !isObject(entry)
+        || typeof entry.tokenHash !== 'string'
+        || typeof entry.createdAt !== 'number'
+        || !Number.isFinite(entry.createdAt)
+        || typeof entry.expiresAt !== 'number'
+        || !Number.isFinite(entry.expiresAt)
+      ) {
+        throw new Error('รายการใน sessions.json มีรูปแบบไม่ถูกต้อง');
+      }
+      sessions.push(entry as SessionRecord);
+    }
+    return { exists: true, file: { schemaVersion: 1, sessions } };
+  }
+
   private async readSessions(): Promise<SessionsFile> {
     try {
-      const raw = JSON.parse(await fsp.readFile(this.file('sessions.json'), 'utf8'));
-      if (!isObject(raw) || !Array.isArray(raw.sessions)) return { schemaVersion: 1, sessions: [] };
-      const sessions = raw.sessions.filter((entry: any): entry is SessionRecord => isObject(entry)
-        && typeof entry.tokenHash === 'string'
-        && typeof entry.createdAt === 'number'
-        && typeof entry.expiresAt === 'number');
-      return { schemaVersion: 1, sessions };
+      const { file } = await this.readSessionsStrict();
+      return file;
     } catch {
       return { schemaVersion: 1, sessions: [] };
     }
@@ -1597,6 +1751,22 @@ export class Store {
     });
   }
 
+  /** ล้างเซสชันรหัสผ่านทั้งหมดแบบ strict สำหรับ resetPassword: อ่าน strict และยืนยันการเขียนจริงเมื่อมีไฟล์อยู่ */
+  private async revokeAllSessionsStrict(): Promise<{
+    revokedCount: number;
+    previousSessions: SessionsFile;
+    hadFile: boolean;
+  }> {
+    return this.serializeSessionMutation(async () => {
+      const { exists, file } = await this.readSessionsStrict();
+      const revokedCount = file.sessions.length;
+      if (exists || revokedCount > 0) {
+        await this.writeSessions({ schemaVersion: 1, sessions: [] });
+      }
+      return { revokedCount, previousSessions: file, hadFile: exists };
+    });
+  }
+
   async revokeAllSessions(): Promise<number> {
     return this.revokeAllSessionsExcept();
   }
@@ -1650,11 +1820,13 @@ export class Store {
     return { code: formatPairingCode(normalized), expiresAt: new Date(expiresAt).toISOString() };
   }
 
+  /** ลบ pending-pairing.json แบบ fail-closed: ยอมรับเฉพาะ ENOENT; error อื่นต้องโยนต่อเพื่อไม่ให้ถือว่ายกเลิกสำเร็จ */
   cancelPendingPairing(): void {
     try {
-      fs.rmSync(this.file(PENDING_PAIRING_FILE), { force: true });
-    } catch {
-      // ลบไม่ได้ก็ไม่มีรหัสค้างให้แลก
+      fs.unlinkSync(this.file(PENDING_PAIRING_FILE));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
     }
   }
 
