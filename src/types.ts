@@ -42,6 +42,7 @@ export type ResetPasswordErrorCode =
   | 'SETTINGS_INVALID_PATH'
   | 'SETTINGS_WRITE_FAILED'
   | 'SESSIONS_REVOKE_FAILED'
+  | 'ROLLBACK_PARTIAL'
   | 'ROLLBACK_FAILED';
 
 export type ResetPasswordResult =
@@ -291,6 +292,8 @@ export interface ChangePasswordRollbackStatus {
   passwordRestored: boolean;
   /** 'not_needed' = ยังไม่เคยล้าง devices.json · 'restored' = กู้คืนรายการอุปกรณ์สำเร็จ · 'failed' = กู้คืน devices.json ไม่สำเร็จ */
   devicesRestored: 'not_needed' | 'restored' | 'failed';
+  /** 'not_needed' = ยังไม่เคยล้าง sessions.json · 'restored' = กู้คืนเซสชันสำเร็จ · 'failed' = กู้คืน sessions.json ไม่สำเร็จ */
+  sessionsRestored?: 'not_needed' | 'restored' | 'failed';
   /** จำนวนอุปกรณ์ที่ถูกเพิกถอนรายเครื่องแทรกระหว่างทางและไม่ถูกคืนชีพตอน rollback */
   preservedConcurrentRevocations: number;
   /** รายละเอียดเพิ่มเติมเฉพาะข้อผิดพลาดตอน rollback (ไม่มี path ภายในเครื่องหรือ stack trace) */

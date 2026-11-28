@@ -1671,11 +1671,32 @@ test('Blocker 4: reset audit fails safe on read/write I/O errors and rotation pr
   assert.ok((await readFail.store.getSettings()).passwordHash, 'settings must remain untouched on audit read error');
   assert.equal(await readFail.store.verifySession(sessionReadFail.token), true);
 
-  // (2) Corrupt audit line fails safe as AUDIT_UNAVAILABLE (cannot bypass cooldown via corrupted file)
-  await writeFile(path.join(readFail.dir, 'security-audit.jsonl'), '{corrupt-line\n', 'utf8');
-  const corruptAuditRes = await readFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
-  assert.equal(corruptAuditRes.ok, false);
-  assert.equal(corruptAuditRes.ok ? '' : corruptAuditRes.code, 'AUDIT_UNAVAILABLE');
+  // (2) Corrupt audit line AND malformed valid-JSON reset records fail safe as AUDIT_UNAVAILABLE
+  const auditFile = path.join(readFail.dir, 'security-audit.jsonl');
+  for (const badLine of [
+    '{corrupt-line',
+    JSON.stringify({ ts: 'not-a-valid-date', event: 'password_reset', trigger: 'local-cli', outcome: 'succeeded' }),
+    JSON.stringify({ ts: '2026-01-01T00:00:00.000Z', event: 'password_reset', trigger: 'local-cli' }),
+    JSON.stringify({ ts: '2026-01-01T00:00:00.000Z', event: 'password_reset', trigger: 'local-cli', outcome: 'bogus' }),
+  ]) {
+    await writeFile(auditFile, `${badLine}\n`, 'utf8');
+    const badAuditRes = await readFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
+    assert.equal(badAuditRes.ok, false, `must fail closed for malformed audit record: ${badLine}`);
+    assert.equal(badAuditRes.ok ? '' : badAuditRes.code, 'AUDIT_UNAVAILABLE');
+  }
+
+  // (2b) Policy audit writer must preserve unreadable/malformed audit contents instead of skipping/rewriting them
+  const badRecordPayload = JSON.stringify({ ts: 'not-a-date', event: 'password_reset', trigger: 'local-cli', outcome: 'succeeded' }) + '\n';
+  await writeFile(auditFile, badRecordPayload, 'utf8');
+  const policyWhileCorrupt = await readFail.store.setRequirePasswordOnPc(false, {
+    currentPassword: 'audit-read-pass-1',
+    nowMs: 1_700_000_000_000,
+  });
+  assert.equal(policyWhileCorrupt.ok, true);
+  assert.equal(await readFile(auditFile, 'utf8'), badRecordPayload, 'audit writer must not rewrite or erase malformed lines');
+  const stillBlocked = await readFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
+  assert.equal(stillBlocked.ok, false);
+  assert.equal(stillBlocked.ok ? '' : stillBlocked.code, 'AUDIT_UNAVAILABLE');
 
   // (3) Audit write failure rolls back settings + sessions and returns AUDIT_WRITE_FAILED (never ok: true)
   const writeFail = await newStore();
@@ -1701,11 +1722,86 @@ test('Blocker 4: reset audit fails safe on read/write I/O errors and rotation pr
     assert.equal(writeErrRes.code, 'AUDIT_WRITE_FAILED');
     assert.equal(writeErrRes.auditWritten, false);
     assert.equal(writeErrRes.rollback?.passwordRestored, true);
+    assert.equal(writeErrRes.rollback?.sessionsRestored, 'restored');
   }
   const restored = await writeFail.store.getSettings();
   assert.equal(restored.auth.requirePasswordOnPc, false);
   assert.equal(await verifyPasswordAsync('audit-write-pass-1', restored.passwordHash || '', restored.passwordSalt || ''), true);
   assert.equal(await writeFail.store.verifySession(sessionWriteFail.token), true);
+
+  // (3b) Double-failure branch: audit write fails AND session restoration fails -> ROLLBACK_PARTIAL
+  const partialFail = await newStore();
+  await partialFail.store.setupPasswordAtomic('audit-partial-pass-1');
+  const lostSession = await partialFail.store.createSession(false, 'web', 'pc');
+  let sessionWriteCount = 0;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    const p = String(file);
+    if (p.includes('security-audit.jsonl')) {
+      const err: NodeJS.ErrnoException = new Error('disk full');
+      err.code = 'ENOSPC';
+      throw err;
+    }
+    if (p.includes('sessions.json')) {
+      sessionWriteCount += 1;
+      if (sessionWriteCount >= 2) {
+        const err: NodeJS.ErrnoException = new Error('session restore failed');
+        err.code = 'EIO';
+        throw err;
+      }
+    }
+    return origWriteFile(file, ...args);
+  };
+  let partialRes;
+  try {
+    partialRes = await partialFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
+  } finally {
+    (fsp as any).writeFile = origWriteFile;
+  }
+  assert.equal(partialRes.ok, false);
+  if (!partialRes.ok) {
+    assert.equal(partialRes.code, 'ROLLBACK_PARTIAL');
+    assert.equal(partialRes.causeCode, 'AUDIT_WRITE_FAILED');
+    assert.equal(partialRes.rollback?.passwordRestored, true);
+    assert.equal(partialRes.rollback?.sessionsRestored, 'failed');
+    assert.ok(partialRes.rollback?.details?.some((d) => d.includes('sessions.json')));
+    assert.match(partialRes.message, /sessions\.json/);
+  }
+  assert.equal(await partialFail.store.verifySession(lostSession.token), false, 'sessions were lost during failed rollback');
+  const partialSettings = await partialFail.store.getSettings();
+  assert.equal(await verifyPasswordAsync('audit-partial-pass-1', partialSettings.passwordHash || '', partialSettings.passwordSalt || ''), true);
+
+  // (3c) Triple-failure branch: audit write fails AND both settings restore and session restore fail -> ROLLBACK_FAILED
+  const totalFail = await newStore();
+  await totalFail.store.setupPasswordAtomic('audit-total-pass-1');
+  await totalFail.store.createSession(false, 'web', 'pc');
+  let totalSettingsWrites = 0;
+  let totalSessionWrites = 0;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    const p = String(file);
+    if (p.includes('security-audit.jsonl')) throw Object.assign(new Error('audit io'), { code: 'EIO' });
+    if (p.includes('settings.json')) {
+      totalSettingsWrites += 1;
+      if (totalSettingsWrites >= 2) throw Object.assign(new Error('settings restore io'), { code: 'EIO' });
+    }
+    if (p.includes('sessions.json')) {
+      totalSessionWrites += 1;
+      if (totalSessionWrites >= 2) throw Object.assign(new Error('session restore io'), { code: 'EIO' });
+    }
+    return origWriteFile(file, ...args);
+  };
+  let totalRes;
+  try {
+    totalRes = await totalFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
+  } finally {
+    (fsp as any).writeFile = origWriteFile;
+  }
+  assert.equal(totalRes.ok, false);
+  if (!totalRes.ok) {
+    assert.equal(totalRes.code, 'ROLLBACK_FAILED');
+    assert.equal(totalRes.causeCode, 'AUDIT_WRITE_FAILED');
+    assert.equal(totalRes.rollback?.passwordRestored, false);
+    assert.equal(totalRes.rollback?.sessionsRestored, 'failed');
+  }
 
   // (4) Rotation preserves in-window succeeded resets even after 500+ policy/rate-limited events
   const rot = await newStore();

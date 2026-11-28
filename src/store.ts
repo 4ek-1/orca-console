@@ -647,7 +647,21 @@ export class Store {
     return { passwordHash: hash, passwordSalt: salt };
   }
 
+  private isValidSecurityAuditEntry(parsed: unknown): parsed is SecurityAuditEntry {
+    if (!isObject(parsed)) return false;
+    if (typeof parsed.ts !== 'string' || !parsed.ts.trim() || !Number.isFinite(Date.parse(parsed.ts))) return false;
+    if (parsed.event !== 'password_reset' && parsed.event !== 'pc_password_policy_changed') return false;
+    if (parsed.trigger !== 'tray-dialog' && parsed.trigger !== 'local-cli' && parsed.trigger !== 'pc-http-policy') {
+      return false;
+    }
+    if (parsed.outcome !== 'succeeded' && parsed.outcome !== 'failed' && parsed.outcome !== 'rate_limited') {
+      return false;
+    }
+    return true;
+  }
+
   async readSecurityAudit(options: { strict?: boolean } = {}): Promise<SecurityAuditEntry[]> {
+    const strict = options.strict !== false;
     const raw = await fsp.readFile(this.file(SECURITY_AUDIT_FILE), 'utf8').catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return '';
       throw error;
@@ -661,12 +675,12 @@ export class Store {
       try {
         parsed = JSON.parse(trimmed);
       } catch (error) {
-        if (options.strict) throw error;
+        if (strict) throw error;
         continue;
       }
-      if (isObject(parsed) && typeof parsed.ts === 'string' && typeof parsed.event === 'string') {
-        entries.push(parsed as SecurityAuditEntry);
-      } else if (options.strict) {
+      if (this.isValidSecurityAuditEntry(parsed)) {
+        entries.push(parsed);
+      } else if (strict) {
         throw new Error('บันทึกความปลอดภัยมีรูปแบบไม่ถูกต้อง');
       }
     }
@@ -707,8 +721,8 @@ export class Store {
 
   private async appendSecurityAudit(entry: SecurityAuditEntry, nowMs: number = Date.now()): Promise<boolean> {
     try {
-      // ห้าม fallback เป็น [] เมื่ออ่านไฟล์ไม่ได้ เพื่อไม่ให้เขียนทับประวัติ cooldown เดิม
-      const existing = await this.readSecurityAudit({ strict: false });
+      // อ่านแบบ strict เสมอ: ห้ามข้ามบรรทัดเสียแล้วเขียนทับไฟล์เดิม เพื่อคงหลักฐานให้ resetPassword ปฏิเสธแบบ fail-closed
+      const existing = await this.readSecurityAudit({ strict: true });
       await this.persistSecurityAudit(existing, entry, nowMs);
       return true;
     } catch {
@@ -958,21 +972,43 @@ export class Store {
       }, nowMs);
     } catch {
       const passwordRestored = await this.restoreStoredCredentials(previousState);
+      let sessionsRestored: 'not_needed' | 'restored' | 'failed' = 'not_needed';
       if (revokedSessionCount > 0) {
-        await this.serializeSessionMutation(() => this.writeSessions(previousSessions)).catch(() => undefined);
+        try {
+          await this.serializeSessionMutation(() => this.writeSessions(previousSessions));
+          sessionsRestored = 'restored';
+        } catch {
+          sessionsRestored = 'failed';
+        }
       }
+      const details: string[] = [];
+      if (!passwordRestored) details.push('กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ');
+      if (sessionsRestored === 'failed') details.push('กู้คืนเซสชันเดิมลง sessions.json ไม่สำเร็จ (เซสชันเดิมอาจถูกยกเลิกไปแล้ว)');
       const rollback: ChangePasswordRollbackStatus = {
         passwordRestored,
         devicesRestored: 'not_needed',
+        sessionsRestored,
         preservedConcurrentRevocations: 0,
-        ...(passwordRestored ? {} : { details: ['กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ'] }),
+        ...(details.length > 0 ? { details } : {}),
       };
       if (!passwordRestored) {
         return {
           ok: false,
           code: 'ROLLBACK_FAILED',
           causeCode: 'AUDIT_WRITE_FAILED',
-          message: 'บันทึกประวัติการรีเซ็ตรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json',
+          message: sessionsRestored === 'failed'
+            ? 'บันทึกประวัติความปลอดภัยไม่สำเร็จ และกู้คืนทั้งรหัสผ่านเดิมและเซสชันเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json และ sessions.json'
+            : 'บันทึกประวัติการรีเซ็ตรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json',
+          rollback,
+          auditWritten: false,
+        };
+      }
+      if (sessionsRestored === 'failed') {
+        return {
+          ok: false,
+          code: 'ROLLBACK_PARTIAL',
+          causeCode: 'AUDIT_WRITE_FAILED',
+          message: 'บันทึกประวัติความปลอดภัยไม่สำเร็จ กู้คืนรหัสผ่านเดิมแล้ว แต่กู้คืนเซสชันเดิมใน sessions.json ไม่สำเร็จ (เซสชันเดิมอาจถูกยกเลิกไปแล้ว)',
           rollback,
           auditWritten: false,
         };
