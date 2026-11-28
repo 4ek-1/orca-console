@@ -25,6 +25,7 @@ Index: [`docs/HANDBOOK.md`](../HANDBOOK.md) · Security: [`security.md`](./secur
 ```sh
 npm install
 npm start
+npm run reset-password    # รีเซ็ตรหัสผ่านบนคอมหลักแบบออฟไลน์ (หลัง build; ต้องยืนยันพิมพ์ RESET)
 ```
 
 - `npm start` = `npm run build` (tsc → `dist/`) แล้ว `node dist/server.js`
@@ -73,14 +74,14 @@ npm test
 
 เทสต์นี้จะ build ก่อน แล้วรัน `node --test` กับ 4 ไฟล์:
 `dist/app.test.js`, `dist/store.test.js`, `dist/adapters/adapters.test.js`, `dist/server-v2.test.js`
-(ณ เวอร์ชัน 2.0.0 มี 180 เทสต์)
+(ณ เวอร์ชัน 2.0.0 มี 189 เทสต์)
 
 ```sh
 cd src-tauri
 cargo test
 ```
 
-เทสต์ Rust อยู่ใน `lib.rs`, `server_manager.rs` และ `tray.rs` (ณ เวอร์ชัน 2.0.0 มี 26 เทสต์).
+เทสต์ Rust อยู่ใน `lib.rs`, `server_manager.rs` และ `tray.rs` (ณ เวอร์ชัน 2.0.0 มี 30 เทสต์).
 เทสต์ที่ spawn Node จะข้ามถ้าเครื่องไม่มี Node ที่ตำแหน่งที่เทสต์ตรวจ.
 
 คำสั่งเสริม:
@@ -117,7 +118,8 @@ npm run tauri:build            # release build เปิด updater artifacts (�
 | มือถือกดสร้างรหัสจับคู่/สลับโหมดไม่ได้ | เป็น PC-only ตามดีไซน์; ต้องทำบนคอมหลัก |
 | `429` | ติด rate limit/lockout; รอตาม `Retry-After` (สูงสุด 15 นาที หรือ bucket รวม 10 นาที) |
 | เดสก์ท็อปขึ้น “เริ่มเซิร์ฟเวอร์ไม่สำเร็จ” | พอร์ตถูกใช้อยู่ (เช่น `npm start` ค้าง/`node.exe` เก่า) หรือ health ของโปรเซสอื่น; ปิดโปรเซสที่ยึดพอร์ต |
-| ขึ้น Dialog “ต้องติดตั้ง Node.js 22” | ติดตั้ง Node.js 22 ขึ้นไปด้วยตำแหน่งเริ่มต้นของตัวติดตั้ง Windows |
+| ลืมรหัสผ่าน | ทำได้เฉพาะบนเครื่องคอมหลัก: รุ่น Windows คลิกขวา System Tray → **“รีเซ็ตรหัสผ่าน…”** แล้วกดยืนยัน; รุ่น Web รัน `npm run reset-password` แล้วพิมพ์ `RESET` (ล้างเซสชันรหัสผ่านทั้งหมด คงมือถือที่จับคู่ไว้; อย่าแก้ `settings.json` ด้วยมือ) |
+| ขึ้น Dialog “ต้องติดตั้ง Node.js 22” | ติดตั้ง Node.js 22 LTS 64-bit ด้วยตำแหน่งเริ่มต้นใน Program Files จาก nodejs.org (Node ที่ลงผ่าน nvm/fnm/Volta/scoop หรือโฟลเดอร์อื่นจะไม่ถูกค้นพบ — ดู [`known-issues.md`](./known-issues.md) §8) |
 | ขึ้น Dialog “ไม่พบไฟล์เซิร์ฟเวอร์” | รุ่นติดตั้งให้ติดตั้งใหม่จาก GitHub Releases ส่วน dev ให้รัน `npm run build` |
 | Cloudflare เปิดไม่ได้ | ตรวจ Named Tunnel, Host ของโดเมน, Protect with Access ใน connector และ HTTPS ที่ edge |
 | Tailscale เปิดไม่ได้ | ยังไม่ล็อกอิน/ไม่เปิด MagicDNS/HTTPS/Funnel ACL; ดู `setupSteps` ในสถานะ |

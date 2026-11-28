@@ -35,13 +35,14 @@ Orca Console เป็น **หน้าจัดการทีมเอเจ�
 
 | ไฟล์ | หน้าที่ |
 |---|---|
-| `src/types.ts` | สัญญาข้อมูลกลาง Schema v2: `Settings`, `Profile`, `ActiveProfile`, `PairedDeviceRecord`, `SessionRecord`, `SundayThresholds`, `Choice`, `BlockedRule`, `ChangePasswordResult` และค่าคงที่ (อายุเซสชัน, อายุรหัสจับคู่, ขอบเขตรหัสผ่าน) ห้ามเปลี่ยนชื่อฟิลด์โดยไม่แก้ทุกฝ่าย |
-| `src/migration.ts` | แปลง v1 → v2 และ normalize ค่า (`migrateSettings`, `migrateProfile`, `defaultSettings`, `defaultProfile`) เติมค่าเริ่มต้นที่ปลอดภัย, บังคับ `server.bindHost = '127.0.0.1'`, ตรวจ `passwordHash`/`passwordSalt` แบบ fail-closed (`validateStoredCredentials`) |
-| `src/store.ts` | `Store` ชั้นข้อมูลจริง: `init()` (สร้างโฟลเดอร์ + migrate + สำรอง `backups/pre-v2-*`), settings read/write แบบ atomic, sessions (เก็บ hash), devices (เก็บ hash), pairing code, `changePassword` แบบ all-or-nothing + rollback, profiles/`active-profile.json`, `exportBackup`/`importBackup` |
+| `src/types.ts` | สัญญาข้อมูลกลาง Schema v2: `Settings`, `AuthSettings`, `Profile`, `ActiveProfile`, `PairedDeviceRecord`, `SessionRecord`, `SundayThresholds`, `Choice`, `BlockedRule`, `ChangePasswordResult`, `ResetPasswordOptions`/`ResetPasswordResult`, `SecurityAuditEntry` และค่าคงที่ (อายุเซสชัน, อายุรหัสจับคู่, ขอบเขตรหัสผ่าน, `RESET_*`, `SECURITY_AUDIT_MAX_ENTRIES`) ห้ามเปลี่ยนชื่อฟิลด์โดยไม่แก้ทุกฝ่าย |
+| `src/migration.ts` | แปลง v1 → v2 และ normalize ค่า (`migrateSettings`, `migrateProfile`, `defaultSettings`, `defaultAuth`, `defaultProfile`) เติมค่าเริ่มต้นที่ปลอดภัย (`auth.requirePasswordOnPc = true`), บังคับ `server.bindHost = '127.0.0.1'`, ตรวจ `passwordHash`/`passwordSalt` แบบ fail-closed (`validateStoredCredentials`) |
+| `src/store.ts` | `Store` ชั้นข้อมูลจริง: `init()` (สร้างโฟลเดอร์ + migrate + สำรอง `backups/pre-v2-*`), settings read/write แบบ atomic ใต้คิว + cross-process `settings.lock`, sessions (เก็บ hash), devices (เก็บ hash), pairing code, `changePassword` แบบ all-or-nothing + rollback, `setRequirePasswordOnPc`, `resetPassword` (ล้าง `sessions.json` + คง `devices.json` + cooldown 60 วิ / 3 ใน 15 นาที + `security-audit.jsonl`), profiles/`active-profile.json`, `exportBackup`/`importBackup` |
+| `src/reset-password-cli.ts` | ตัวช่วยรีเซ็ตรหัสผ่านออฟไลน์ (`npm run reset-password` หรือเรียกจาก Tauri Tray ด้วย `--yes-physical-confirm --json`) — ไม่มี HTTP route; ตรวจ TTY + พิมพ์ `RESET` เมื่อรันมือ; exit codes `0` (สำเร็จ), `2` (ยกเลิก/ไม่ยืนยัน), `3` (`SETTINGS_CORRUPT`), `4` (`RESET_RATE_LIMITED`), `5` (`PASSWORD_NOT_SET`), `1` (ข้อผิดพลาดอื่น) |
 | `src/policy.ts` | allowed read roots + `validateAllowedReadPath` (กัน UNC/device path/symlink escape), `sanitizeOptionsPayload`, `validateProfileInput`/`validateProfile` (ขอบเขต 0..11 ตัวเลือก — สูงสุด 11 = หลัก 1 + สำรอง 10, escalation 1..10, swarm 2..5, quota guard 0..90), `evaluateWarnings`, `resolveModelSlug`, `isBlocked` |
-| `src/rate-limit.ts` | `InMemoryAuthRateLimiter` ใช้ร่วมกันระหว่าง login, pairing redeem และการตรวจรหัสผ่านเดิมของ change-password: นับผลล้มเหลวในหน้าต่าง 10 นาที, ล็อก 15 นาทีเมื่อครบ 5 ครั้ง, progressive delay, bucket รวมสำหรับ request ระยะไกล |
-| `src/routes.ts` | route table 27 เส้นทาง + handler ทั้งหมด, `readJsonBody` พร้อมขีดจำกัดขนาด, cookie helpers, error classes (`PayloadTooLargeError`, `InvalidJsonError`, `UnsupportedMediaTypeError`), การตรวจ PC-only ภายใน handler |
-| `src/server-v2.ts` | HTTP server จริง: Gate 0–3, `isLoopbackDirect`, `getClientKey`, การอ่าน cookie/Bearer, static file server ของ `public/`, บังคับ bind `127.0.0.1` (`startServerV2`) |
+| `src/rate-limit.ts` | `InMemoryAuthRateLimiter` ใช้ร่วมกันระหว่าง login, pairing redeem, change-password (รหัสผ่านเดิม) และ `POST /api/auth/pc-policy` (ตอนปิด): นับผลล้มเหลวในหน้าต่าง 10 นาที, ล็อก 15 นาทีเมื่อครบ 5 ครั้ง, progressive delay, bucket รวมสำหรับ request ระยะไกล |
+| `src/routes.ts` | route table 28 เส้นทาง + handler ทั้งหมด (รวม `POST /api/auth/pc-policy`; ไม่มี HTTP reset route), `readJsonBody` พร้อมขีดจำกัดขนาด, cookie helpers, error classes (`PayloadTooLargeError`, `InvalidJsonError`, `UnsupportedMediaTypeError`), การตรวจ PC-only ภายใน handler |
+| `src/server-v2.ts` | HTTP server จริง: Gate 0–3, `isLoopbackDirect`, `getClientKey`, การอ่าน cookie/Bearer และ `loopback-bypass` เฉพาะ PC เมื่อ `requirePasswordOnPc === false` (และ settings ปกติ), static file server ของ `public/`, บังคับ bind `127.0.0.1` (`startServerV2`) |
 | `src/server.ts` | entry point ของ `npm start`: สร้าง `Store`, `init()`, `startServerV2()` และพิมพ์ URL ออกมา; ยังเก็บ `createAppServer` รุ่นเก่าไว้ให้ `src/app.test.ts` เท่านั้น |
 | `src/app.ts` | โค้ด v1 เดิม (Store/validation/warnings แบบเก่า) ใช้เฉพาะ legacy server และ `src/app.test.ts` **ไม่ใช่เส้นทาง production ของ `npm start`** |
 
@@ -61,9 +62,9 @@ Orca Console เป็น **หน้าจัดการทีมเอเจ�
 
 | ไฟล์ | หน้าที่ |
 |---|---|
-| `public/index.html` | โครงหน้า login 2 แท็บ (จับคู่ / รหัสผ่าน), shell หลัก, top/bottom nav, toast/modal root; โหลด script ทุกตัวจากเครื่องเอง |
-| `public/app.js` | controller หลัก: state, API client (`App.api`), auth/setup/pairing, `#pair=<code>` (ล้าง hash ทันที), โหลด `/api/state`, บันทึกโปรไฟล์/แผนก/รายการห้ามใช้/การตั้งค่า, โควตา, อุปกรณ์, สำรองข้อมูล, เปลี่ยนรหัสผ่าน, ตรวจอัปเดต, เปิดโฟลเดอร์ข้อมูล |
-| `public/components/settings-panel.js` | หน้าตั้งค่า: เส้นทางแหล่งข้อมูลและตัวควบคุมประตูอยู่บน PC, จับคู่มือถือ/รายชื่ออุปกรณ์/เพิกถอน pass, ส่วนโปรแกรม Windows, ความปลอดภัย/สำรองข้อมูล |
+| `public/index.html` | โครงหน้า login 2 แท็บ (จับคู่ / รหัสผ่าน), ช่องติ๊กเสริมไม่ถามรหัสบนคอมตอน setup, ลิงก์คำแนะนำ “ลืมรหัสผ่าน?” เฉพาะ PC, shell หลัก, ป้าย “เข้าอัตโนมัติบนคอมนี้”, top/bottom nav, toast/modal root; โหลด script ทุกตัวจากเครื่องเอง |
+| `public/app.js` | controller หลัก: state, API client (`App.api`), auth/setup/pairing/pc-policy, Modal คำแนะนำรีเซ็ตรหัสผ่าน (ไม่ยิง API/IPC), `#pair=<code>` (ล้าง hash ทันที), โหลด `/api/state`, บันทึกโปรไฟล์/แผนก/รายการห้ามใช้/การตั้งค่า, โควตา, อุปกรณ์, สำรองข้อมูล, เปลี่ยนรหัสผ่าน, ตรวจอัปเดต, เปิดโฟลเดอร์ข้อมูล |
+| `public/components/settings-panel.js` | หน้าตั้งค่า: เส้นทางแหล่งข้อมูลและตัวควบคุมประตูอยู่บน PC (ปุ่ม radio เลือกตามโหมดจริงจากเซิร์ฟเวอร์เมื่อเปิดหน้า), จับคู่มือถือ/รายชื่ออุปกรณ์/เพิกถอน pass, ส่วนโปรแกรม Windows, ความปลอดภัย (สวิตช์ PC-only “ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก” + คำแนะนำรีเซ็ต)/สำรองข้อมูล |
 | `public/components/pairing-modal.js` | QR + รหัสจับคู่ + นับถอยหลัง (สร้าง QR ในเครื่อง) |
 | `public/components/qr-svg.js` | ตัวสร้าง QR SVG แบบ offline 100% (ไม่เรียก API/CDN) |
 | `public/components/department-card.js`, `choice-list.js`, `departments-panel.js`, `blocked-panel.js`, `quota-strip.js` | UI ของแผนก/ตัวเลือก/รายการห้ามใช้/แถบโควตา |
@@ -77,9 +78,9 @@ Frontend ไม่มี build step: `npm run build` แปลงเฉพาะ
 | ไฟล์ | หน้าที่ |
 |---|---|
 | `src-tauri/src/main.rs` | เรียก `orca_console_lib::run()`; ซ่อนหน้าต่างคอนโซลใน release |
-| `src-tauri/src/lib.rs` | bootstrap ทั้งหมด: ตรวจ Node, เตรียม data dir, spawn backend, poll health, เปิด WebView2, Tauri commands (`desktop_version`, autostart, update, open data dir), single-instance, ปิดหน้าต่าง = ซ่อนลง Tray, ออกจากโปรแกรม = ปิด backend |
-| `src-tauri/src/server_manager.rs` | ตรวจ Node 22+ ที่ตำแหน่งมาตรฐานของ Windows, resolve backend/data dir, อ่านพอร์ตจาก `settings.json`, spawn หลังตรวจพอร์ตว่าง, health check ผ่าน TCP + ตรวจ PID ของ child, หยุด child |
-| `src-tauri/src/tray.rs` | เมนู System Tray ภาษาไทย: เปิดโปรแกรม, สถานะโหมด + พอร์ต, คัดลอกลิงก์มือถือ, ตรวจอัปเดต, autostart, ออกจากโปรแกรม; รีเฟรชทุก 5 วินาที |
+| `src-tauri/src/lib.rs` | bootstrap ทั้งหมด: ตรวจ Node, เตรียม data dir, spawn backend, poll health, เปิด WebView2, 4 Tauri commands (`desktop_autostart_get`, `desktop_autostart_set`, `desktop_prompt_update_check`, `desktop_open_data_dir`), `prompt_password_reset` จาก Tray เท่านั้น (ไม่เป็น IPC command), single-instance, ปิดหน้าต่าง = ซ่อนลง Tray, ออกจากโปรแกรม = ปิด backend |
+| `src-tauri/src/server_manager.rs` | ตรวจ Node 22+ ที่ตำแหน่งมาตรฐานของ Windows, resolve backend/data dir, อ่านพอร์ตจาก `settings.json`, spawn หลังตรวจพอร์ตว่าง, health check ผ่าน TCP + ตรวจ PID ของ child, `run_reset_password_cli` (เรียก `dist/reset-password-cli.js --yes-physical-confirm --json`), หยุด child |
+| `src-tauri/src/tray.rs` | เมนู System Tray ภาษาไทย: เปิดโปรแกรม, สถานะโหมด + พอร์ต, คัดลอกลิงก์มือถือ, ตรวจอัปเดต, autostart, รีเซ็ตรหัสผ่าน… (`MENU_RESET_PASSWORD`), ออกจากโปรแกรม; รีเฟรชทุก 5 วินาที |
 | `src-tauri/tauri.conf.json` | Config แอป, resource ที่ bundle (`dist/`, `public/`, `package.json` ใน `server/...` และ `THIRD_PARTY_NOTICES.txt`), NSIS installer, updater endpoint + public key, `csp: null` |
 | `src-tauri/build.rs` | ประกาศรายชื่อ Tauri command ให้ permission ถูก generate และสร้าง stub `dist/server.js` เมื่อยังไม่ build |
 | `loopback_remote_capability` ใน `src-tauri/src/lib.rs` | สิทธิ์ IPC แบบ dynamic เฉพาะ WebView `main` และ HTTP loopback origin พอร์ตจริง สำหรับสี่ wrappers ที่ UI ใช้ |
@@ -95,26 +96,27 @@ Frontend ไม่มี build step: `npm run build` แปลงเฉพาะ
 | `src/store.test.ts` | เทสต์ Store: migration, path guard, atomic setup, sessions พร้อมกัน, changePassword/rollback, devices, backup, active profile |
 | `src/server-v2.test.ts` | เทสต์ HTTP: Gate 0–3, rate limit/lockout, pairing, PC-only routes, settings paths, backup import, remote access |
 | `src/adapters/adapters.test.ts` | เทสต์ bot/quota/departments/autopick/remote-access ด้วย fake CLI runner |
-| `src-tauri/src/server_manager.rs`, `tray.rs` | `#[cfg(test)] mod tests` อยู่ในไฟล์ (cargo test 23 เทสต์) |
+| `src-tauri/src/lib.rs`, `server_manager.rs`, `tray.rs` | `#[cfg(test)]` อยู่ในไฟล์ (`cargo test` 30 เทสต์) |
 
 ---
 
 ## 3. Data flow
 
-1. **โหลดหน้าเว็บ** — เบราว์เซอร์ขอ `/` หรือไฟล์ใน `public/` ผ่าน static server
-   (Gate 0 ตรวจ Host เท่านั้น; ไม่มี Sec-Fetch-Site gate เพื่อให้กล้องมือถือเปิด `/#pair=` ได้)
-2. **ตรวจสถานะ login** — `app.js` เรียก `GET /api/auth-state` (public) ได้แค่ 4 ฟิลด์หลัก:
-   `authenticated`, `needsSetup`, `settingsError`, `isLoopbackDirect`; สถานะ setup จริงจะเห็นเฉพาะ
-   direct loopback หรือผู้ที่ล็อกอินแล้ว
+1. **โหลดหน้าเว็บ** — เบราว์เซอร์ขอ `/` หรือไฟล์ใน `public/` ผ่าน static server หลังผ่าน **Gate 0**
+   (ตรวจ `Host` allowlist และตรวจความน่าเชื่อถือของคำขอผ่าน proxy โดยอ่าน `settings.remoteAccess` แบบ fail-closed ก่อนเสิร์ฟ static; ไม่มี Sec-Fetch-Site gate ที่ static เพื่อให้กล้องมือถือเปิด `/#pair=` ได้)
+2. **ตรวจสถานะ login** — `app.js` เรียก `GET /api/auth-state` (public): คำขอระยะไกลที่ยังไม่ล็อกอินได้เฉพาะ 4 ฟิลด์ขั้นต่ำ
+   `authenticated`, `needsSetup`, `settingsError`, `isLoopbackDirect`; เมื่อเป็น direct loopback หรือล็อกอินแล้ว (และ settings ไม่เสีย)
+   จึงคืน `requirePasswordOnPc`, `hasPassword`, `authMethod` และสถานะ setup จริง
 3. **ยืนยันตัวตน**
-   - ตั้งรหัสครั้งแรก: `POST /api/setup` (PC-only) → scrypt hash ลง `settings.json` → ออก session
+   - ตั้งรหัสครั้งแรก: `POST /api/setup` (PC-only; รับ `requirePasswordOnPc` เสริมได้) → scrypt hash ลง `settings.json` → ออก session
    - login: `POST /api/login` → ตรวจ rate limit → scrypt → ออก token (cookie + JSON) → เก็บ SHA-256 ใน `sessions.json`
    - จับคู่มือถือ: คอมหลัก `POST /api/pairing/create` (auth + PC-only) → รหัส 24 ตัว Crockford อายุ 10 นาที
      → มือถือ `POST /api/pairing/redeem` (public) → เก็บ device record ที่มีเฉพาะ hash ใน `devices.json`
      → cookie อายุ 365 วัน
-4. **ทุกคำขอ `/api/*`** ผ่านลำดับ: Gate 0 (Host) → Gate 1 (Origin / Sec-Fetch-Site)
-   → อ่าน token จาก `Authorization: Bearer` หรือ cookie `orca_session` → match route (ไม่ match = default deny)
-   → Gate 2 (loopback-only / auth) → Gate 3 (Content-Type) → อ่าน `remoteAccess.mode` แบบ fail-closed
+   - นโยบายรหัสผ่านบนคอม: `POST /api/auth/pc-policy` (auth + PC-only) — ปิด (`true → false`) ต้องยืนยันรหัสเดิมใต้ shared rate limit/semaphore; เปิด (`false → true`) ทำได้ใน 1 คลิกโดยไม่สร้าง cookie ใหม่
+4. **ทุกคำขอ `/api/*`** ผ่านลำดับ: Gate 0 (`Host` allowlist + อ่าน `settings.remoteAccess` ตรวจ trusted proxy แบบ fail-closed)
+   → Gate 1 (`Origin` / `Sec-Fetch-Site`) → `isLoopbackDirect` → `readAuth` (ตรวจ `Authorization: Bearer` / cookie `orca_session` ก่อน แล้วค่อยอนุญาต `loopback-bypass` เฉพาะเมื่อ `loopbackDirect && !settingsError && settings.auth.requirePasswordOnPc === false`)
+   → match route (ไม่ match = default deny `401`/`404`) → Gate 2 (loopback-only / auth / health) → Gate 3 (`Content-Type`)
    → สร้าง `ApiRouteContext` (รวม `clientKey`, `isRemote`, `listenPort`, `delay`) → handler
 5. **`GET /api/state`** ประกอบข้อมูลหน้าจอ: settings ที่ตัด credential แล้ว, profiles, active profile,
    options (อ่านผ่าน path guard), departments (CLI + Sunday + config), warnings, quota, remote status,
@@ -167,14 +169,15 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 
 | ไฟล์ | เนื้อหา |
 |---|---|
-| `settings.json` | Schema v2: `optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`, `coordinatorProvider`, `passwordHash`/`passwordSalt` (ถ้ามี), `server {port, bindHost}`, `remoteAccess`, `desktop`, `globalBlocked` |
+| `settings.json` | Schema v2: `optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`, `coordinatorProvider`, `passwordHash`/`passwordSalt` (ถ้ามี), `auth {requirePasswordOnPc}` (ค่าเริ่มต้น `true`), `server {port, bindHost}`, `remoteAccess`, `desktop`, `globalBlocked` |
 | `profiles/<slug>-<id8>.json` | โปรไฟล์ Schema v2 (departments → workers/reviewers/escalation/swarm/autoPick/blocked) |
 | `active-profile.json` | snapshot ที่ activate แล้ว: `sources`, `globalBlocked`, แผนกพร้อม `botName`/`label`/`resolvedSlug`/`effectiveStrategy` |
 | `sessions.json` | `{ schemaVersion: 1, sessions: [...] }` เก็บเฉพาะ `tokenHash` (SHA-256), เวลา, `rememberMe`, `clientType`, `label` |
 | `devices.json` | `{ schemaVersion: 1, devices: [...] }` เก็บเฉพาะ `tokenHash` (SHA-256), ชื่อ, `lastUsedAt`, user-agent summary |
+| `security-audit.jsonl` | บันทึกเหตุการณ์ความปลอดภัยแบบ JSONL (`password_reset`, `pc_password_policy_changed`; ไม่เกิน 500 บรรทัด; ไม่มีรหัส/hash/token/path/IP จริง และไม่รวมใน backup) |
 | `departments-config.json` | `version: 1`, `hidden`, `overrides`, `custom`, `discoveredBotsCache` |
 | `backups/pre-v2-<timestamp>/` | สำเนาไฟล์ก่อน migrate v1 → v2 |
-| `setup.lock` | lockfile ชั่วคราว ระหว่างตั้งรหัสครั้งแรก (ถูกลบใน `finally`) |
+| `settings.lock` | cross-process lockfile ชั่วคราว (`flag: 'wx'`) ใช้ร่วมกันใน `setupPasswordAtomic`, `changePassword`, `setRequirePasswordOnPc`, `resetPassword`, `saveSettings`, `importBackup`, `createVerifiedSession` (ถูกลบใน `finally`) |
 
 ### 4.3 ไฟล์ภายนอกที่อ่านอย่างเดียว
 
@@ -197,9 +200,10 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 | Method | Path | access | PC-only | หมายเหตุ |
 |---|---|---|---|---|
 | GET | `/api/health` | health | – | `{ok, version, mode, port, bindHost}` |
-| GET | `/api/auth-state` | public | – | 4 ฟิลด์หลัก; รายละเอียดเพิ่มเมื่อ login/PC |
-| POST | `/api/setup` | public | ✓ | ตั้งรหัสครั้งแรก |
-| POST | `/api/login` | public | – | rate limit + scrypt + session |
+| GET | `/api/auth-state` | public | – | 4 ฟิลด์ขั้นต่ำเมื่อไม่ล็อกอินจากระยะไกล; คืน `requirePasswordOnPc`/`hasPassword`/`authMethod` เมื่อเป็น PC หรือล็อกอินแล้ว |
+| POST | `/api/setup` | public | ✓ | ตั้งรหัสครั้งแรก (รับ `requirePasswordOnPc` เสริมได้, ค่าเริ่มต้น `true`) |
+| POST | `/api/auth/pc-policy` | auth | ✓ | เปิด/ปิด `settings.auth.requirePasswordOnPc`; ปิดต้องยืนยันรหัสเดิมใต้ shared rate limit/semaphore |
+| POST | `/api/login` | public | – | rate limit + scrypt + session (ระยะไกลเมื่อยังไม่ตั้งรหัสตอบ `401` ข้อความรวม) |
 | POST | `/api/pairing/redeem` | public | – | แลกรหัสจับคู่ |
 | POST | `/api/pairing/create` | auth | ✓ | สร้างรหัส 10 นาที |
 | DELETE | `/api/pairing/pending` | auth | ✓ | ยกเลิกรหัสที่ยังไม่ใช้ |
@@ -208,7 +212,7 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 | DELETE | `/api/devices/:id` | auth | เครื่องอื่น | ระยะไกลเพิกถอน pass ที่ตนใช้ยืนยันตัวตนได้ |
 | GET | `/api/remote-access` | auth | – | สถานะ 4 ประตู |
 | POST | `/api/remote-access/mode` | auth | ✓ | สลับโหมด |
-| POST | `/api/logout` | auth | bulk devices | `{}` เพิกถอน credential ของผู้เรียก, `{allPasswordSessions}` ล้างเซสชันรหัสผ่าน, `{allDevices}` ล้างเซสชันรหัสผ่านพร้อมเพิกถอน pass ตามสิทธิ์ |
+| POST | `/api/logout` | auth | bulk devices | `{}` เพิกถอน credential ของผู้เรียก, `{allPasswordSessions}` ล้างเซสชันรหัสผ่าน, `{allDevices}` ล้างเซสชันรหัสผ่านพร้อมเพิกถอน pass ตามสิทธิ์; บน PC ขณะปิดรหัสผ่านคืน `pcAutoLoginActive: true` |
 | POST | `/api/change-password` | auth | – (ตัวเลือก revoke เป็น PC-only) | all-or-nothing + rollback |
 | GET | `/api/state` | auth | – | ข้อมูลหน้าจอทั้งหมด |
 | POST | `/api/profiles/new` | auth | – | สร้างโปรไฟล์เริ่มต้น |
@@ -216,12 +220,14 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 | DELETE | `/api/profiles/:id` | auth | – | ลบโปรไฟล์ |
 | POST | `/api/active` | auth | – | ตั้งโปรไฟล์ที่ใช้งาน |
 | POST | `/api/warnings` | auth | – | ตรวจคำเตือนของโปรไฟล์ |
-| POST | `/api/settings` | auth | บางฟิลด์ | remote patch ตัด path และปฏิเสธ `remoteAccess`/`server`/`desktop` |
+| POST | `/api/settings` | auth | บางฟิลด์ | remote patch ตัด path และปฏิเสธ `auth`/`remoteAccess`/`server`/`desktop` (`403`); PC แก้ `auth.requirePasswordOnPc` ตรงนี้ได้ `400` (ต้องใช้ `/api/auth/pc-policy`) |
 | GET | `/api/departments` | auth | – | sync แผนก + config |
 | POST | `/api/departments/config` | auth | – | บันทึก config แผนก |
 | GET | `/api/quota` | auth | – | snapshot โควตา |
 | POST | `/api/autopick/preview` | auth | – | จัดลำดับตัวอย่าง |
-| GET | `/api/backup/export` | auth | – | ตัด credential/sessions/devices เสมอ และตัด source paths เมื่อเรียกระยะไกล |
-| POST | `/api/backup/import` | auth | ถ้ามี settings | ตรวจทั้งหมดก่อนเขียน |
+| GET | `/api/backup/export` | auth | – | ตัด credential/sessions/devices/`security-audit.jsonl` เสมอ และตัด source paths เมื่อเรียกระยะไกล |
+| POST | `/api/backup/import` | auth | ถ้ามี settings | ตรวจทั้งหมดก่อนเขียน; คง credential, ประตูระยะไกล และ `auth.requirePasswordOnPc` ของเครื่องเดิม |
+
+**Zero HTTP Password Reset Surface:** ไม่มีเส้นทาง HTTP สำหรับรีเซ็ตรหัสผ่านใน `API_ROUTES` (คำขอรีเซ็ตใดๆ ถูก default-deny `401` เมื่อไม่ล็อกอิน หรือ `404` เมื่อล็อกอินแล้ว) — ทำได้เฉพาะผ่าน System Tray หรือ `npm run reset-password` เท่านั้น
 
 Body limits: auth routes 16 KiB, data routes 1 MiB; เกิน → 413; JSON ผิด → 400; Content-Type ผิด → 415

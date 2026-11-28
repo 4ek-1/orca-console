@@ -65,8 +65,15 @@
         <span>ยืนยันรหัสผ่าน</span>
         <input id="passwordConfirm" type="password" autocomplete="new-password" minlength="8" maxlength="128">
       </label>
+      <label id="setupPcNoPasswordRow" class="check hidden">
+        <input id="setupPcNoPassword" type="checkbox">
+        <span>ไม่ต้องถามรหัสผ่านเมื่อเปิดบนเครื่องคอมนี้<br><span class="hint">(มือถือและช่องทางระยะไกลยังบังคับยืนยันตัวตนเสมอ)</span></span>
+      </label>
       <p id="passwordRules" class="hint">รหัสผ่าน 8–128 ตัวอักษร</p>
       <button id="passwordSubmit" class="primary block" type="submit">เข้าสู่ระบบ</button>
+      <p id="forgotPasswordWrap" class="hint hidden" style="text-align:center;margin-top:8px">
+        <button type="button" id="forgotPasswordLink" class="ghost small">ลืมรหัสผ่าน?</button>
+      </p>
       <p id="passwordError" class="form-error hidden" role="alert"></p>
     </form>
   </div>
@@ -88,6 +95,7 @@
       <button type="button" data-tab="settings">การตั้งค่า</button>
     </nav>
     <div class="topbar-actions">
+      <button id="pcAutoLoginBadge" type="button" class="pill ok hidden" title="คลิกเพื่อตั้งค่าความปลอดภัย">เข้าอัตโนมัติบนคอมนี้</button>
       <button id="logout" type="button" class="ghost">ออกจากระบบ</button>
     </div>
   </header>

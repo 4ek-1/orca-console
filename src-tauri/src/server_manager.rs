@@ -616,6 +616,97 @@ pub fn stop_child(child: &mut Option<Child>) {
     }
 }
 
+/// ผลลัพธ์จากการรันตัวช่วยรีเซ็ตรหัสผ่านออฟไลน์ (`dist/reset-password-cli.js`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetCliOutcome {
+    pub exit_code: i32,
+    pub ok: bool,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub retry_after_sec: Option<u64>,
+    pub revoked_session_count: Option<u64>,
+}
+
+/// คืนพาธเต็มของ `reset-password-cli.js` ที่อยู่ข้าง `dist/server.js`
+pub fn reset_cli_entry(server_entry: &Path) -> Option<PathBuf> {
+    let entry = simplify_path(server_entry);
+    if !entry.is_absolute() {
+        return None;
+    }
+    let cli = entry.parent()?.join("reset-password-cli.js");
+    cli.is_file().then(|| simplify_path(&cli))
+}
+
+/// รัน `node.exe <dist>/reset-password-cli.js --yes-physical-confirm --json` แบบออฟไลน์ไม่ผ่าน shell
+pub fn run_reset_password_cli(
+    node: &NodeInfo,
+    server_entry: &Path,
+    data_dir: &Path,
+) -> Result<ResetCliOutcome, String> {
+    if !node.program.is_absolute() {
+        return Err("เส้นทาง Node.js ต้องเป็นพาธเต็ม".to_string());
+    }
+    let cli_entry = reset_cli_entry(server_entry)
+        .ok_or_else(|| "ไม่พบไฟล์ตัวช่วยรีเซ็ตรหัสผ่าน (dist/reset-password-cli.js)".to_string())?;
+    let work_dir = cli_entry
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| "ไม่พบโฟลเดอร์หลักของเซิร์ฟเวอร์".to_string())?;
+    let data_dir = simplify_path(data_dir);
+
+    let mut command = node_command(&node.program);
+    command
+        .arg(&cli_entry)
+        .arg("--yes-physical-confirm")
+        .arg("--json")
+        .current_dir(work_dir)
+        .env("DATA_DIR", &data_dir)
+        .env("ORCA_CONSOLE_DATA_DIR", &data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = command
+        .output()
+        .map_err(|_| "ไม่สามารถเรียกตัวช่วยรีเซ็ตรหัสผ่านได้".to_string())?;
+    let exit_code = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let parsed = serde_json::from_str::<serde_json::Value>(&stdout).ok();
+
+    let ok = parsed
+        .as_ref()
+        .and_then(|v| v.get("ok"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(exit_code == 0);
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let retry_after_sec = parsed
+        .as_ref()
+        .and_then(|v| v.get("retryAfterSec"))
+        .and_then(|v| v.as_u64());
+    let revoked_session_count = parsed
+        .as_ref()
+        .and_then(|v| v.get("revokedSessionCount"))
+        .and_then(|v| v.as_u64());
+
+    Ok(ResetCliOutcome {
+        exit_code,
+        ok,
+        code,
+        message,
+        retry_after_sec,
+        revoked_session_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,5 +1203,131 @@ mod tests {
         let simplified = simplify_path(&verbatim);
         assert_eq!(simplified, PathBuf::from(r"C:\temp\file.txt"));
         assert!(!simplified.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn reset_cli_entry_rejects_relative_and_missing_paths() {
+        assert!(reset_cli_entry(Path::new("dist/server.js")).is_none());
+        let dir = temp_dir("reset-cli-missing");
+        let server_js = dir.join("dist").join("server.js");
+        fs::create_dir_all(server_js.parent().unwrap()).unwrap();
+        fs::write(&server_js, "").unwrap();
+        assert!(reset_cli_entry(&server_js).is_none());
+
+        let cli_js = dir.join("dist").join("reset-password-cli.js");
+        fs::write(&cli_js, "").unwrap();
+        assert_eq!(reset_cli_entry(&server_js), Some(simplify_path(&cli_js)));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_reset_password_cli_rejects_relative_node_path() {
+        let dir = temp_dir("reset-cli-rel-node");
+        let dist = dir.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        let server_js = dist.join("server.js");
+        fs::write(&server_js, "").unwrap();
+        fs::write(dist.join("reset-password-cli.js"), "").unwrap();
+        let node = NodeInfo {
+            program: PathBuf::from("node"),
+            version: "v22.0.0".into(),
+            major: 22,
+        };
+        let err = run_reset_password_cli(&node, &server_js, &dir).expect_err("relative node");
+        assert!(err.contains("พาธเต็ม"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_reset_password_cli_resets_and_enforces_cooldown() {
+        let Ok(node) = find_node() else {
+            eprintln!("skip: Node 22+ not available in the standard installation directory");
+            return;
+        };
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let server_js = repo_root.join("dist").join("server.js");
+        if reset_cli_entry(&server_js).is_none() {
+            eprintln!("skip: dist/reset-password-cli.js not built yet");
+            return;
+        }
+        let dir = temp_dir("reset-cli-e2e");
+        let settings = serde_json::json!({
+            "schemaVersion": 2,
+            "optionsPath": dir.join("options.json"),
+            "sundayThresholdsPath": dir.join("thresholds.json"),
+            "sundayLatestReadingPath": dir.join("latest.json"),
+            "coordinatorProvider": "claude",
+            "passwordHash": "a".repeat(128),
+            "passwordSalt": "b".repeat(32),
+            "auth": { "requirePasswordOnPc": false },
+            "server": { "port": 3000, "bindHost": "127.0.0.1" },
+            "remoteAccess": {
+                "mode": "off",
+                "preferredMode": "tailscale-funnel",
+                "tailscaleFunnel": { "url": "" },
+                "tailscaleServe": { "url": "" },
+                "cloudflareTunnel": { "configured": false, "hostname": "", "tunnelName": "", "accessConfigured": false }
+            },
+            "desktop": { "autoStart": true, "minimizeToTray": true, "autoCheckUpdates": true },
+            "globalBlocked": []
+        });
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        fs::write(
+            dir.join("devices.json"),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "devices": [{
+                    "id": "dev-keep",
+                    "name": "มือถือ",
+                    "tokenHash": "c".repeat(64),
+                    "createdAt": "2026-11-28T00:00:00.000Z",
+                    "lastUsedAt": "2026-11-28T00:00:00.000Z",
+                    "userAgentSummary": "Android"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sessions.json"),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "sessions": [{
+                    "tokenHash": "d".repeat(64),
+                    "createdAt": 1000,
+                    "expiresAt": 9999999999999_u64,
+                    "rememberMe": false,
+                    "clientType": "web",
+                    "label": "test"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let first = run_reset_password_cli(&node, &server_js, &dir).expect("first reset");
+        assert_eq!(first.exit_code, 0);
+        assert!(first.ok);
+        assert_eq!(first.revoked_session_count, Some(1));
+
+        // ตรวจว่า password ถูกลบ, requirePasswordOnPc กลับเป็น true, sessions ว่าง และ devices อยู่ครบ
+        let after_settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert!(after_settings.get("passwordHash").is_none());
+        assert_eq!(after_settings["auth"]["requirePasswordOnPc"], true);
+        let after_devices: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("devices.json")).unwrap()).unwrap();
+        assert_eq!(after_devices["devices"].as_array().unwrap().len(), 1);
+        let after_sessions: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("sessions.json")).unwrap()).unwrap();
+        assert_eq!(after_sessions["sessions"].as_array().unwrap().len(), 0);
+
+        // รีเซ็ตซ้ำทันทีต้องติด cooldown (exit code 4)
+        let second = run_reset_password_cli(&node, &server_js, &dir).expect("second reset");
+        assert_eq!(second.exit_code, 4);
+        assert!(!second.ok);
+        assert_eq!(second.code.as_deref(), Some("RESET_RATE_LIMITED"));
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

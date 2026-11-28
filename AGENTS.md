@@ -45,20 +45,24 @@ real IPs, owner paths, or `%USERPROFILE%` values other than the documented place
 ## Security invariants (do not weaken)
 
 - The server always binds `127.0.0.1`; never `0.0.0.0`.
-- Keep Gate 0–3 in `src/server-v2.ts`: Host allowlist, Origin / Sec-Fetch-Site, auth + loopback-only,
-  `application/json` for mutating routes.
-- Keep the PC-only list: `setup`, `pairing/create`, `pairing/pending`, `devices/revoke-all`,
-  `remote-access/mode`, settings fields `remoteAccess`/`server`/`desktop` and the three data-source paths,
+- Keep Gate 0–3 in `src/server-v2.ts`: Host allowlist + proxy trust, Origin / Sec-Fetch-Site, auth + loopback-only
+  (`loopback-bypass` only when `isLoopbackDirect && !settingsError && settings.auth.requirePasswordOnPc === false`; never for remote/proxy),
+  `application/json` for mutating routes (still enforced even when `requirePasswordOnPc === false`).
+- Keep the PC-only list: `setup`, `auth/pc-policy`, `pairing/create`, `pairing/pending`, `devices/revoke-all`,
+  `remote-access/mode`, settings fields `auth`/`remoteAccess`/`server`/`desktop` and the three data-source paths,
   backup import with settings, the revoke-devices option in change-password, and bulk device revoke in logout.
+- Keep Zero HTTP / Zero WebView IPC password reset: never add an HTTP route or Tauri IPC command to reset the password;
+  reset is allowed only through Native System Tray (`MENU_RESET_PASSWORD`) + Native Dialog or `npm run reset-password`
+  (clears `sessions.json`, keeps `devices.json`, restores `auth.requirePasswordOnPc = true`, enforces 60s cooldown / 3-in-15m limit via `security-audit.jsonl`).
 - Keep the trusted client-IP rules: rightmost `X-Forwarded-For` for Tailscale modes,
   `CF-Connecting-IP` only in Cloudflare mode; never trust the left side of a proxy header.
 - Keep rate limiting and lockout: 5 failures in 10 minutes → 15-minute lockout, shared by login,
-  pairing redeem, and the current-password check in change-password, plus progressive delay and
+  pairing redeem, the current-password check in change-password, and turning OFF `auth/pc-policy`, plus progressive delay and
   the remote global bucket.
 - Store only hashes: sessions and device passes are SHA-256, pairing codes live in memory as a hash.
   Never write or log raw tokens/passwords.
-- Backup export must never contain `passwordHash`, `passwordSalt`, `sessions.json` or `devices.json`;
-  import must never overwrite this machine's credentials.
+- Backup export must never contain `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` or `security-audit.jsonl`;
+  import must never overwrite this machine's credentials or `auth.requirePasswordOnPc`.
 - External JSON reads go through `validateAllowedReadPath` (allowed roots, `.json` only, no UNC/device
   paths/symlink escape). Never write to Sunday's files.
 - No secret, key, token, real e-mail, real IP or personal path in the repository or in logs.

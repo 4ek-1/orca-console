@@ -1,10 +1,12 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
   Store,
   defaultProfile,
@@ -17,6 +19,8 @@ import { evaluateWarnings, validateAllowedReadPath, validateProfile } from './po
 import { migrateProfile, migrateSettings } from './migration';
 import {
   PAIRING_CODE_TTL_MS,
+  RESET_COOLDOWN_MS,
+  SECURITY_AUDIT_MAX_ENTRIES,
   SESSION_REMEMBER_MS,
   SettingsCorruptError,
   SetupConflictError,
@@ -24,6 +28,8 @@ import {
   type Profile,
   type Settings,
 } from './types';
+
+const execFileAsync = promisify(execFile);
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -1369,4 +1375,245 @@ test('Store ผ่าน junction alias ของ DATA_DIR ต้องไม่
   } finally {
     await rm(alias, { force: true, recursive: false }).catch(() => undefined);
   }
+});
+
+// ---------------------------------------------------------------------------
+// H1-13 · Optional PC Password schema, policy & backup preservation
+// ---------------------------------------------------------------------------
+
+test('H1-13 default/migrated auth.requirePasswordOnPc is true, policy change checks password, backup preserves local policy', async () => {
+  const { dir, store } = await newStore();
+  // (ก) Fresh store defaults to true, and legacy v2 settings without `auth` migrate to true
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, true);
+  const migrated = migrateSettings({ schemaVersion: 2, coordinatorProvider: 'claude' });
+  assert.equal(migrated.auth.requirePasswordOnPc, true);
+
+  // (ค) Turning ON without a password fails with PASSWORD_NOT_SET
+  const noPassOn = await store.setRequirePasswordOnPc(true);
+  assert.equal(noPassOn.ok, false);
+  assert.equal(noPassOn.ok ? '' : noPassOn.code, 'PASSWORD_NOT_SET');
+
+  await store.setupPasswordAtomic('my-secret-pass-1');
+
+  // (ข) Turning OFF requires currentPassword; wrong password rejected without changing file
+  const wrong = await store.setRequirePasswordOnPc(false, { currentPassword: 'wrong-password-1', nowMs: 1_000_000 });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.ok ? '' : wrong.code, 'INVALID_CURRENT_PASSWORD');
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, true);
+
+  const turnedOff = await store.setRequirePasswordOnPc(false, { currentPassword: 'my-secret-pass-1', nowMs: 1_000_000 });
+  assert.equal(turnedOff.ok, true);
+  assert.equal(turnedOff.ok ? turnedOff.changed : false, true);
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, false);
+
+  const auditText = await readFile(path.join(dir, 'security-audit.jsonl'), 'utf8');
+  assert.match(auditText, /"event":"pc_password_policy_changed"/);
+  assert.equal(auditText.includes('my-secret-pass-1'), false, 'audit must never contain password');
+
+  // (ค) Turning ON with password succeeds without needing currentPassword
+  const turnedOn = await store.setRequirePasswordOnPc(true, { nowMs: 1_005_000 });
+  assert.equal(turnedOn.ok, true);
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, true);
+
+  // (ง) importBackup preserves local auth.requirePasswordOnPc === true; exportBackup omits security-audit.jsonl
+  const exported = await store.exportBackup();
+  assert.equal('securityAudit' in (exported as Record<string, unknown>), false);
+  await store.importBackup({
+    schemaVersion: 2,
+    settings: { auth: { requirePasswordOnPc: false }, coordinatorProvider: 'codex' },
+  });
+  const afterImport = await store.getSettings();
+  assert.equal(afterImport.auth.requirePasswordOnPc, true, 'importBackup must preserve local requirePasswordOnPc');
+  assert.equal(afterImport.coordinatorProvider, 'codex');
+});
+
+// ---------------------------------------------------------------------------
+// H1-14 · In-App Password Reset all-or-nothing, paired phones preserved (D5), serialization
+// ---------------------------------------------------------------------------
+
+test('H1-14 resetPassword removes password, restores requirePasswordOnPc=true, clears sessions, keeps paired devices, handles rollback & races', async () => {
+  // (ก) Normal reset preserves paired phones (owner D5) and revokes password sessions
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('initial-password-1', { requirePasswordOnPc: false });
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, false);
+  const sess1 = await store.createSession(true, 'web', 'pc');
+  const sess2 = await store.createSession(false, 'web', 'phone-pass');
+  const pair = store.createPairingCode(1_000);
+  const redeemed = store.redeemPairingCodeAtomic(pair.code, 'มือถือหลัก', 'Android', 1_000);
+  assert.equal(redeemed.ok, true);
+  const deviceToken = redeemed.ok ? redeemed.token : '';
+  const pending = store.createPairingCode(2_000);
+
+  const okReset = await store.resetPassword({ trigger: 'tray-dialog', nowMs: 100_000 });
+  assert.equal(okReset.ok, true);
+  if (okReset.ok) {
+    assert.equal(okReset.revokedSessionCount, 2);
+    assert.equal(okReset.pairedDevicesUntouched, true);
+    assert.equal(okReset.previousRequirePasswordOnPc, false);
+    assert.equal(okReset.auditWritten, true);
+  }
+  const afterSettings = await store.getSettings();
+  assert.equal(afterSettings.passwordHash, undefined);
+  assert.equal(afterSettings.passwordSalt, undefined);
+  assert.equal(afterSettings.auth.requirePasswordOnPc, true);
+  assert.equal(await store.verifySession(sess1.token), false);
+  assert.equal(await store.verifySession(sess2.token), false);
+  assert.notEqual(store.verifyDeviceToken(deviceToken), null, 'owner D5: paired device must remain valid after reset');
+  assert.equal(store.redeemPairingCodeAtomic(pending.code, 'late', 'ua', 2_100).ok, false, 'pending pairing cleared');
+
+  // (ข) Corrupt settings.json fails closed with SettingsCorruptError
+  const corrupt = await newStore();
+  await writeFile(path.join(corrupt.dir, 'settings.json'), '{broken', 'utf8');
+  await assert.rejects(() => corrupt.store.resetPassword({ trigger: 'tray-dialog', nowMs: 100_000 }), SettingsCorruptError);
+  assert.equal(await readFile(path.join(corrupt.dir, 'settings.json'), 'utf8'), '{broken');
+
+  // (ค) sessions.json write failure rolls back passwordHash, passwordSalt AND requirePasswordOnPc
+  const rb1 = await newStore();
+  await rb1.store.setupPasswordAtomic('rollback-pass-1', { requirePasswordOnPc: false });
+  await rb1.store.createSession(true, 'web', 'keep');
+  const restoreSessionsDeny = denySessionsWrites();
+  let failedReset;
+  try {
+    failedReset = await rb1.store.resetPassword({ trigger: 'tray-dialog', nowMs: 200_000 });
+  } finally {
+    restoreSessionsDeny();
+  }
+  assert.equal(failedReset.ok, false);
+  if (!failedReset.ok) {
+    assert.equal(failedReset.code, 'SESSIONS_REVOKE_FAILED');
+    assert.equal(failedReset.rollback?.passwordRestored, true);
+    assert.equal(failedReset.rollback?.devicesRestored, 'not_needed');
+  }
+  const restoredSettings = await rb1.store.getSettings();
+  assert.equal(restoredSettings.auth.requirePasswordOnPc, false);
+  assert.equal(
+    await verifyPasswordAsync('rollback-pass-1', restoredSettings.passwordHash || '', restoredSettings.passwordSalt || ''),
+    true,
+  );
+
+  // (ง) sessions.json write failure + settings.json rollback write failure -> ROLLBACK_FAILED
+  const rb2 = await newStore();
+  await rb2.store.setupPasswordAtomic('rollback-pass-2', { requirePasswordOnPc: false });
+  await rb2.store.createSession(true, 'web', 'keep');
+  const originalWriteFile = (fsp as any).writeFile;
+  let settingsWriteCount = 0;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('sessions.json')) {
+      const err: NodeJS.ErrnoException = new Error('denied');
+      err.code = 'EACCES';
+      throw err;
+    }
+    if (String(file).includes('settings.json')) {
+      settingsWriteCount += 1;
+      if (settingsWriteCount > 1) {
+        const err: NodeJS.ErrnoException = new Error('denied');
+        err.code = 'EACCES';
+        throw err;
+      }
+    }
+    return originalWriteFile(file, ...args);
+  };
+  let doubleFail;
+  try {
+    doubleFail = await rb2.store.resetPassword({ trigger: 'local-cli', nowMs: 300_000 });
+  } finally {
+    (fsp as any).writeFile = originalWriteFile;
+  }
+  assert.equal(doubleFail.ok, false);
+  if (!doubleFail.ok) {
+    assert.equal(doubleFail.code, 'ROLLBACK_FAILED');
+    assert.equal(doubleFail.rollback?.passwordRestored, false);
+  }
+
+  // (จ) resetPassword serialized with createVerifiedSession: stale login creds cannot mint session after reset
+  const race = await newStore();
+  const creds = await race.store.setupPasswordAtomic('race-password-1');
+  const [resetRes, sessionRes] = await Promise.all([
+    race.store.resetPassword({ trigger: 'tray-dialog', nowMs: 400_000 }),
+    race.store.createVerifiedSession(creds, false, 'web', 'stale', 400_001),
+  ]);
+  assert.equal(resetRes.ok, true);
+  assert.equal(sessionRes, null, 'createVerifiedSession with old credentials must fail after reset');
+  assert.equal(fs.existsSync(path.join(dir, 'settings.lock')), false, 'settings.lock cleaned up');
+});
+
+// ---------------------------------------------------------------------------
+// H1-15 · Reset rate limit, audit hygiene & CLI exit codes (0/2/3/4/5)
+// ---------------------------------------------------------------------------
+
+test('H1-15 resetPassword enforces cooldown (60s), 3-in-15m window, audit cap/hygiene, and CLI exit codes', async () => {
+  const { dir, store } = await newStore();
+  const t0 = 1_700_000_000_000;
+
+  // (ก) Cooldown 60s
+  await store.setupPasswordAtomic('pass-rate-1');
+  const r1 = await store.resetPassword({ trigger: 'local-cli', nowMs: t0 });
+  assert.equal(r1.ok, true);
+  await store.setupPasswordAtomic('pass-rate-2');
+  const rCooldown = await store.resetPassword({ trigger: 'local-cli', nowMs: t0 + 30_000 });
+  assert.equal(rCooldown.ok, false);
+  assert.equal(rCooldown.ok ? '' : rCooldown.code, 'RESET_RATE_LIMITED');
+  assert.ok(!rCooldown.ok && (rCooldown.retryAfterSec ?? 0) >= 30);
+  assert.ok((await store.getSettings()).passwordHash, 'rate-limited reset must not modify settings');
+
+  // (ข) 3 resets >= 60s apart, 4th within 15 minutes is blocked
+  const r2 = await store.resetPassword({ trigger: 'local-cli', nowMs: t0 + RESET_COOLDOWN_MS + 1_000 });
+  assert.equal(r2.ok, true);
+  await store.setupPasswordAtomic('pass-rate-3');
+  const r3 = await store.resetPassword({ trigger: 'local-cli', nowMs: t0 + 2 * (RESET_COOLDOWN_MS + 1_000) });
+  assert.equal(r3.ok, true);
+  await store.setupPasswordAtomic('pass-rate-4');
+  const r4 = await store.resetPassword({ trigger: 'local-cli', nowMs: t0 + 3 * (RESET_COOLDOWN_MS + 1_000) });
+  assert.equal(r4.ok, false);
+  assert.equal(r4.ok ? '' : r4.code, 'RESET_RATE_LIMITED');
+  assert.ok(!r4.ok && (r4.retryAfterSec ?? 0) > 0);
+
+  // (ค) Audit hygiene & 500-entry cap
+  const auditPath = path.join(dir, 'security-audit.jsonl');
+  const auditRaw = await readFile(auditPath, 'utf8');
+  assert.equal(auditRaw.includes('pass-rate-'), false);
+  assert.equal(auditRaw.includes(dir), false);
+  const existingLines = auditRaw.trim().split('\n');
+  const filler = Array.from({ length: SECURITY_AUDIT_MAX_ENTRIES + 25 }, (_, i) =>
+    JSON.stringify({ ts: new Date(t0 - 86_400_000 - i * 1000).toISOString(), event: 'pc_password_policy_changed', trigger: 'pc-http-policy', outcome: 'succeeded' }));
+  await writeFile(auditPath, [...filler, ...existingLines].join('\n') + '\n', 'utf8');
+  await store.setRequirePasswordOnPc(false, { currentPassword: 'pass-rate-4', nowMs: t0 + 4 * RESET_COOLDOWN_MS });
+  const cappedLines = (await readFile(auditPath, 'utf8')).trim().split('\n');
+  assert.equal(cappedLines.length, SECURITY_AUDIT_MAX_ENTRIES);
+
+  // (ง) CLI exit codes: 2 (no TTY / no confirm), 5 (not set), 0 (success), 4 (rate limited), 3 (corrupt)
+  const cliPath = path.resolve('dist/reset-password-cli.js');
+  const runCli = async (dataDir: string, args: string[]) => {
+    try {
+      const out = await execFileAsync(process.execPath, [cliPath, ...args], {
+        env: { ...process.env, DATA_DIR: dataDir, ORCA_CONSOLE_DATA_DIR: dataDir },
+      });
+      return { code: 0, stdout: out.stdout, stderr: out.stderr };
+    } catch (error: any) {
+      return { code: typeof error.code === 'number' ? error.code : 1, stdout: String(error.stdout || ''), stderr: String(error.stderr || '') };
+    }
+  };
+
+  const cliDir = await tempDir();
+  const noConfirm = await runCli(cliDir, ['--json']);
+  assert.equal(noConfirm.code, 2, 'non-TTY without --yes-physical-confirm must exit 2');
+
+  const notSet = await runCli(cliDir, ['--yes-physical-confirm', '--json']);
+  assert.equal(notSet.code, 5, 'password not set must exit 5');
+
+  const cliStore = new Store(cliDir);
+  await cliStore.init();
+  await cliStore.setupPasswordAtomic('cli-test-pass-1');
+  const okCli = await runCli(cliDir, ['--yes-physical-confirm', '--json']);
+  assert.equal(okCli.code, 0, `expected exit 0, got ${okCli.code}: ${okCli.stdout} ${okCli.stderr}`);
+  assert.equal(JSON.parse(okCli.stdout).pairedDevicesUntouched, true);
+
+  await cliStore.setupPasswordAtomic('cli-test-pass-2');
+  const limitedCli = await runCli(cliDir, ['--yes-physical-confirm', '--json']);
+  assert.equal(limitedCli.code, 4, 'immediate repeat reset must exit 4');
+
+  const corruptDir = await tempDir();
+  await writeFile(path.join(corruptDir, 'settings.json'), '{broken', 'utf8');
+  const corruptCli = await runCli(corruptDir, ['--yes-physical-confirm', '--json']);
+  assert.equal(corruptCli.code, 3, 'corrupt settings.json must exit 3');
 });

@@ -4,6 +4,8 @@ Orca Console คือหน้าจัดการทีมเอเจนต�
 มีทั้งหน้าเว็บและโปรแกรม Windows (Tauri) พร้อมระบบจับคู่มือถือและช่องทางเข้าถึงระยะไกล 4 โหมด
 โดยข้อมูลทั้งหมดเก็บไว้ในเครื่อง ไม่มีเซิร์ฟเวอร์ภายนอก
 
+> **คำเตือนสำคัญเกี่ยวกับรุ่น v1 (`web-v1`):** รุ่นเดิม `web-v1` ผูกพอร์ต `0.0.0.0` ผ่าน HTTP เปล่าและ **ยกเลิกการใช้งานแล้ว (Deprecated)** — **ห้ามเปิดใช้งาน `web-v1` ออกสู่เครือข่าย LAN หรืออินเทอร์เน็ตเด็ดขาด** ให้ใช้รุ่น v2.0.0 ขึ้นไปเท่านั้น (ดูประกาศใน [docs/release/web-v1-deprecation.md](docs/release/web-v1-deprecation.md))
+
 ## เอกสารสำหรับผู้พัฒนาต่อ
 
 - [docs/HANDBOOK.md](docs/HANDBOOK.md) — ดัชนีคู่มือระบบจริง (แยกหัวข้อใน [docs/handbook/](docs/handbook/): architecture, security, setup-run-test-build, release, changing-features, known-issues)
@@ -85,8 +87,10 @@ all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจ
 
 - เซิร์ฟเวอร์ฟังเฉพาะ `127.0.0.1`; endpoint ทั้งหมดต้องล็อกอิน ยกเว้นหน้าล็อกอิน,
   `GET /api/auth-state`, `POST /api/login` และ `POST /api/pairing/redeem`
-- `/api/setup`, การสร้างรหัสจับคู่ และการสลับโหมดระยะไกล ใช้ได้เฉพาะ direct loopback บนคอมหลัก
-- มี rate limiting, progressive delay และ temporary lockout ทั้งบนล็อกอินและแลกรหัสจับคู่
+- ตัวเลือก **“ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก”** เปิดเป็นค่าเริ่มต้น (`ON`) — เจ้าของเลือกปิดได้เฉพาะบนคอมหลักโดยยืนยันรหัสผ่านปัจจุบัน (ส่วนมือถือและช่องทางระยะไกลบังคับยืนยันตัวตนเสมอ และ Gate 0–3 ยังทำงานครบ 100%)
+- **รีเซ็ตรหัสผ่านบนเครื่องคอมหลักเท่านั้น:** ไม่มี HTTP endpoint หรือคำสั่งจากหน้าเว็บสำหรับรีเซ็ตรหัสผ่าน ทำได้เฉพาะผ่านเมนู System Tray **“รีเซ็ตรหัสผ่าน…”** (รุ่น Windows) หรือคำสั่ง `npm run reset-password` ใน Terminal (รุ่น Web) — การรีเซ็ตจะล้างเซสชันรหัสผ่านทั้งหมด คืนค่าบังคับรหัสผ่านบนคอมหลัก และ **คงอุปกรณ์มือถือที่จับคู่ไว้ตามเดิม**
+- `/api/setup`, `/api/auth/pc-policy`, การสร้างรหัสจับคู่ และการสลับโหมดระยะไกล ใช้ได้เฉพาะ direct loopback บนคอมหลัก
+- มี rate limiting, progressive delay และ temporary lockout ทั้งบนล็อกอิน, แลกรหัสจับคู่, เปลี่ยนรหัสผ่าน และการปิดรหัสผ่านบนคอมหลัก
 - Cookie เป็น `HttpOnly; SameSite=Strict` และเป็น `Secure` เมื่อเข้าผ่าน HTTPS
 - อ่านไฟล์ภายนอกได้เฉพาะ path ที่อนุญาต (ปฏิเสธ UNC, device path และ symlink escape)
 
@@ -94,9 +98,9 @@ all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจ
 
 - Web จากซอร์ส: `data/` (ไม่ถูกติดตามด้วย Git)
 - โปรแกรม Windows: `%USERPROFILE%\.orca\console-data\`
-- ไฟล์สำคัญ: `settings.json`, `profiles/`, `active-profile.json`, `sessions.json`, `devices.json`
+- ไฟล์สำคัญ: `settings.json`, `profiles/`, `active-profile.json`, `sessions.json`, `devices.json`, `security-audit.jsonl`
 
-ไฟล์สำรองตัด `sessions.json` และ `devices.json` ออก. เส้นทางแหล่งข้อมูลแสดงและแก้ไขได้บนคอมหลัก
+ไฟล์สำรองตัด `sessions.json`, `devices.json` และ `security-audit.jsonl` ออก. การนำเข้าไฟล์สำรองคงรหัสผ่าน โหมดประตูระยะไกล และนโยบายรหัสผ่านบนคอมหลักของเครื่องนี้ไว้เสมอ. เส้นทางแหล่งข้อมูลแสดงและแก้ไขได้บนคอมหลัก
 และจะถูกตัดออกจาก state และไฟล์สำรองที่เปิดจากระยะไกล.
 
 ## Owner: signing a release

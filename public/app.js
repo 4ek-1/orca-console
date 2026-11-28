@@ -491,10 +491,15 @@
     var pairTab = $('tabPair');
     var rememberRow = $('rememberRow');
     var confirmRow = $('confirmRow');
+    var setupPcNoPasswordRow = $('setupPcNoPasswordRow');
+    var setupPcNoPassword = $('setupPcNoPassword');
+    var forgotWrap = $('forgotPasswordWrap');
 
     if (App.auth.needsSetup) {
       App.setupMode = true;
+      if (forgotWrap) forgotWrap.classList.add('hidden');
       if (!App.isLoopbackDirect) {
+        if (setupPcNoPasswordRow) setupPcNoPasswordRow.classList.add('hidden');
         showAuthNotice('กรุณาตั้งรหัสผ่านครั้งแรกที่หน้าเครื่องคอมหลักก่อนเข้าใช้งานจากอุปกรณ์อื่น');
         if (pairTab) pairTab.classList.add('hidden');
         setAuthTab('password');
@@ -506,6 +511,8 @@
       $('passwordRules').textContent = 'ตั้งรหัสผ่าน 8–128 ตัวอักษร (ใช้สำหรับเข้าสู่ระบบสำรอง)';
       if (rememberRow) rememberRow.classList.add('hidden');
       if (confirmRow) confirmRow.classList.remove('hidden');
+      if (setupPcNoPasswordRow) setupPcNoPasswordRow.classList.remove('hidden');
+      if (setupPcNoPassword) setupPcNoPassword.checked = false;
       $('passwordSubmit').textContent = 'ตั้งรหัสผ่าน';
       $('passwordSubmit').disabled = false;
       $('password').autocomplete = 'new-password';
@@ -517,6 +524,8 @@
     if (pairTab) pairTab.classList.remove('hidden');
     if (rememberRow) rememberRow.classList.remove('hidden');
     if (confirmRow) confirmRow.classList.add('hidden');
+    if (setupPcNoPasswordRow) setupPcNoPasswordRow.classList.add('hidden');
+    if (forgotWrap) forgotWrap.classList.toggle('hidden', !App.isLoopbackDirect);
     $('passwordSubmit').textContent = 'เข้าสู่ระบบ';
     $('passwordRules').textContent = 'รหัสผ่าน 8–128 ตัวอักษร';
     $('passwordSubmit').disabled = false;
@@ -762,6 +771,7 @@
       sundayThresholdsPath: '',
       sundayLatestReadingPath: '',
       coordinatorProvider: '',
+      auth: { requirePasswordOnPc: true },
       server: { port: 3000, bindHost: '127.0.0.1' },
       remoteAccess: {
         mode: 'off',
@@ -774,6 +784,10 @@
       globalBlocked: []
     };
     var merged = Object.assign({}, defaults, settings);
+    merged.auth = {
+      requirePasswordOnPc: settings.auth && typeof settings.auth.requirePasswordOnPc === 'boolean'
+        ? settings.auth.requirePasswordOnPc : true
+    };
     merged.server = Object.assign({}, defaults.server, settings.server || {});
     merged.remoteAccess = Object.assign({}, defaults.remoteAccess, settings.remoteAccess || {});
     merged.remoteAccess.tailscaleFunnel = Object.assign({}, defaults.remoteAccess.tailscaleFunnel, (settings.remoteAccess && settings.remoteAccess.tailscaleFunnel) || {});
@@ -864,6 +878,12 @@
       App.remote = null;
     }
     if (typeof state.canManageRemoteAccess === 'boolean') App.canManageRemoteAccess = state.canManageRemoteAccess;
+    App.ui.selectedMode = null;
+    if (App.state.settings && App.state.settings.auth) {
+      App.auth = Object.assign({}, App.auth || {}, {
+        requirePasswordOnPc: App.state.settings.auth.requirePasswordOnPc !== false
+      });
+    }
     App.authenticated = true;
 
     var profiles = Array.isArray(state.profiles) ? state.profiles.map(normalizeProfile) : [];
@@ -924,8 +944,19 @@
   function renderAll() {
     renderQuota();
     renderRemoteBadge();
+    renderTopbarAuth();
     renderNav();
     App.renderView();
+  }
+
+  function renderTopbarAuth() {
+    var logoutButton = $('logout');
+    var autoBadge = $('pcAutoLoginBadge');
+    var requireOnPc = !(App.state && App.state.settings && App.state.settings.auth &&
+      App.state.settings.auth.requirePasswordOnPc === false);
+    var autoLogin = !!App.isLoopbackDirect && !requireOnPc;
+    if (logoutButton) logoutButton.classList.toggle('hidden', autoLogin);
+    if (autoBadge) autoBadge.classList.toggle('hidden', !autoLogin);
   }
 
   function renderQuota() {
@@ -1540,6 +1571,53 @@
     } catch (error) { App.toast(error.message, 'danger'); }
   };
 
+  App.setPcPasswordPolicy = async function (requirePasswordOnPc, currentPassword) {
+    var body = { requirePasswordOnPc: !!requirePasswordOnPc };
+    if (currentPassword !== undefined) body.currentPassword = currentPassword;
+    try {
+      var response = await App.api('/api/auth/pc-policy', { method: 'POST', body: body });
+      if (response && response.settings) {
+        App.state.settings = mergeSettings(response.settings);
+      } else if (App.state && App.state.settings) {
+        App.state.settings.auth = { requirePasswordOnPc: !!requirePasswordOnPc };
+      }
+      App.auth = Object.assign({}, App.auth || {}, { requirePasswordOnPc: !!requirePasswordOnPc });
+      if (response && response.requiresLogin) {
+        App.toast('เปิดการถามรหัสผ่านบนเครื่องคอมหลักแล้ว กรุณาเข้าสู่ระบบ', 'ok');
+        App.authenticated = false;
+        global.location.reload();
+        return true;
+      }
+      renderAll();
+      App.toast(requirePasswordOnPc
+        ? 'เปิดการถามรหัสผ่านบนเครื่องคอมหลักแล้ว'
+        : 'ปิดการถามรหัสผ่านบนเครื่องคอมหลักแล้ว (มือถือและระยะไกลยังบังคับยืนยันตัวตนเสมอ)', 'ok');
+      return true;
+    } catch (error) {
+      App.toast(error.message, 'danger');
+      renderAll();
+      return false;
+    }
+  };
+
+  App.setupBackupPassword = async function (password) {
+    var requireOnPc = !(App.state && App.state.settings && App.state.settings.auth &&
+      App.state.settings.auth.requirePasswordOnPc === false);
+    try {
+      await App.api('/api/setup', {
+        method: 'POST',
+        body: { password: password, requirePasswordOnPc: requireOnPc }
+      });
+      App.auth = Object.assign({}, App.auth || {}, { hasPassword: true });
+      renderAll();
+      App.toast('ตั้งรหัสผ่านสำรองแล้ว', 'ok');
+      return true;
+    } catch (error) {
+      App.toast(error.message, 'danger');
+      return false;
+    }
+  };
+
   // W3 ต้องรองรับ { allPasswordSessions: true } = ล้างเฉพาะ sessions.json ทั้งหมด
   // โดยไม่แตะ devices.json (อุปกรณ์ที่จับคู่ไว้ยังใช้งานต่อ)
   App.logoutPasswordSessions = async function () {
@@ -1550,7 +1628,11 @@
     });
     if (!ok) return;
     try {
-      await App.api('/api/logout', { method: 'POST', body: { allPasswordSessions: true } });
+      var response = await App.api('/api/logout', { method: 'POST', body: { allPasswordSessions: true } });
+      if (response && response.pcAutoLoginActive) {
+        App.toast('ล้างเซสชันรหัสผ่านทั้งหมดแล้ว (เครื่องคอมหลักยังเข้าใช้งานอัตโนมัติอยู่)', 'ok');
+        return;
+      }
       App.authenticated = false;
       global.location.reload();
     } catch (error) { App.toast(error.message, 'danger'); }
@@ -1697,8 +1779,17 @@
       setFormError('password', 'รหัสผ่านทั้งสองช่องไม่ตรงกัน');
       return;
     }
+    var noPcPassword = $('setupPcNoPassword') ? $('setupPcNoPassword').checked : false;
+    var requirePasswordOnPc = !noPcPassword;
     try {
-      await App.api('/api/setup', { method: 'POST', body: { password: password } });
+      await App.api('/api/setup', {
+        method: 'POST',
+        body: { password: password, requirePasswordOnPc: requirePasswordOnPc }
+      });
+      App.auth = Object.assign({}, App.auth || {}, {
+        hasPassword: true,
+        requirePasswordOnPc: requirePasswordOnPc
+      });
       await App.load({ keepProfile: false });
     } catch (error) {
       if (error.status === 403) {
@@ -1757,6 +1848,20 @@
     return code;
   }
 
+  function openForgotPasswordGuide() {
+    // ห้ามยิง HTTP หรือ IPC รีเซ็ตรหัสผ่านจากหน้าเว็บ — แสดงเฉพาะคำแนะนำวิธีทำบนเครื่องคอมหลัก
+    App.modal({
+      title: 'วิธีรีเซ็ตรหัสผ่านบนเครื่องคอมหลัก',
+      bodyHtml: '<p>เพื่อความปลอดภัย หน้าเว็บไม่สามารถสั่งรีเซ็ตรหัสผ่านได้ ต้องทำที่หน้าเครื่องคอมหลักด้วยวิธีใดวิธีหนึ่ง:</p>' +
+        '<ol>' +
+        '<li><strong>โปรแกรม Windows (Tauri):</strong> คลิกขวาที่ไอคอน <strong>Orca Console</strong> ตรง System Tray (มุมขวาล่าง) แล้วเลือก <strong>“รีเซ็ตรหัสผ่าน…”</strong> จากนั้นกดยืนยันในหน้าต่างระบบ</li>' +
+        '<li><strong>รุ่นหน้าเว็บ (Terminal):</strong> เปิด Terminal ในโฟลเดอร์โปรเจกต์บนคอมหลักแล้วรันคำสั่ง <code>npm run reset-password</code> จากนั้นพิมพ์ <code>RESET</code> เพื่อยืนยัน</li>' +
+        '</ol>' +
+        '<p class="hint">หลังรีเซ็ตสำเร็จ ระบบจะออกจากระบบทุกเซสชันรหัสผ่านและพาไปตั้งรหัสผ่านใหม่ (อุปกรณ์มือถือที่จับคู่ไว้ยังคงใช้งานได้ตามเดิม)</p>',
+      actions: [{ label: 'เข้าใจแล้ว', value: null, primary: true }]
+    });
+  }
+
   // ---------------------------------------------------------------- init
   function bindEvents() {
     var authTabs = document.querySelectorAll('[data-authtab]');
@@ -1797,6 +1902,22 @@
         if (view) view.focus();
       });
     });
+
+    var forgotButton = $('forgotPasswordLink');
+    if (forgotButton) {
+      forgotButton.addEventListener('click', function () { openForgotPasswordGuide(); });
+    }
+
+    var pcAutoBadge = $('pcAutoLoginBadge');
+    if (pcAutoBadge) {
+      pcAutoBadge.addEventListener('click', function () {
+        App.tab = 'settings';
+        renderNav();
+        App.renderView();
+        var view = $('view');
+        if (view) view.focus();
+      });
+    }
 
     $('logout').addEventListener('click', async function () {
       try {

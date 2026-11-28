@@ -57,6 +57,7 @@ function settingsFor(dir: string, overrides: Partial<Settings> = {}): Settings {
     sundayThresholdsPath: path.join(dir, 'sunday', 'thresholds.json'),
     sundayLatestReadingPath: path.join(dir, 'sunday', 'readings', 'latest.json'),
     coordinatorProvider: 'claude',
+    auth: { requirePasswordOnPc: true },
     server: { port: 3000, bindHost: '127.0.0.1' },
     remoteAccess: remoteAccess(),
     desktop: { autoStart: true, minimizeToTray: true, autoCheckUpdates: true },

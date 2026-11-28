@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "npm run build && node dist/server.js",
+    "reset-password": "node dist/reset-password-cli.js",
     "test": "npm run test:all",
     "test:all": "npm run build && node --test dist/app.test.js dist/store.test.js dist/adapters/adapters.test.js dist/server-v2.test.js",
     "tauri:dev": "cargo tauri dev",

@@ -78,7 +78,7 @@ const applyRemoteAccessModeWithPort = applyRemoteAccessMode as ApplyRemoteAccess
 export interface ApiAuth {
   authenticated: boolean;
   token: string | null;
-  method: 'password' | 'device' | null;
+  method: 'password' | 'device' | 'loopback-bypass' | null;
   deviceId: string | null;
 }
 
@@ -368,26 +368,33 @@ async function handleHealth(ctx: ApiRouteContext): Promise<void> {
 }
 
 async function handleAuthState(ctx: ApiRouteContext): Promise<void> {
-  let needsSetup = false;
+  let hasPassword = false;
+  let requirePasswordOnPc = true;
   let settingsError = false;
   try {
     const settings = await ctx.store.getSettings();
-    needsSetup = !settings.passwordHash;
+    hasPassword = Boolean(settings.passwordHash && settings.passwordSalt);
+    requirePasswordOnPc = settings.auth.requirePasswordOnPc;
   } catch {
     // Fail-closed: a broken settings file must never look like "needs setup".
     settingsError = true;
-    needsSetup = false;
+    hasPassword = false;
+    requirePasswordOnPc = true;
   }
-  // Architecture §1.1.1 item 2: a public request learns only the four minimal
-  // fields, and `needsSetup` must be false there even on a fresh install.
-  // The true first-run state is exposed to the desktop (direct loopback) only.
-  const exposeSetupState = ctx.loopbackDirect || ctx.auth.authenticated;
+  const needsSetup = !settingsError && !hasPassword && requirePasswordOnPc;
+  // Architecture §1.1.1 item 2 & 7: an unauthenticated remote request learns
+  // only the four minimal fields (never leaking requirePasswordOnPc/hasPassword).
+  const exposeDetails = !settingsError && (ctx.loopbackDirect || ctx.auth.authenticated);
   const payload: Record<string, unknown> = {
     authenticated: ctx.auth.authenticated,
-    needsSetup: exposeSetupState ? needsSetup : false,
+    needsSetup: exposeDetails ? needsSetup : false,
     settingsError,
     isLoopbackDirect: ctx.loopbackDirect,
   };
+  if (exposeDetails) {
+    payload.requirePasswordOnPc = requirePasswordOnPc;
+    payload.hasPassword = hasPassword;
+  }
   if (ctx.auth.authenticated) {
     payload.authMethod = ctx.auth.method;
     if (ctx.auth.deviceId) payload.deviceId = ctx.auth.deviceId;
@@ -409,6 +416,9 @@ async function handleSetup(ctx: ApiRouteContext): Promise<void> {
     sendJson(ctx.res, 409, { error: 'ตั้งรหัสผ่านไปแล้ว' });
     return;
   }
+  const nextRequirePasswordOnPc = typeof body?.requirePasswordOnPc === 'boolean'
+    ? body.requirePasswordOnPc
+    : settings.auth.requirePasswordOnPc;
   const release = semaphoreFor(ctx.store).tryAcquire();
   if (!release) {
     sendRateLimited(ctx.res, 5, 'ระบบกำลังตรวจสอบรหัสผ่าน กรุณาลองใหม่ในอีกสักครู่');
@@ -416,7 +426,9 @@ async function handleSetup(ctx: ApiRouteContext): Promise<void> {
   }
   let credentials;
   try {
-    credentials = await ctx.store.setupPasswordAtomic(password);
+    credentials = await ctx.store.setupPasswordAtomic(password, {
+      requirePasswordOnPc: nextRequirePasswordOnPc,
+    });
   } finally {
     release();
   }
@@ -428,9 +440,82 @@ async function handleSetup(ctx: ApiRouteContext): Promise<void> {
   sendJson(
     ctx.res,
     200,
-    { ok: true, token: session.token, expiresAt: session.expiresAt },
+    {
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      requirePasswordOnPc: nextRequirePasswordOnPc,
+    },
     { 'set-cookie': sessionCookie(session.token, SESSION_WEB_MS / 1000, ctx.https) },
   );
+}
+
+async function handleAuthPcPolicy(ctx: ApiRouteContext): Promise<void> {
+  const body = asRecord(await readJsonBody(ctx.req, AUTH_BODY_LIMIT));
+  if (!body || typeof body.requirePasswordOnPc !== 'boolean') {
+    sendJson(ctx.res, 400, { error: 'กรุณาระบุค่า requirePasswordOnPc เป็น true หรือ false' });
+    return;
+  }
+  const target = body.requirePasswordOnPc;
+  const current = await ctx.store.getSettings();
+  const hasPassword = Boolean(current.passwordHash && current.passwordSalt);
+  const turningOff = current.auth.requirePasswordOnPc && !target;
+
+  if (turningOff && hasPassword) {
+    const pre = ctx.rateLimiter.check(ctx.clientKey, ctx.isRemote, ctx.now());
+    if (!pre.allowed) {
+      sendRateLimited(ctx.res, pre.retryAfterSec, 'ลองรหัสผ่านผิดหลายครั้ง กรุณารอสักครู่แล้วลองใหม่');
+      return;
+    }
+    const release = semaphoreFor(ctx.store).tryAcquire();
+    if (!release) {
+      sendRateLimited(ctx.res, 5, 'ระบบกำลังตรวจสอบรหัสผ่าน กรุณาลองใหม่ในอีกสักครู่');
+      return;
+    }
+    let result;
+    try {
+      result = await ctx.store.setRequirePasswordOnPc(false, {
+        currentPassword: stringValue(body.currentPassword, PASSWORD_MAX_LEN + 1),
+        nowMs: ctx.now(),
+      });
+    } finally {
+      release();
+    }
+    if (!result.ok && result.code === 'INVALID_CURRENT_PASSWORD') {
+      const after = ctx.rateLimiter.recordFailure(ctx.clientKey, ctx.isRemote, ctx.now());
+      if (after.delayMs > 0) await ctx.delay(after.delayMs);
+      if (!after.allowed) {
+        sendRateLimited(ctx.res, after.retryAfterSec, 'ลองรหัสผิดหลายครั้งเกินกำหนด กรุณารอแล้วลองใหม่');
+        return;
+      }
+      sendJson(ctx.res, 400, { error: result.message, code: result.code });
+      return;
+    }
+    if (!result.ok) {
+      sendJson(ctx.res, 400, { error: result.message, code: result.code });
+      return;
+    }
+    ctx.rateLimiter.recordSuccess(ctx.clientKey);
+    sendJson(ctx.res, 200, {
+      ok: true,
+      settings: sanitizeSettings(result.settings, ctx.loopbackDirect),
+      requiresLogin: false,
+    });
+    return;
+  }
+
+  const result = await ctx.store.setRequirePasswordOnPc(target, { nowMs: ctx.now() });
+  if (!result.ok) {
+    sendJson(ctx.res, 400, { error: result.message, code: result.code });
+    return;
+  }
+  // เปิดกลับเป็น ON ขณะใช้ loopback-bypass: ห้ามออก session cookie แทน — ให้กลับหน้าล็อกอิน
+  const requiresLogin = target === true && ctx.auth.method === 'loopback-bypass';
+  sendJson(ctx.res, 200, {
+    ok: true,
+    settings: sanitizeSettings(result.settings, ctx.loopbackDirect),
+    requiresLogin,
+  });
 }
 
 async function handleLogin(ctx: ApiRouteContext): Promise<void> {
@@ -447,6 +532,16 @@ async function handleLogin(ctx: ApiRouteContext): Promise<void> {
 
   const settings = await ctx.store.getSettings();
   if (!settings.passwordHash || !settings.passwordSalt) {
+    if (ctx.isRemote) {
+      const after = ctx.rateLimiter.recordFailure(ctx.clientKey, ctx.isRemote, ctx.now());
+      if (after.delayMs > 0) await ctx.delay(after.delayMs);
+      if (!after.allowed) {
+        sendRateLimited(ctx.res, after.retryAfterSec, 'ลองรหัสผิดหลายครั้งเกินกำหนด กรุณารอแล้วลองใหม่');
+        return;
+      }
+      sendJson(ctx.res, 401, { error: 'รหัสผ่านไม่ถูกต้อง' });
+      return;
+    }
     sendJson(ctx.res, 400, { error: 'ยังไม่ได้ตั้งรหัสผ่านบนเครื่องคอมหลัก' });
     return;
   }
@@ -628,10 +723,16 @@ async function handleRemoteAccessMode(ctx: ApiRouteContext): Promise<void> {
 
 async function handleLogout(ctx: ApiRouteContext): Promise<void> {
   const body = asRecord(await readJsonBody(ctx.req, AUTH_BODY_LIMIT));
+  let pcAutoLoginActive = false;
+  if (ctx.loopbackDirect) {
+    const current = await ctx.store.getSettings().catch(() => null);
+    pcAutoLoginActive = Boolean(current && current.auth.requirePasswordOnPc === false);
+  }
+  const responseBody = pcAutoLoginActive ? { ok: true, pcAutoLoginActive: true } : { ok: true };
   // The dedicated password-session action leaves paired devices signed in.
   if (body?.allPasswordSessions === true) {
     await ctx.store.revokeAllSessions();
-    sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
+    sendJson(ctx.res, 200, responseBody, { 'set-cookie': clearSessionCookie(ctx.https) });
     return;
   }
   const allDevices = body?.allDevices === true;
@@ -642,7 +743,7 @@ async function handleLogout(ctx: ApiRouteContext): Promise<void> {
     // Only the main PC may revoke all paired-device passes.
     if (ctx.loopbackDirect) ctx.store.revokeAllPairedDevices();
   }
-  sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
+  sendJson(ctx.res, 200, responseBody, { 'set-cookie': clearSessionCookie(ctx.https) });
 }
 
 const CHANGE_PASSWORD_BAD_REQUEST = new Set([
@@ -829,9 +930,19 @@ async function handleSettings(ctx: ApiRouteContext): Promise<void> {
     return;
   }
   if (!ctx.loopbackDirect
-    && (body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined)) {
+    && (body.auth !== undefined || body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined)) {
     sendJson(ctx.res, 403, { error: PC_ONLY_SETTINGS_ERROR });
     return;
+  }
+  if (ctx.loopbackDirect && body.auth !== undefined) {
+    const current = await ctx.store.getSettings();
+    const authInput = asRecord(body.auth);
+    if (!authInput || (authInput.requirePasswordOnPc !== undefined && authInput.requirePasswordOnPc !== current.auth.requirePasswordOnPc)) {
+      sendJson(ctx.res, 400, {
+        error: 'กรุณาเปลี่ยนนโยบายรหัสผ่านบนเครื่องคอมหลักผ่าน POST /api/auth/pc-policy',
+      });
+      return;
+    }
   }
   const patch: Partial<Settings> = {};
   if (ctx.loopbackDirect) {
@@ -936,6 +1047,7 @@ export const API_ROUTES: ApiRoute[] = [
   { id: 'health', method: 'GET', pattern: /^\/api\/health$/, access: 'health', loopbackOnly: false, handler: (c) => handleHealth(c) },
   { id: 'auth-state', method: 'GET', pattern: /^\/api\/auth-state$/, access: 'public', loopbackOnly: false, handler: (c) => handleAuthState(c) },
   { id: 'setup', method: 'POST', pattern: /^\/api\/setup$/, access: 'public', loopbackOnly: true, handler: (c) => handleSetup(c) },
+  { id: 'auth-pc-policy', method: 'POST', pattern: /^\/api\/auth\/pc-policy$/, access: 'auth', loopbackOnly: true, handler: (c) => handleAuthPcPolicy(c) },
   { id: 'login', method: 'POST', pattern: /^\/api\/login$/, access: 'public', loopbackOnly: false, handler: (c) => handleLogin(c) },
   { id: 'pairing-redeem', method: 'POST', pattern: /^\/api\/pairing\/redeem$/, access: 'public', loopbackOnly: false, handler: (c) => handlePairingRedeem(c) },
   { id: 'pairing-create', method: 'POST', pattern: /^\/api\/pairing\/create$/, access: 'auth', loopbackOnly: true, handler: (c) => handlePairingCreate(c) },

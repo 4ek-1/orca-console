@@ -149,8 +149,7 @@
 
   function remoteSection(app, status) {
     var canManage = app.canManage();
-    var selected = app.ui.selectedMode ||
-      (status && status.mode === 'off' && status.preferredMode ? status.preferredMode : (status && status.mode) || 'off');
+    var selected = app.ui.selectedMode || (status && status.mode) || 'off';
     var activeUrl = status && status.activeUrl;
     var activeMode = (status && status.mode) || 'off';
     var activeMeta = MODE_META[activeMode] || MODE_META.off;
@@ -254,18 +253,36 @@
   }
 
   function securitySection(app) {
+    var canManage = app.canManage();
+    var settings = (app.state && app.state.settings) || {};
+    var requireOnPc = !(settings.auth && settings.auth.requirePasswordOnPc === false);
+    var hasPassword = !(app.auth && app.auth.hasPassword === false);
+    var policyControl = '<label class="check">' +
+      '<input type="checkbox" data-pc-password-policy' +
+      (requireOnPc ? ' checked' : '') + (canManage ? '' : ' disabled') + '>' +
+      '<span>ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก' +
+      (canManage ? '' : ' (ปรับได้เฉพาะบนเครื่องคอมหลัก)') +
+      '<br><span class="hint">เมื่อปิด คอมหลักเข้าได้อัตโนมัติ (การเข้าจากมือถือและช่องทางระยะไกลยังบังคับยืนยันตัวตนเสมอ); การปิดต้องกรอกรหัสผ่านปัจจุบันยืนยัน</span></span></label>';
+    var missingPasswordBanner = canManage && !hasPassword
+      ? '<div class="alert" role="status">ยังไม่ได้ตั้งรหัสผ่านสำรอง — มือถือที่ยังไม่ได้จับคู่จะล็อกอินด้วยรหัสผ่านไม่ได้จนกว่าจะตั้งรหัสผ่าน ' +
+        '<button type="button" class="primary small" data-setup-backup-password style="margin-left:8px">ตั้งรหัสผ่านสำรอง</button></div>'
+      : '';
+
     return '<section class="settings-section" aria-labelledby="secTitle">' +
       '<div class="card-head"><h2 id="secTitle">5. ความปลอดภัย & การสำรองข้อมูล</h2></div>' +
+      policyControl +
+      missingPasswordBanner +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-change-password>เปลี่ยนรหัสผ่าน</button>' +
       '<button type="button" class="ghost" data-logout-password-sessions>ออกจากระบบทุกเซสชันรหัสผ่าน</button>' +
       '</div>' +
+      '<p class="hint">ลืมรหัสผ่าน? รีเซ็ตได้เฉพาะที่เครื่องคอมหลักผ่านเมนู System Tray “รีเซ็ตรหัสผ่าน…” (หรือรัน <code>npm run reset-password</code> ใน Terminal)</p>' +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-export-backup>ส่งออกข้อมูลสำรอง (.json)</button>' +
       '<button type="button" class="ghost" data-import-backup>นำเข้าข้อมูลสำรอง</button>' +
       '<input type="file" accept="application/json,.json" class="hidden" data-backup-file>' +
       '</div>' +
-      '<p class="faint">ไฟล์สำรองไม่รวมรหัสอุปกรณ์ (devices.json) และเซสชัน (sessions.json)</p>' +
+      '<p class="faint">ไฟล์สำรองไม่รวมรหัสอุปกรณ์ (devices.json), เซสชัน (sessions.json) และบันทึกความปลอดภัย (security-audit.jsonl)</p>' +
       '</section>';
   }
 
@@ -352,6 +369,81 @@
     });
   }
 
+  function openDisablePcPassword(app) {
+    var body = '<form data-pc-policy-form novalidate>' +
+      '<p class="hint">การปิดการถามรหัสผ่านบนเครื่องคอมหลักช่วยให้คอมเครื่องนี้เข้าใช้งานอัตโนมัติ (มือถือและช่องทางระยะไกลยังบังคับยืนยันตัวตนเสมอ) กรุณากรอกรหัสผ่านปัจจุบันเพื่อยืนยัน</p>' +
+      '<label class="field"><span>รหัสผ่านปัจจุบัน</span>' +
+      '<input type="password" data-pc-policy-password autocomplete="current-password" required></label>' +
+      '<p class="form-error hidden" data-pc-policy-error></p>' +
+      '</form>';
+
+    return app.modal({
+      title: 'ยืนยันการปิดรหัสผ่านบนเครื่องคอมหลัก',
+      bodyHtml: body,
+      actions: [
+        { label: 'ยกเลิก', value: null },
+        { label: 'ยืนยันปิดการถามรหัสผ่านบนคอม', value: 'confirm', primary: true }
+      ],
+      beforeClose: function (value, root) {
+        if (value !== 'confirm') return value;
+        var input = root.querySelector('[data-pc-policy-password]');
+        var error = root.querySelector('[data-pc-policy-error]');
+        var password = input ? input.value : '';
+        if (!password) {
+          error.textContent = 'กรุณากรอกรหัสผ่านปัจจุบัน';
+          error.classList.remove('hidden');
+          return false;
+        }
+        return password;
+      }
+    }).then(function (currentPassword) {
+      if (!currentPassword) {
+        app.renderView();
+        return;
+      }
+      return app.setPcPasswordPolicy(false, currentPassword);
+    });
+  }
+
+  function openSetupBackupPassword(app) {
+    var body = '<form data-setup-backup-password-form novalidate>' +
+      '<label class="field"><span>รหัสผ่านใหม่ (8–128 ตัวอักษร)</span>' +
+      '<input type="password" data-backup-new-password autocomplete="new-password" minlength="8" maxlength="128" required></label>' +
+      '<label class="field"><span>ยืนยันรหัสผ่านใหม่</span>' +
+      '<input type="password" data-backup-confirm-password autocomplete="new-password" minlength="8" maxlength="128" required></label>' +
+      '<p class="form-error hidden" data-backup-password-error></p>' +
+      '</form>';
+
+    return app.modal({
+      title: 'ตั้งรหัสผ่านสำรอง',
+      bodyHtml: body,
+      actions: [
+        { label: 'ยกเลิก', value: null },
+        { label: 'ตั้งรหัสผ่าน', value: 'save', primary: true }
+      ],
+      beforeClose: function (value, root) {
+        if (value !== 'save') return value;
+        var newPass = root.querySelector('[data-backup-new-password]').value;
+        var confirmPass = root.querySelector('[data-backup-confirm-password]').value;
+        var error = root.querySelector('[data-backup-password-error]');
+        if (newPass.length < 8 || newPass.length > 128) {
+          error.textContent = 'รหัสผ่านต้องมี 8–128 ตัวอักษร';
+          error.classList.remove('hidden');
+          return false;
+        }
+        if (newPass !== confirmPass) {
+          error.textContent = 'รหัสผ่านทั้งสองช่องไม่ตรงกัน';
+          error.classList.remove('hidden');
+          return false;
+        }
+        return newPass;
+      }
+    }).then(function (password) {
+      if (!password) return;
+      return app.setupBackupPassword(password);
+    });
+  }
+
   global.OrcaSettingsPanel = {
     render: render,
     bind: function (root, app) {
@@ -373,6 +465,7 @@
         if (button.hasAttribute('data-revoke-device')) { app.revokeDevice(button.getAttribute('data-revoke-device')); return; }
         if (button.hasAttribute('data-revoke-all')) { app.revokeAllDevices(); return; }
         if (button.hasAttribute('data-change-password')) { openChangePassword(app); return; }
+        if (button.hasAttribute('data-setup-backup-password')) { openSetupBackupPassword(app); return; }
         if (button.hasAttribute('data-logout-password-sessions')) { app.logoutPasswordSessions(); return; }
         if (button.hasAttribute('data-export-backup')) { app.exportBackup(); return; }
         if (button.hasAttribute('data-import-backup')) {
@@ -393,6 +486,16 @@
         }
         if (target.matches('[data-desktop-autostart]')) {
           app.saveDesktopSettings({ autoStart: target.checked });
+          return;
+        }
+        if (target.matches('[data-pc-password-policy]')) {
+          if (!app.canManage()) { app.renderView(); return; }
+          if (!target.checked) {
+            target.checked = true;
+            openDisablePcPassword(app);
+          } else {
+            app.setPcPasswordPolicy(true);
+          }
           return;
         }
         if (target.matches('[data-backup-file]')) {

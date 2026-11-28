@@ -15,6 +15,61 @@ export const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
 export const DEVICE_COOKIE_MAX_AGE_SEC = 365 * 24 * 60 * 60;
 export const DEVICE_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 export const DEFAULT_BIND_HOST = '127.0.0.1';
+export const RESET_COOLDOWN_MS = 60 * 1000;
+export const RESET_WINDOW_MS = 15 * 60 * 1000;
+export const RESET_MAX_PER_WINDOW = 3;
+export const SECURITY_AUDIT_MAX_ENTRIES = 500;
+
+export interface AuthSettings {
+  requirePasswordOnPc: boolean;
+}
+
+export type ResetPasswordTrigger = 'tray-dialog' | 'local-cli';
+
+export interface ResetPasswordOptions {
+  trigger: ResetPasswordTrigger;
+  nowMs?: number;
+}
+
+export type ResetPasswordErrorCode =
+  | 'SETTINGS_CORRUPT'
+  | 'PASSWORD_NOT_SET'
+  | 'RESET_RATE_LIMITED'
+  | 'RESET_LOCK_TIMEOUT'
+  | 'SETTINGS_INVALID_PATH'
+  | 'SETTINGS_WRITE_FAILED'
+  | 'SESSIONS_REVOKE_FAILED'
+  | 'ROLLBACK_FAILED';
+
+export type ResetPasswordResult =
+  | {
+      ok: true;
+      revokedSessionCount: number;
+      pairedDevicesUntouched: true;
+      previousRequirePasswordOnPc: boolean;
+      auditWritten: boolean;
+    }
+  | {
+      ok: false;
+      code: ResetPasswordErrorCode;
+      message: string;
+      retryAfterSec?: number;
+      causeCode?: 'SESSIONS_REVOKE_FAILED';
+      rollback?: ChangePasswordRollbackStatus;
+      auditWritten?: boolean;
+    };
+
+export interface SecurityAuditEntry {
+  ts: string;
+  event: 'password_reset' | 'pc_password_policy_changed';
+  trigger: ResetPasswordTrigger | 'pc-http-policy';
+  outcome: 'succeeded' | 'failed' | 'rate_limited';
+  revokedSessions?: number;
+  pairedDevicesUntouched?: boolean;
+  previousRequirePasswordOnPc?: boolean;
+  newRequirePasswordOnPc?: boolean;
+  code?: string;
+}
 
 export const PAIRING_CODE_GROUPS = 6;
 export const PAIRING_CODE_GROUP_LEN = 4;
@@ -157,6 +212,7 @@ export interface Settings {
   coordinatorProvider: string;
   passwordHash?: string;
   passwordSalt?: string;
+  auth: AuthSettings;
   server: { port: number; bindHost: string };
   remoteAccess: RemoteAccessSettings;
   desktop: { autoStart: boolean; minimizeToTray: boolean; autoCheckUpdates: boolean };

@@ -12,12 +12,12 @@ Index: [`docs/HANDBOOK.md`](../HANDBOOK.md) · โครงสร้าง/data:
 | Gate | ตรวจอะไร | ผลเมื่อผิด |
 |---|---|---|
 | **Gate 0** | `Host` ต้องมีค่าเดียวและรูปแบบถูก (ไม่ว่าง, ≤255, ไม่มีช่องว่าง/`@`/`/`/`\`/`?`/`#`/control, ไม่มี comma); direct loopback ใช้ `127.0.0.1:<port>`, `localhost:<port>` หรือ `[::1]:<port>` ของพอร์ตที่ฟังจริง (พอร์ต 80 ใส่หรือไม่ใส่ก็ได้); loopback proxy ต้องผ่านกฎใน §3 | malformed → 400, host หรือ proxy ไม่ผ่าน → 403 |
-| **Gate 1** | เฉพาะ `/api/*`: ถ้ามี `Origin` ต้องตรง origin ที่คาด (จาก `Host` ของคำขอตรง หรือ HTTPS origin ของ proxy ที่ตั้งไว้) และ `Sec-Fetch-Site` ต้องเป็น `same-origin` หรือ `none` | 403 |
-| **Gate 2** | route ที่ `loopbackOnly` ต้องเป็น `isLoopbackDirect`; route `auth` ต้องมี session/pass; route `health` เปิดให้ direct loopback หรือผู้ที่ล็อกอิน | 403 / 401 |
-| **Gate 3** | route ที่เปลี่ยนข้อมูลต้องส่ง `application/json` (มี body หรือไม่มีก็ตามที่กำหนด) | 415 |
+| **Gate 1** | เฉพาะ `/api/*`: ถ้ามี `Origin` ต้องตรง origin ที่คาด (จาก `Host` ของคำขอตรง หรือ HTTPS origin ของ proxy ที่ตั้งไว้) และ `Sec-Fetch-Site` (ถ้ามี) ต้องเป็น `same-origin` หรือ `none` (ปฏิเสธ `same-site`, `cross-site` และค่าอื่นทั้งหมด) | 403 |
+| **Gate 2** | route ที่ `loopbackOnly` ต้องเป็น `isLoopbackDirect`; route `auth` ต้องมี session/pass หรือ `loopback-bypass` (เฉพาะ `isLoopbackDirect && !settingsError && settings.auth.requirePasswordOnPc === false` — คำขอระยะไกลและ proxy ไม่มีวันได้รับ bypass); route `health` เปิดให้ direct loopback หรือผู้ที่ล็อกอิน | 403 / 401 |
+| **Gate 3** | route ที่เปลี่ยนข้อมูลต้องส่ง `application/json` (ยังคงบังคับครบแม้เปิด `loopback-bypass`); ยกเว้น 6 เส้นทาง `OPTIONAL_BODY_ROUTE_IDS` (`pairing-create`, `pairing-pending`, `devices-revoke-all`, `device-delete`, `profiles-delete`, `logout`) ที่อนุญาตคำขอแบบไม่มี body และไม่มี `Content-Type` แต่ถ้าส่ง `Content-Type` หรือมี body ต้องเป็น `application/json` | 415 |
 
 `isLoopbackDirect` = socket เป็น loopback **และ** ไม่มี proxy header ใดๆ **และ** Host ผ่าน allowlist
-**และ** Origin (ถ้ามี) เป็น same-origin **และ** Sec-Fetch-Site (ถ้ามี) ไม่ใช่ cross-site
+**และ** Origin (ถ้ามี) เป็น same-origin **และ** Sec-Fetch-Site (ถ้ามี) เป็น `same-origin` หรือ `none` (ปฏิเสธ `same-site`, `cross-site` และค่าอื่น)
 
 Static file ถูกเสิร์ฟหลัง Gate 0 แต่ก่อน Gate 1 โดยตั้งใจ (กล้องมือถือเปิด `/#pair=` ได้)
 และ resolve ผ่าน `realpathSync` ให้อยู่ใต้ `public/` เท่านั้น
@@ -27,6 +27,7 @@ Static file ถูกเสิร์ฟหลัง Gate 0 แต่ก่อน
 Routes ที่ประกาศ `loopbackOnly` ใน `API_ROUTES`:
 
 - `POST /api/setup`
+- `POST /api/auth/pc-policy`
 - `POST /api/pairing/create`
 - `DELETE /api/pairing/pending`
 - `POST /api/devices/revoke-all`
@@ -34,7 +35,8 @@ Routes ที่ประกาศ `loopbackOnly` ใน `API_ROUTES`:
 
 การตรวจ PC-only ภายใน handler (route ไม่ได้ประกาศ `loopbackOnly` แต่ตรวจเอง):
 
-- `POST /api/settings`: ส่ง `remoteAccess`, `server` หรือ `desktop` จากระยะไกลได้ `403`.
+- `POST /api/settings`: ส่ง `auth`, `remoteAccess`, `server` หรือ `desktop` จากระยะไกลได้ `403`.
+  บนคอมหลักหากส่ง `auth.requirePasswordOnPc` ที่เปลี่ยนค่าผ่าน `POST /api/settings` ตอบ `400` (บังคับใช้ `POST /api/auth/pc-policy` เพื่อไม่ให้ข้ามการยืนยันรหัสเดิม).
   Server ตัด `optionsPath`, `sundayThresholdsPath` และ `sundayLatestReadingPath` ออกจาก patch ระยะไกลเสมอ
   ทำให้บันทึกฟิลด์อื่นได้และคงเส้นทางล่าสุดของคอมหลัก แม้สองเครื่องบันทึกพร้อมกัน
 - `POST /api/backup/import`: ถ้า payload มี `settings` ต้องเป็น direct loopback เท่านั้น
@@ -67,7 +69,7 @@ Gate 0 ตรวจคำขอ loopback ที่มี proxy header ก่อ�
 
 | สภาพ request | โหมด | key ที่ใช้ |
 |---|---|---|
-| loopback + ไม่มี proxy header | ใดๆ | `loopback-direct` ถ้า Host/Origin ผ่าน ไม่งั้น `untrusted-loopback:<ip>` |
+| loopback + ไม่มี proxy header | ใดๆ | `loopback-direct` ถ้า Host/Origin/Sec-Fetch-Site ผ่าน ไม่งั้น `untrusted-loopback:<ip>` |
 | loopback proxy ที่ผ่าน Gate 0 | `cloudflare-tunnel` | `CF-Connecting-IP` (ถ้าถูกต้อง) แล้วค่อย rightmost `X-Forwarded-For` แล้วค่อย `proxy-unknown` |
 | loopback proxy ที่ผ่าน Gate 0 | `tailscale-funnel` / `tailscale-serve` | rightmost `X-Forwarded-For` หรือ `proxy-unknown` |
 | loopback + มี proxy header ที่ยังยืนยันไม่ได้ | ทุกโหมดรวม `off` | ปฏิเสธที่ Gate 0 |
@@ -78,23 +80,26 @@ Gate 0 ตรวจคำขอ loopback ที่มี proxy header ก่อ�
 
 ## 4. Rate limit / lockout
 
-ใช้ limiter เดียวร่วมกันทั้ง `POST /api/login`, `POST /api/pairing/redeem` และการตรวจรหัสผ่านเดิมของ
-`POST /api/change-password` (`src/rate-limit.ts`; handler อยู่ `src/routes.ts`):
+ใช้ limiter เดียวร่วมกันทั้ง `POST /api/login`, `POST /api/pairing/redeem`, การตรวจรหัสผ่านเดิมของ
+`POST /api/change-password` และการปิดการถามรหัสผ่านบนคอมใน `POST /api/auth/pc-policy` (`src/rate-limit.ts`; handler อยู่ `src/routes.ts`):
 
-- `change-password` ตรวจ lockout ก่อนตรวจรหัส (`rateLimiter.check`), บันทึก failure + progressive delay
-  เมื่อ `INVALID_CURRENT_PASSWORD`, และล้างสถานะเมื่อเปลี่ยนรหัสสำเร็จ
+- `change-password` และ `pc-policy` (เมื่อเปลี่ยน `true → false` ขณะมีรหัสผ่าน) ตรวจ lockout ก่อนตรวจรหัส (`rateLimiter.check`), บันทึก failure + progressive delay
+  เมื่อ `INVALID_CURRENT_PASSWORD`, และล้างสถานะเมื่อสำเร็จ
 - หน้าต่างนับผลล้มเหลว: **10 นาที**
 - ครบ **5 ครั้ง** ในหน้าต่าง → ล็อก key นั้น **15 นาที** (ตอบ `429` + `Retry-After`)
 - ครั้งที่ 3 และ 4 ของชุด มี progressive delay **1,000 ms** และ **3,000 ms**
 - request ที่มาจากระยะไกล (`isRemote`) ยังมี bucket รวม: 15 ครั้งใน 10 นาที → ล็อกทั้ง bucket 10 นาที
-- การยืนยันตัวตนสำเร็จ (login / pairing / change-password) ล้างสถานะ key นั้น
+- การยืนยันตัวตนสำเร็จ (login / pairing / change-password / pc-policy) ล้างสถานะ key นั้น
 - scrypt ถูกจำกัดให้รันพร้อมกันไม่เกิน 2 งาน (`ScryptSemaphore`) เกินแล้วตอบ `429`
+- `Store.resetPassword` มี rate limit แยกผ่าน `security-audit.jsonl`: เว้นระยะขั้นต่ำ **60 วินาที** (`RESET_COOLDOWN_MS`) และไม่เกิน **3 ครั้งใน 15 นาที** (`RESET_MAX_PER_WINDOW` / `RESET_WINDOW_MS`)
 
-ห้ามลดจำนวนครั้ง/เวลาล็อกโดยไม่แก้ docs และเทสต์ (`server-v2.test.ts`)
+ห้ามลดจำนวนครั้ง/เวลาล็อกโดยไม่แก้ docs และเทสต์ (`server-v2.test.ts`, `store.test.ts`)
 
-## 5. รหัสผ่าน / session / device / pairing
+## 5. รหัสผ่าน / session / device / pairing / รีเซ็ตรหัสผ่าน
 
-- รหัสผ่าน: 8–128 ตัวอักษร, scrypt (async) + salt 16 ไบต์, hash 64 ไบต์, เปรียบเทียบแบบ timing-safe
+- รหัสผ่าน: 8–128 ตัวอักษร, scrypt (async) + salt 16 ไบต์, hash 64 ไบต์, เปลี่ยนแปลงใต้คิว settings + cross-process `settings.lock`, เปรียบเทียบแบบ timing-safe
+- ตัวเลือก **“ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก”** (`settings.auth.requirePasswordOnPc`): ค่าเริ่มต้น `true` (ON); เปลี่ยนได้เฉพาะ PC ผ่าน `POST /api/auth/pc-policy`; ปิดต้องยืนยันรหัสเดิม; เปิดกลับจาก `loopback-bypass` คืน `requiresLogin: true` โดยไม่สร้าง cookie ใหม่; Gate 0–3 ยังบังคับครบ 100% แม้ปิดรหัสบนคอม และระยะไกลไม่เคยได้ bypass
+- **รีเซ็ตรหัสผ่านบนคอมหลัก (Zero HTTP & Zero WebView IPC):** ไม่มี HTTP endpoint ใน `API_ROUTES` และไม่มี Tauri IPC command ใน `REMOTE_PERMISSIONS` / `build.rs` — ทำได้เฉพาะผ่าน System Tray (`"รีเซ็ตรหัสผ่าน…"`) + Native Warning Yes/No Dialog หรือ `npm run reset-password` ใน Terminal เท่านั้น. `Store.resetPassword` ทำงานแบบ all-or-nothing (R1 rollback กู้รหัสเดิม + `requirePasswordOnPc`), ล้าง `sessions.json` ทั้งหมด, คืนค่า `auth.requirePasswordOnPc = true`, **ไม่แตะ `devices.json`** (คงมือถือที่จับคู่ไว้ตามคำตัดสินเจ้าของ D5), และบันทึกเฉพาะ metadata ลง `security-audit.jsonl` (สูงสุด 500 รายการ; ไม่มีรหัส/hash/token/path/IP จริง)
 - Session: token สุ่ม 32 ไบต์ base64url, เก็บเฉพาะ SHA-256 ใน `sessions.json`,
   อายุ 7 วัน หรือ 30 วันเมื่อ `rememberMe`. การออก session ตรวจ hash/salt ที่ยืนยันอีกครั้ง
   ในคิว settings เดียวกับการเปลี่ยนรหัสและล้าง session. ถ้าการเปลี่ยนรหัสเสร็จก่อน คำขอที่ยืนยันรหัสเดิมออก session ไม่ได้.
@@ -110,7 +115,9 @@ Gate 0 ตรวจคำขอ loopback ที่มี proxy header ก่อ�
 ## 6. Fail-closed และ path guard
 
 - `settings.json` มีอยู่แต่อ่าน/parse ไม่ได้ หรือ credential คู่ไม่ครบ/รูปแบบผิด → `SettingsCorruptError`
-  → API ตอบ `503` และห้าม fallback เป็น “ยังไม่ตั้งรหัส”
+  → API ส่วนใหญ่ตอบ `503` และห้าม fallback เป็น “ยังไม่ตั้งรหัส” หรืออนุญาต `loopback-bypass`
+  (ข้อยกเว้น: `GET /api/auth-state` ตอบ `200` พร้อม `{ settingsError: true, needsSetup: false, authenticated: false }`,
+  protected routes ตอบ `401`, และคำขอผ่าน proxy ถูกปฏิเสธด้วย `403` ที่ Gate 0)
 - การอ่านไฟล์ภายนอกทุกครั้งต้องผ่าน `validateAllowedReadPath`:
   ปฏิเสธ null byte, UNC (`\\...`, `//...`), device path (`\\?\...`, `\\.\...`),
   นามสกุลที่ไม่ใช่ `.json` และ path ที่ `realpath` หลุดออกนอก allowed roots (symlink escape)
@@ -121,21 +128,26 @@ Gate 0 ตรวจคำขอ loopback ที่มี proxy header ก่อ�
 
 ## 7. Backup
 
-- export ตัด `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` ออกเสมอ
+- export ตัด `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` และ `security-audit.jsonl` ออกเสมอ
 - export ระยะไกลตัด source paths และ `activeProfile.sources` ออกด้วย. การนำไฟล์นี้เข้าบนคอมหลักคงค่า paths ที่ไฟล์ไม่ได้ระบุ.
-- import **ห้ามเขียนทับ credential ของเครื่องนี้** ไม่ว่าไฟล์จะแนบมาแบบใด
+- import **ห้ามเขียนทับ credential ของเครื่องนี้** ไม่ว่าไฟล์จะแนบมาแบบใด และ **คงค่า `auth.requirePasswordOnPc` ของเครื่องนี้ไว้เสมอ**
 - import คง `remoteAccess.mode` และค่าของประตูที่เปิดใช้งาน เพื่อรักษา host ที่ Gate 0 ใช้ตรวจ proxy. การอ่านค่าปัจจุบัน
-  + เขียน `settings.json` ของ import ถูก **serialize กับ `saveSettings` ด้วยคิว settings.json ร่วมเดียวกัน**
+  + เขียน `settings.json` ของ import ถูก **serialize กับ `saveSettings` ด้วยคิว settings.json + `settings.lock` ร่วมเดียวกัน**
   จึงโหมดที่เขียนเป็นค่าจริง ณ ขณะเขียนเสมอ ไม่มี race กับการสลับโหมดระยะไกลระหว่างทาง
-- import จะตรวจทุกส่วนให้ผ่านก่อน แล้วจึงเขียน (ไม่เขียนบางส่วนถ้าตรวจไม่ผ่าน)
+- import จะตรวจความถูกต้องของ payload ทุกส่วนให้ผ่านก่อนเริ่มเขียน (ถ้า payload ไม่ผ่านจะไม่เขียนไฟล์ใด);
+  อย่างไรก็ตามการเขียนหลายไฟล์ (`settings.json`, `profiles/*`, `departments-config.json`, `active-profile.json`)
+  ไม่ได้เป็น transaction ที่ rollback หลายไฟล์หากเกิด I/O error กลางคัน
 - remote caller นำเข้า backup ที่มี `settings` ไม่ได้ (PC-only)
 
 ## 8. หลักทั่วไป
 
 - เซิร์ฟเวอร์ bind `127.0.0.1` เสมอในทุกโหมด; ห้าม bind `0.0.0.0`
-- คำสั่ง CLI ทุกตัวใช้ `execFile` (ไม่มี shell string) และมี timeout
+- คำสั่ง CLI ฝั่ง Node (`src/adapters/orca-cli.ts`) ใช้ `execFile` (ไม่มี shell string) และมี timeout
+  (ยกเว้น `cloudflared` แบบ background ที่ใช้ `startupTimeoutMs` แล้วรันต่อเนื่องจนสั่งหยุด);
+  ฝั่ง Rust ใช้ `std::process::Command` โดยตรง (ไม่ผ่าน shell; หมายเหตุ `node --version` ใน `query_node_version` ยังไม่มี timeout)
 - Windows shell เรียก Node จาก Program Files ที่ Windows ระบุและ Explorer จากโฟลเดอร์ระบบ.
   รุ่นติดตั้งโหลด backend จาก resource bundle. WebView `main` ที่ HTTP loopback พอร์ตจริงเรียกได้เฉพาะ
-  Rust wrappers สำหรับอ่าน/ตั้ง autostart, ขอเปิดหน้าต่างยืนยันอัปเดต และเปิดโฟลเดอร์ข้อมูล.
+  4 Rust wrappers (`desktop_autostart_get`, `desktop_autostart_set`, `desktop_prompt_update_check`, `desktop_open_data_dir`)
+  และไม่มี IPC command สำหรับรีเซ็ตรหัสผ่าน.
 - ห้าม commit secret, token, อีเมลจริง, IP จริง, path ส่วนตัว; signing key อยู่นอก repo
 - ยังไม่มี security headers/CSP — ดู [`known-issues.md`](./known-issues.md)

@@ -52,14 +52,21 @@ Tauri ปิด child ตอนออกจากโปรแกรม/ติด
 Cloudflare ต้องเปิด Protect with Access ใน connector สำหรับ audience ที่กำหนด และบังคับ HTTPS ที่ edge.
 สถานะใน Orca แสดงค่าที่ผู้ดูแลยืนยันเกี่ยวกับนโยบาย Access และสถานะโปรเซสในเครื่อง.
 
+## 8. Node.js จากตัวจัดการเวอร์ชัน (nvm / fnm / Volta / scoop) หรือโฟลเดอร์อื่นขึ้น Dialog “ต้องติดตั้ง Node.js 22”
+
+โปรแกรม Windows (Tauri) ตรวจหา `node.exe` เฉพาะที่โฟลเดอร์ `Program Files\nodejs\node.exe` ที่ได้จาก Win32 API `SHGetFolderPathW(CSIDL_PROGRAM_FILES)` เพื่อปิดความเสี่ยง `PATH`/`cwd` hijack (`src-tauri/src/server_manager.rs:47-74`) และไม่อ่าน `PATH` หรือ `%ProgramFiles%`
+ดังนั้นเครื่องที่ติดตั้ง Node.js ผ่าน `nvm-windows`, `fnm`, `Volta`, `scoop`, `mise`, รุ่น 32-bit (`Program Files (x86)`) หรือโฟลเดอร์กำหนดเอง จะถูกแสดง Dialog “ต้องติดตั้ง Node.js 22 LTS”
+**ทางแก้ชั่วคราว:** ติดตั้งตัวติดตั้งมาตรฐาน 64-bit จาก <https://nodejs.org/> ในตำแหน่งเริ่มต้น (`C:\Program Files\nodejs\`)
+
 ## สถานะความสอดคล้องกับ design
 
-หลัง merge `4ek-1/windows-design` commit `7068b75` (merge commit `551bb6c`) เอกสาร design
-ถูกปรับให้ตรงกับโค้ดในประเด็นชุดแรกที่รายงานไปแล้ว: `RemoteAccessStatus` มีฟิลด์สถานะประตูครบ,
-`AutoPickResult.thresholdsUsed` ถูกระบุ, เกณฑ์โควตาอ่านเฉพาะ `thresholds.json` แยกโดยไม่มี fallback,
-`POST /api/logout` รองรับ `allPasswordSessions`, การเปลี่ยนรหัสผ่านพร้อมเพิกถอนอุปกรณ์เป็น PC-only,
-และเส้นทางไฟล์ซันเดย์ทั้งสามเป็น PC-only
+หลังนำเข้าเอกสาร design รอบล่าสุด (`06712b0`, `d0e3ed4`) และทำรอบต่อยอด P1–P4 บน branch นี้:
 
-**แต่ผู้ออกแบบยังกำลังไล่ปรับความต่างเล็กๆ ที่เหลืออยู่** — ระหว่างนี้ให้ยึด **โค้ดบน branch นี้เป็นความจริง**
-หากพบข้อที่ design กับโค้ดไม่ตรงกัน ให้เพิ่มหัวข้อในไฟล์นี้โดยระบุไฟล์/บรรทัดของทั้งสองฝั่ง
-แล้วรายงานเจ้าของ/ผู้ออกแบบก่อนแก้ฝั่งใดฝ่ายหนึ่ง
+- **ตรงตามแบบแล้ว:** ตัวเลือก “ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก” (`settings.auth.requirePasswordOnPc`, ค่าเริ่มต้น `true`), `POST /api/auth/pc-policy` (PC-only + ยืนยันรหัสเดิมใต้ shared rate limit/semaphore), `loopback-bypass` เฉพาะ PC เมื่อปิดและ settings ปกติ (Gate 0–3 ยังบังคับ 100%), รีเซ็ตรหัสผ่านแบบ Zero HTTP / Zero WebView IPC ผ่าน System Tray (`"รีเซ็ตรหัสผ่าน…"`) + Native Dialog และ `npm run reset-password` (ล้าง `sessions.json`, คง `devices.json` ตามคำตัดสินเจ้าของ D5, cooldown 60 วิ / 3 ครั้งใน 15 นาที, `security-audit.jsonl`, `settings.lock`), และปุ่ม radio โหมดระยะไกลใน `public/components/settings-panel.js` เลือกตามโหมดจริงจากเซิร์ฟเวอร์เมื่อเปิดหน้า
+- **ส่วนต่างที่จงใจคงพฤติกรรมเข้มกว่าของโค้ด (`40cf1bb`) เหนือข้อความบางจุดใน `docs/design/`:**
+  1. `POST /api/settings` จากระยะไกล (`src/routes.ts`): ตัด `SOURCE_PATH_FIELDS` ออกจาก patch เสมอแทนการตอบ `403` เพื่อให้ฟอร์มมือถือบันทึกฟิลด์อื่นได้โดยไม่เกิด race ทับ path ของคอมหลัก (C1) และตัด paths ออกจาก `/api/state`, ผลบันทึก settings และ `/api/backup/export` ระยะไกล (C7)
+  2. `GET /api/state` (`src/routes.ts`): ส่ง `dataDir` บนคอมหลักเป็นข้อความ placeholder `%USERPROFILE%\.orca\console-data` ไม่ใช่ `ctx.store.root` จริง
+  3. `POST /api/change-password` เมื่อติ๊ก `signOutAllDevices` (`src/routes.ts`): ออกจากระบบทุกเครื่อง**รวมผู้เรียก**โดยไม่สร้างเซสชันใหม่และไม่คืน raw token ใน JSON body (UI พากลับหน้าล็อกอิน)
+  4. `POST /api/logout` ปกติ (`src/routes.ts`): เพิกถอน per-device pass ของผู้เรียกใน `devices.json` ทันที (C2) และ `DELETE /api/devices/:id` อนุญาตให้ระยะไกลเพิกถอนเฉพาะเครื่องตนเองเท่านั้น (C8)
+
+หากพบข้อที่ design กับโค้ดไม่ตรงกันเพิ่มเติม ให้บันทึกในไฟล์นี้พร้อมระบุไฟล์และบรรทัดของทั้งสองฝั่งก่อนแก้ฝั่งใดฝ่ายหนึ่ง

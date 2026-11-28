@@ -266,15 +266,22 @@ function requestToken(req: IncomingMessage): string | null {
   return parseCookies(req)['orca_session'] || null;
 }
 
-async function readAuth(req: IncomingMessage, store: Store): Promise<ApiAuth> {
+async function readAuth(req: IncomingMessage, store: Store, loopbackDirect: boolean): Promise<ApiAuth> {
   const token = requestToken(req);
-  if (!token) return { ...UNAUTHENTICATED };
-  if (await store.verifySession(token)) {
-    return { authenticated: true, token, method: 'password', deviceId: null };
+  if (token) {
+    if (await store.verifySession(token)) {
+      return { authenticated: true, token, method: 'password', deviceId: null };
+    }
+    const device = store.verifyDeviceToken(token);
+    if (device) {
+      return { authenticated: true, token, method: 'device', deviceId: device.id };
+    }
   }
-  const device = store.verifyDeviceToken(token);
-  if (device) {
-    return { authenticated: true, token, method: 'device', deviceId: device.id };
+  if (loopbackDirect) {
+    const settings = await store.getSettings().catch(() => null);
+    if (settings && settings.auth.requirePasswordOnPc === false) {
+      return { authenticated: true, token: null, method: 'loopback-bypass', deviceId: null };
+    }
   }
   return { ...UNAUTHENTICATED };
 }
@@ -382,6 +389,7 @@ function handleError(res: ServerResponse, error: unknown): void {
 /** Routes whose body must always be `application/json` (§1.1.1 item 4.2). */
 const JSON_BODY_ROUTE_IDS = new Set([
   'setup',
+  'auth-pc-policy',
   'login',
   'pairing-redeem',
   'remote-access-mode',
@@ -490,7 +498,7 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
       }
 
       const loopbackDirect = isLoopbackDirect(req, listenPort);
-      const auth = await readAuth(req, store);
+      const auth = await readAuth(req, store, loopbackDirect);
       const matched = matchApiRoute(method, url.pathname);
 
       if (!matched) {

@@ -264,6 +264,8 @@ test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback �
     needsSetup: true,
     settingsError: false,
     isLoopbackDirect: true,
+    requirePasswordOnPc: true,
+    hasPassword: false,
     setupRequiredOnPc: true,
   });
 
@@ -1690,4 +1692,341 @@ test('cookie/URL param ที่ percent-encoding ผิดต้องไม่
 
   const badParam = await rawRequest(port, 'DELETE', '/api/devices/%E0%A4%A');
   assert.equal(badParam.status, 401, 'malformed path param ต้องถูกปฏิเสธด้วย 401 ก่อนถึง handler');
+});
+
+// ---------------------------------------------------------------------------
+// H3-12 · Optional PC Password state matrix S1–S5 & remote never bypassed
+// ---------------------------------------------------------------------------
+
+test('H3-12 optional PC password S1-S5: PC loopback-bypass works only when OFF and healthy; remote is never bypassed', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+
+  // S1: fresh install (hasPassword=false, requirePasswordOnPc=true)
+  const s1Pc = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.equal(s1Pc.authenticated, false);
+  assert.equal(s1Pc.needsSetup, true);
+  assert.equal(s1Pc.hasPassword, false);
+  assert.equal(s1Pc.requirePasswordOnPc, true);
+  assert.equal(s1Pc.setupRequiredOnPc, true);
+
+  // S2 -> S3: setup with requirePasswordOnPc: false
+  const setupRes = await post(base, '/api/setup', { password: PASSWORD, requirePasswordOnPc: false });
+  assert.equal(setupRes.status, 200);
+  const setupBody = await setupRes.json();
+  assert.equal(setupBody.requirePasswordOnPc, false);
+  const pcCookie = (setupRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(pcCookie);
+
+  // S3 on PC without cookie -> loopback-bypass
+  const s3PcAuth = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.equal(s3PcAuth.authenticated, true);
+  assert.equal(s3PcAuth.authMethod, 'loopback-bypass');
+  assert.equal(s3PcAuth.requirePasswordOnPc, false);
+  assert.equal(s3PcAuth.hasPassword, true);
+  assert.equal((await fetch(`${base}/api/state`)).status, 200);
+
+  // S3 via proxy without cookie -> NEVER bypassed, /api/auth-state returns only 4 minimal fields
+  const s3RemoteAuth = await (await fetch(`${base}/api/auth-state`, { headers: proxyHeaders })).json();
+  assert.deepEqual(Object.keys(s3RemoteAuth).sort(), ['authenticated', 'isLoopbackDirect', 'needsSetup', 'settingsError']);
+  assert.equal(s3RemoteAuth.authenticated, false);
+  assert.equal((await fetch(`${base}/api/state`, { headers: proxyHeaders })).status, 401);
+
+  // S4: no password + requirePasswordOnPc=false + paired phone
+  const phoneToken = await pairPhone(base, pcCookie, 'มือถือ S4');
+  const rawSettings = JSON.parse(await readFile(path.join(store.root, 'settings.json'), 'utf8'));
+  delete rawSettings.passwordHash;
+  delete rawSettings.passwordSalt;
+  rawSettings.auth = { requirePasswordOnPc: false };
+  await writeFile(path.join(store.root, 'settings.json'), JSON.stringify(rawSettings, null, 2), 'utf8');
+
+  const s4PcAuth = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.equal(s4PcAuth.authenticated, true);
+  assert.equal(s4PcAuth.authMethod, 'loopback-bypass');
+  assert.equal(s4PcAuth.hasPassword, false);
+  assert.equal(s4PcAuth.needsSetup, false);
+  assert.equal((await fetch(`${base}/api/state`)).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { ...proxyHeaders, authorization: `Bearer ${phoneToken}` } })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: proxyHeaders })).status, 401);
+  assert.equal((await post(base, '/api/login', { password: PASSWORD }, proxyHeaders)).status, 401);
+
+  // S5: corrupt settings.json after OFF -> fail-closed, NEVER loopback-bypass
+  await writeFile(path.join(store.root, 'settings.json'), '{broken', 'utf8');
+  const s5PcAuth = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.equal(s5PcAuth.authenticated, false);
+  assert.equal(s5PcAuth.settingsError, true);
+  assert.equal(s5PcAuth.needsSetup, false);
+  assert.equal((await fetch(`${base}/api/state`)).status, 401);
+  assert.equal((await post(base, '/api/setup', { password: PASSWORD })).status, 503);
+});
+
+// ---------------------------------------------------------------------------
+// H3-13 · PC Password OFF still enforces Gate 0–3 (anti-CSRF & anti-DNS-rebinding)
+// ---------------------------------------------------------------------------
+
+test('H3-13 requirePasswordOnPc=false still enforces Gate 0-3 (Host, Origin, Sec-Fetch-Site, Content-Type)', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const port = Number(new URL(base).port);
+  assert.equal((await post(base, '/api/setup', { password: PASSWORD, requirePasswordOnPc: false })).status, 200);
+
+  // Confirm legitimate loopback-bypass works first
+  assert.equal((await fetch(`${base}/api/state`)).status, 200);
+
+  // (ก) Cross-origin POST /api/settings & /api/profiles
+  const csrfPost = await rawRequest(port, 'POST', '/api/settings', {
+    host: `127.0.0.1:${port}`,
+    origin: 'https://evil.example',
+    'sec-fetch-site': 'cross-site',
+    'content-type': 'application/json',
+  }, JSON.stringify({ coordinatorProvider: 'codex' }));
+  assert.equal(csrfPost.status, 403);
+
+  // (ข) Cross-origin GET /api/state (evil origin, null origin, same-site)
+  const crossOriginHeaders: Array<Record<string, string>> = [
+    { host: `127.0.0.1:${port}`, origin: 'https://evil.example' },
+    { host: `127.0.0.1:${port}`, origin: 'null' },
+    { host: `127.0.0.1:${port}`, 'sec-fetch-site': 'same-site' },
+  ];
+  for (const headers of crossOriginHeaders) {
+    const res = await rawRequest(port, 'GET', '/api/state', headers);
+    assert.equal(res.status, 403, JSON.stringify(headers));
+  }
+
+  // (ค) DNS rebinding Host: evil.example:<port>
+  for (const [method, route] of [
+    ['GET', '/api/state'],
+    ['POST', '/api/settings'],
+    ['POST', '/api/pairing/create'],
+    ['GET', '/'],
+  ] as const) {
+    const res = await rawRequest(port, method, route, {
+      host: `evil.example:${port}`,
+      'content-type': 'application/json',
+    }, method === 'POST' ? '{}' : '');
+    assert.equal(res.status, 403, `${method} ${route}`);
+  }
+
+  // (ง) Cross-host loopback (Host 127.0.0.1 vs Origin localhost)
+  const crossLoopback = await rawRequest(port, 'GET', '/api/state', {
+    host: `127.0.0.1:${port}`,
+    origin: `http://localhost:${port}`,
+  });
+  assert.equal(crossLoopback.status, 403);
+
+  // (จ) Local non-browser text/plain POST -> 415 at Gate 3
+  const plainPost = await rawRequest(port, 'POST', '/api/settings', {
+    host: `127.0.0.1:${port}`,
+    'content-type': 'text/plain',
+  }, JSON.stringify({ coordinatorProvider: 'codex' }));
+  assert.equal(plainPost.status, 415);
+});
+
+// ---------------------------------------------------------------------------
+// H3-14 · PC-only POST /api/auth/pc-policy, password confirmation & PC logout
+// ---------------------------------------------------------------------------
+
+test('H3-14 POST /api/auth/pc-policy is PC-only, rate-limited on OFF, and ON from bypass requires login', async () => {
+  const store = await tempStore();
+  const delays: number[] = [];
+  const base = await start(store, { delay: async (ms) => { delays.push(ms); } });
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'มือถือ H3-14');
+  const remotePasswordLogin = await login(base, PASSWORD, proxyHeaders);
+  assert.equal(remotePasswordLogin.status, 200);
+  const remotePasswordCookie = (remotePasswordLogin.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(remotePasswordCookie);
+  const phoneHeaders = { ...proxyHeaders, authorization: `Bearer ${phone}` };
+
+  // (ก) Remote paired phone -> 403 for both /api/auth/pc-policy and /api/settings { auth }
+  assert.equal((await post(base, '/api/auth/pc-policy', { requirePasswordOnPc: false, currentPassword: PASSWORD }, phoneHeaders)).status, 403);
+  assert.equal((await post(base, '/api/settings', { auth: { requirePasswordOnPc: false } }, phoneHeaders)).status, 403);
+
+  // (ข) PC trying to change auth.requirePasswordOnPc via /api/settings -> 400
+  assert.equal((await post(base, '/api/settings', { auth: { requirePasswordOnPc: false } }, { cookie: desktop })).status, 400);
+
+  // (ค) Wrong currentPassword 5 times -> delays 1000/3000 + 429 Retry-After: 900
+  const wrongStatuses: number[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    const res = await post(base, '/api/auth/pc-policy', {
+      requirePasswordOnPc: false,
+      currentPassword: 'wrong-password-1',
+    }, { cookie: desktop });
+    wrongStatuses.push(res.status);
+    if (i === 4) assert.equal(Number(res.headers.get('retry-after')), 900);
+  }
+  assert.deepEqual(wrongStatuses, [400, 400, 400, 400, 429]);
+  assert.deepEqual(delays, [1000, 3000]);
+
+  // (ง) Fresh server: turn OFF with correct password -> logout allPasswordSessions revokes remote password session, returns pcAutoLoginActive: true
+  const store2 = await tempStore();
+  const base2 = await start(store2, { delay: async () => undefined });
+  const pc2 = await setupPassword(base2);
+  const remoteLogin2 = await login(base2, PASSWORD, proxyHeaders);
+  assert.equal(remoteLogin2.status, 200);
+  const remotePass2 = (remoteLogin2.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(remotePass2);
+  const turnOff = await post(base2, '/api/auth/pc-policy', {
+    requirePasswordOnPc: false,
+    currentPassword: PASSWORD,
+  }, { cookie: pc2 });
+  assert.equal(turnOff.status, 200);
+  assert.equal((await store2.getSettings()).auth.requirePasswordOnPc, false);
+
+  const logoutAll = await post(base2, '/api/logout', { allPasswordSessions: true }, { cookie: pc2 });
+  assert.equal(logoutAll.status, 200);
+  assert.equal((await logoutAll.json()).pcAutoLoginActive, true);
+  assert.equal((await fetch(`${base2}/api/state`, { headers: { ...proxyHeaders, cookie: remotePass2 } })).status, 401);
+  assert.equal((await fetch(`${base2}/api/state`)).status, 200, 'PC still enters via loopback-bypass');
+
+  // (จ) Turn ON from loopback-bypass -> requiresLogin: true, no Set-Cookie, next PC /api/state is 401
+  const turnOn = await post(base2, '/api/auth/pc-policy', { requirePasswordOnPc: true });
+  assert.equal(turnOn.status, 200);
+  assert.equal(turnOn.headers.get('set-cookie'), null, 'must not issue a session cookie');
+  const turnOnBody = await turnOn.json();
+  assert.equal(turnOnBody.requiresLogin, true);
+  assert.equal((await fetch(`${base2}/api/state`)).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { ...proxyHeaders, cookie: remotePasswordCookie } })).status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// H3-15 · Zero HTTP Password Reset Surface
+// ---------------------------------------------------------------------------
+
+test('H3-15 no HTTP endpoint exists to reset the password (401 unauth remote, 404 auth/PC)', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'มือถือ H3-15');
+  const hashBefore = (await store.getSettings()).passwordHash;
+
+  const routes: Array<[string, string]> = [
+    ['POST', '/api/reset-password'],
+    ['POST', '/api/auth/reset'],
+    ['DELETE', '/api/password'],
+  ];
+  for (const [method, route] of routes) {
+    // (ก) Unauthenticated remote -> 401
+    const remoteUnauth = await fetch(`${base}${route}`, {
+      method,
+      headers: { ...proxyHeaders, 'content-type': 'application/json' },
+      body: method === 'POST' ? '{}' : undefined,
+    });
+    assert.equal(remoteUnauth.status, 401, `remote unauth ${method} ${route}`);
+
+    // (ข) Paired phone -> 404
+    const phoneRes = await fetch(`${base}${route}`, {
+      method,
+      headers: { ...proxyHeaders, authorization: `Bearer ${phone}`, 'content-type': 'application/json' },
+      body: method === 'POST' ? '{}' : undefined,
+    });
+    assert.equal(phoneRes.status, 404, `phone ${method} ${route}`);
+
+    // (ค) Authenticated PC -> 404
+    const pcRes = await fetch(`${base}${route}`, {
+      method,
+      headers: { cookie: desktop, 'content-type': 'application/json' },
+      body: method === 'POST' ? '{}' : undefined,
+    });
+    assert.equal(pcRes.status, 404, `pc ${method} ${route}`);
+  }
+
+  // Also test under loopback-bypass -> 404
+  assert.equal((await post(base, '/api/auth/pc-policy', { requirePasswordOnPc: false, currentPassword: PASSWORD }, { cookie: desktop })).status, 200);
+  const bypassRes = await post(base, '/api/reset-password', {});
+  assert.equal(bypassRes.status, 404);
+  assert.equal((await store.getSettings()).passwordHash, hashBefore, 'passwordHash must remain untouched');
+});
+
+// ---------------------------------------------------------------------------
+// Owner order + H4-6/H4-7 · Remote-access radio reflects active mode + PC policy UI
+// ---------------------------------------------------------------------------
+
+function renderSettingsTabWith(overrides: Record<string, any>): string {
+  const context: any = { OrcaQR: { toSvg: () => '<svg></svg>' } };
+  vm.runInNewContext(fs.readFileSync(path.resolve('public/components/settings-panel.js'), 'utf8'), context);
+  const app = Object.assign(settingsTabApp(true), overrides);
+  return context.OrcaSettingsPanel.render(app);
+}
+
+test('remote-access radio selects the active server mode on open, not preferredMode', () => {
+  const checkedMode = (html: string): string | null => {
+    const match = html.match(/<input type="radio" name="remoteMode" value="([^"]+)"[^>]*checked[^>]*>/);
+    return match ? match[1] : null;
+  };
+
+  // Server mode is `off` while preferredMode is `tailscale-funnel`: `off` MUST be selected
+  const offHtml = renderSettingsTabWith({
+    ui: { selectedMode: null },
+    remoteStatus: () => ({
+      mode: 'off',
+      preferredMode: 'tailscale-funnel',
+      options: [
+        { mode: 'tailscale-funnel', available: true, active: false },
+        { mode: 'tailscale-serve', available: true, active: false },
+        { mode: 'cloudflare-tunnel', available: false, active: false },
+        { mode: 'off', available: true, active: true },
+      ],
+      port: 3000,
+      tailscale: {},
+      cloudflare: {},
+    }),
+  });
+  assert.equal(checkedMode(offHtml), 'off', 'must select active mode off, not recommended tailscale-funnel');
+
+  // Server mode is `tailscale-serve` while preferredMode is `tailscale-funnel`: `tailscale-serve` MUST be selected
+  const serveHtml = renderSettingsTabWith({
+    ui: { selectedMode: null },
+    remoteStatus: () => ({
+      mode: 'tailscale-serve',
+      preferredMode: 'tailscale-funnel',
+      activeUrl: 'https://test-node.example.ts.net',
+      options: [
+        { mode: 'tailscale-funnel', available: true, active: false },
+        { mode: 'tailscale-serve', available: true, active: true },
+        { mode: 'cloudflare-tunnel', available: false, active: false },
+        { mode: 'off', available: true, active: false },
+      ],
+      port: 3000,
+      tailscale: { installed: true, loggedIn: true },
+      cloudflare: {},
+    }),
+  });
+  assert.equal(checkedMode(serveHtml), 'tailscale-serve');
+});
+
+test('H4-6/H4-7 settings panel renders PC-only password policy toggle, S4 banner, reset guidance, and uses no secure-context-only APIs', () => {
+  const pcHtml = renderSettingsTabWith({
+    auth: { hasPassword: false, requirePasswordOnPc: false },
+    state: {
+      settings: {
+        ...settingsTabApp(true).state.settings,
+        auth: { requirePasswordOnPc: false },
+      },
+    },
+  });
+  assert.match(pcHtml, /data-pc-password-policy/);
+  assert.doesNotMatch(pcHtml, /data-pc-password-policy[^>]*disabled/);
+  assert.match(pcHtml, /data-setup-backup-password/);
+  assert.match(pcHtml, /npm run reset-password/);
+
+  const mobileHtml = renderSettingsTabWith({
+    isLoopbackDirect: false,
+    canManage: () => false,
+    auth: { hasPassword: true, requirePasswordOnPc: true },
+    state: {
+      settings: {
+        ...settingsTabApp(false).state.settings,
+        auth: { requirePasswordOnPc: true },
+      },
+    },
+  });
+  assert.match(mobileHtml, /data-pc-password-policy[^>]*disabled/);
+  assert.doesNotMatch(mobileHtml, /data-setup-backup-password/);
+
+  // UI files must not use secure-context-only browser APIs like crypto.randomUUID()
+  for (const rel of ['public/app.js', 'public/components/settings-panel.js', 'public/index.html']) {
+    const content = fs.readFileSync(path.resolve(rel), 'utf8');
+    assert.equal(content.includes('randomUUID'), false, `${rel} must not use crypto.randomUUID()`);
+  }
 });

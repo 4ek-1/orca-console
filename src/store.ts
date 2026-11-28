@@ -9,6 +9,10 @@ import {
   PAIRING_CODE_TTL_MS,
   PASSWORD_MAX_LEN,
   PASSWORD_MIN_LEN,
+  RESET_COOLDOWN_MS,
+  RESET_MAX_PER_WINDOW,
+  RESET_WINDOW_MS,
+  SECURITY_AUDIT_MAX_ENTRIES,
   SESSION_REMEMBER_MS,
   SESSION_WEB_MS,
   SOURCE_PATH_FIELDS,
@@ -24,6 +28,9 @@ import {
   type PairingCreateResult,
   type PairingRedeemResult,
   type Profile,
+  type ResetPasswordOptions,
+  type ResetPasswordResult,
+  type SecurityAuditEntry,
   type SessionRecord,
   type SessionsFile,
   type Settings,
@@ -54,6 +61,15 @@ import {
 
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const CROCKFORD_CONFUSABLE: Record<string, string> = { O: '0', I: '1', L: '1' };
+const SECURITY_AUDIT_FILE = 'security-audit.jsonl';
+const SETTINGS_LOCK_FILE = 'settings.lock';
+
+class SettingsLockTimeoutError extends Error {
+  constructor() {
+    super('กำลังบันทึกการตั้งค่าอยู่ กรุณารอสักครู่แล้วลองใหม่');
+    this.name = 'SettingsLockTimeoutError';
+  }
+}
 
 function isObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -383,6 +399,7 @@ export class Store {
     return migrateSettings({
       ...current,
       ...patch,
+      auth: { ...current.auth, ...(patch.auth || {}) },
       server: { ...current.server, ...(patch.server || {}) },
       remoteAccess: {
         ...current.remoteAccess,
@@ -394,6 +411,28 @@ export class Store {
       desktop: { ...current.desktop, ...(patch.desktop || {}) },
       globalBlocked: patch.globalBlocked ?? current.globalBlocked,
     });
+  }
+
+  /** Cross-process lockfile `<DATA_DIR>/settings.lock` (wx, retry 20ms × 100 = 2s, ลบใน finally) */
+  private async withSettingsLock<T>(task: () => Promise<T>): Promise<T> {
+    await fsp.mkdir(this.root, { recursive: true });
+    const lockPath = this.file(SETTINGS_LOCK_FILE);
+    let lock: FileHandle | null = null;
+    for (let attempt = 0; attempt < 100 && !lock; attempt += 1) {
+      try {
+        lock = await fsp.open(lockPath, 'wx');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    if (!lock) throw new SettingsLockTimeoutError();
+    try {
+      return await task();
+    } finally {
+      await lock.close().catch(() => undefined);
+      await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+    }
   }
 
   /** ตรวจ allowed read paths ของ settings (โยน error โดยยังไม่เขียนอะไร) */
@@ -420,56 +459,314 @@ export class Store {
     });
   }
 
-  /** Atomic setup: mutex ในโปรเซส + lockfile `wx` + ตรวจซ้ำใน critical section */
-  async setupPasswordAtomic(password: string): Promise<{ passwordHash: string; passwordSalt: string }> {
+  /** Atomic setup: mutex ในโปรเซส + cross-process settings.lock + ตรวจซ้ำใน critical section */
+  async setupPasswordAtomic(
+    password: string,
+    options: { requirePasswordOnPc?: boolean } = {},
+  ): Promise<{ passwordHash: string; passwordSalt: string }> {
     assertPasswordLength(password);
-    return this.serializeSettingsMutation(() => this.setupPasswordCritical(password));
+    return this.serializeSettingsMutation(() => this.setupPasswordCritical(password, options));
   }
 
-  private async setupPasswordCritical(password: string): Promise<{ passwordHash: string; passwordSalt: string }> {
-    const lockPath = this.file('setup.lock');
-    let lock: FileHandle | null = null;
-    for (let attempt = 0; attempt < 100 && !lock; attempt += 1) {
+  private async setupPasswordCritical(
+    password: string,
+    options: { requirePasswordOnPc?: boolean },
+  ): Promise<{ passwordHash: string; passwordSalt: string }> {
+    const settingsFile = this.file('settings.json');
+    let current: Settings;
+    const text = await fsp.readFile(settingsFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      this.settingsCorrupt = true;
+      throw new SettingsCorruptError();
+    });
+    if (text === null) {
+      current = defaultSettings();
+    } else {
+      let parsed: unknown;
       try {
-        lock = await fsp.open(lockPath, 'wx');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    }
-    if (!lock) throw new Error('กำลังตั้งรหัสผ่านอยู่ กรุณารอสักครู่แล้วลองใหม่');
-    try {
-      const settingsFile = this.file('settings.json');
-      let current: Settings;
-      const text = await fsp.readFile(settingsFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return null;
+        parsed = JSON.parse(text);
+        if (!isObject(parsed)) throw new SettingsCorruptError();
+        validateStoredCredentials(parsed);
+      } catch {
+        // ตั้ง flag แบบเดียวกับ getSettings()/init() เพื่อให้ API รายงาน settingsError ได้สม่ำเสมอ
         this.settingsCorrupt = true;
         throw new SettingsCorruptError();
-      });
-      if (text === null) {
-        current = defaultSettings();
-      } else {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text);
-          if (!isObject(parsed)) throw new SettingsCorruptError();
-          validateStoredCredentials(parsed);
-        } catch {
-          // ตั้ง flag แบบเดียวกับ getSettings()/init() เพื่อให้ API รายงาน settingsError ได้สม่ำเสมอ
-          this.settingsCorrupt = true;
-          throw new SettingsCorruptError();
-        }
-        current = migrateSettings(parsed);
       }
-      if (current.passwordHash) throw new SetupConflictError();
-      const { hash, salt } = await hashPasswordAsync(password);
-      const next: Settings = { ...current, passwordHash: hash, passwordSalt: salt };
-      await this.atomicWrite(settingsFile, JSON.stringify(next, null, 2));
-      return { passwordHash: hash, passwordSalt: salt };
-    } finally {
-      await lock.close().catch(() => undefined);
-      await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+      current = migrateSettings(parsed);
     }
+    if (current.passwordHash) throw new SetupConflictError();
+    const { hash, salt } = await hashPasswordAsync(password);
+    const requirePasswordOnPc = typeof options.requirePasswordOnPc === 'boolean'
+      ? options.requirePasswordOnPc
+      : current.auth.requirePasswordOnPc;
+    const next: Settings = {
+      ...current,
+      passwordHash: hash,
+      passwordSalt: salt,
+      auth: { requirePasswordOnPc },
+    };
+    await this.atomicWrite(settingsFile, JSON.stringify(next, null, 2));
+    return { passwordHash: hash, passwordSalt: salt };
+  }
+
+  async readSecurityAudit(): Promise<SecurityAuditEntry[]> {
+    const raw = await fsp.readFile(this.file(SECURITY_AUDIT_FILE), 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    });
+    if (!raw) return [];
+    const entries: SecurityAuditEntry[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (isObject(parsed) && typeof parsed.ts === 'string' && typeof parsed.event === 'string') {
+          entries.push(parsed as SecurityAuditEntry);
+        }
+      } catch {
+        // ข้ามบรรทัดที่เสียหายเพื่อให้รายการอื่นยังอ่านได้
+      }
+    }
+    return entries;
+  }
+
+  private async appendSecurityAudit(entry: SecurityAuditEntry): Promise<boolean> {
+    try {
+      const existing = await this.readSecurityAudit().catch(() => [] as SecurityAuditEntry[]);
+      existing.push(entry);
+      const bounded = existing.length > SECURITY_AUDIT_MAX_ENTRIES
+        ? existing.slice(existing.length - SECURITY_AUDIT_MAX_ENTRIES)
+        : existing;
+      const body = bounded.map((item) => JSON.stringify(item)).join('\n') + '\n';
+      await this.atomicWrite(this.file(SECURITY_AUDIT_FILE), body);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async setRequirePasswordOnPc(
+    requirePasswordOnPc: boolean,
+    options: { currentPassword?: string; nowMs?: number } = {},
+  ): Promise<
+    | { ok: true; settings: Settings; changed: boolean }
+    | { ok: false; code: 'INVALID_CURRENT_PASSWORD' | 'PASSWORD_NOT_SET'; message: string }
+  > {
+    return this.serializeSettingsMutation(async () => {
+      const current = await this.getSettings();
+      const hasPassword = Boolean(current.passwordHash && current.passwordSalt);
+      if (requirePasswordOnPc && !hasPassword) {
+        return {
+          ok: false,
+          code: 'PASSWORD_NOT_SET',
+          message: 'ยังไม่ได้ตั้งรหัสผ่านสำหรับเครื่องนี้ กรุณาตั้งรหัสผ่านก่อน',
+        };
+      }
+      if (!requirePasswordOnPc && current.auth.requirePasswordOnPc && hasPassword) {
+        const valid = await verifyPasswordAsync(
+          options.currentPassword ?? '',
+          current.passwordHash!,
+          current.passwordSalt!,
+        );
+        if (!valid) {
+          return {
+            ok: false,
+            code: 'INVALID_CURRENT_PASSWORD',
+            message: 'รหัสผ่านปัจจุบันไม่ถูกต้อง',
+          };
+        }
+      }
+      if (current.auth.requirePasswordOnPc === requirePasswordOnPc) {
+        return { ok: true, settings: current, changed: false };
+      }
+      const next = this.composeSettings(current, { auth: { requirePasswordOnPc } });
+      this.assertSettingsPathsAllowed(next);
+      await this.writeSettingsAndSync(next);
+      const nowMs = options.nowMs ?? Date.now();
+      await this.appendSecurityAudit({
+        ts: new Date(nowMs).toISOString(),
+        event: 'pc_password_policy_changed',
+        trigger: 'pc-http-policy',
+        outcome: 'succeeded',
+        previousRequirePasswordOnPc: current.auth.requirePasswordOnPc,
+        newRequirePasswordOnPc: requirePasswordOnPc,
+      });
+      return { ok: true, settings: next, changed: true };
+    });
+  }
+
+  /**
+   * รีเซ็ตรหัสผ่านบนเครื่องคอมหลักแบบ all-or-nothing (03 §3.4.1, 04 H1-14/H1-15):
+   * - ใช้ serializeSettingsMutation + cross-process settings.lock ร่วมกับ changePassword / setup
+   * - ล้าง sessions.json ทั้งหมด และไม่แตะ devices.json (คำตัดสินเจ้าของ D5)
+   * - คืนค่า auth.requirePasswordOnPc = true เสมอ
+   * - Cooldown 60 วิ + ไม่เกิน 3 ครั้งใน 15 นาที ผ่าน security-audit.jsonl
+   */
+  async resetPassword(options: ResetPasswordOptions): Promise<ResetPasswordResult> {
+    try {
+      return await this.serializeSettingsMutation(() => this.resetPasswordCritical(options));
+    } catch (error) {
+      if (error instanceof SettingsLockTimeoutError) {
+        return {
+          ok: false,
+          code: 'RESET_LOCK_TIMEOUT',
+          message: 'ระบบกำลังบันทึกการตั้งค่าอยู่ กรุณารอสักครู่แล้วลองใหม่อีกครั้ง',
+        };
+      }
+      throw error;
+    }
+  }
+
+  private async resetPasswordCritical(options: ResetPasswordOptions): Promise<ResetPasswordResult> {
+    const nowMs = options.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // --- Preflight (ห้ามเขียน settings.json หรือ sessions.json) ---
+    const settings = await this.getSettings();
+
+    const auditEntries = await this.readSecurityAudit().catch(() => [] as SecurityAuditEntry[]);
+    const succeededTimestamps = auditEntries
+      .filter((entry) => entry.event === 'password_reset' && entry.outcome === 'succeeded')
+      .map((entry) => Date.parse(entry.ts))
+      .filter((ts) => Number.isFinite(ts) && ts <= nowMs)
+      .sort((a, b) => a - b);
+
+    let retryAfterSec = 0;
+    if (succeededTimestamps.length > 0) {
+      const latest = succeededTimestamps[succeededTimestamps.length - 1];
+      if (nowMs - latest < RESET_COOLDOWN_MS) {
+        retryAfterSec = Math.max(retryAfterSec, Math.max(1, Math.ceil((latest + RESET_COOLDOWN_MS - nowMs) / 1000)));
+      }
+      const inWindow = succeededTimestamps.filter((ts) => nowMs - ts < RESET_WINDOW_MS);
+      if (inWindow.length >= RESET_MAX_PER_WINDOW) {
+        const blocking = inWindow[inWindow.length - RESET_MAX_PER_WINDOW];
+        retryAfterSec = Math.max(retryAfterSec, Math.max(1, Math.ceil((blocking + RESET_WINDOW_MS - nowMs) / 1000)));
+      }
+    }
+    if (retryAfterSec > 0) {
+      const auditWritten = await this.appendSecurityAudit({
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'rate_limited',
+        code: 'RESET_RATE_LIMITED',
+      });
+      return {
+        ok: false,
+        code: 'RESET_RATE_LIMITED',
+        message: `รีเซ็ตรหัสผ่านถี่เกินกำหนด กรุณารอ ${retryAfterSec} วินาที แล้วลองใหม่อีกครั้ง`,
+        retryAfterSec,
+        auditWritten,
+      };
+    }
+
+    if (!settings.passwordHash && !settings.passwordSalt && settings.auth.requirePasswordOnPc === true) {
+      return {
+        ok: false,
+        code: 'PASSWORD_NOT_SET',
+        message: 'ยังไม่ได้ตั้งรหัสผ่านสำหรับเครื่องนี้',
+      };
+    }
+
+    const { passwordHash: _oldHash, passwordSalt: _oldSalt, ...restSettings } = settings;
+    const nextSettings: Settings = {
+      ...restSettings,
+      auth: { requirePasswordOnPc: true },
+    };
+    try {
+      this.assertSettingsPathsAllowed(nextSettings);
+    } catch {
+      return {
+        ok: false,
+        code: 'SETTINGS_INVALID_PATH',
+        message: 'ที่อยู่ไฟล์ใน settings.json ไม่ถูกต้องหรืออยู่นอกโฟลเดอร์ที่อนุญาต (รหัสผ่านยังไม่ถูกรีเซ็ต)',
+      };
+    }
+
+    // --- Commit 1: เขียน settings.json (ลบ hash/salt + คืน requirePasswordOnPc = true) ---
+    const previousState = {
+      passwordHash: settings.passwordHash,
+      passwordSalt: settings.passwordSalt,
+      requirePasswordOnPc: settings.auth.requirePasswordOnPc,
+    };
+    try {
+      await this.writeSettingsAndSync(nextSettings);
+    } catch {
+      const auditWritten = await this.appendSecurityAudit({
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'failed',
+        code: 'SETTINGS_WRITE_FAILED',
+      });
+      return {
+        ok: false,
+        code: 'SETTINGS_WRITE_FAILED',
+        message: 'เขียนไฟล์ settings.json ไม่สำเร็จ (รหัสผ่านยังไม่ถูกรีเซ็ต)',
+        auditWritten,
+      };
+    }
+
+    // --- Commit 2: ล้าง sessions.json ทั้งหมด (ไม่แตะ devices.json ตามคำตัดสินเจ้าของ D5) ---
+    let revokedSessionCount = 0;
+    try {
+      revokedSessionCount = await this.revokeAllSessions();
+    } catch {
+      const passwordRestored = await this.restoreStoredCredentials(previousState);
+      const rollback: ChangePasswordRollbackStatus = {
+        passwordRestored,
+        devicesRestored: 'not_needed',
+        preservedConcurrentRevocations: 0,
+        ...(passwordRestored ? {} : { details: ['กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ'] }),
+      };
+      const code = passwordRestored ? 'SESSIONS_REVOKE_FAILED' : 'ROLLBACK_FAILED';
+      const auditWritten = await this.appendSecurityAudit({
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'failed',
+        code,
+      });
+      if (!passwordRestored) {
+        return {
+          ok: false,
+          code: 'ROLLBACK_FAILED',
+          causeCode: 'SESSIONS_REVOKE_FAILED',
+          message: 'รีเซ็ตรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json',
+          rollback,
+          auditWritten,
+        };
+      }
+      return {
+        ok: false,
+        code: 'SESSIONS_REVOKE_FAILED',
+        causeCode: 'SESSIONS_REVOKE_FAILED',
+        message: 'ล้างเซสชันรหัสผ่านเดิมไม่สำเร็จ จึงย้อนรหัสผ่านเดิมกลับแล้ว',
+        rollback,
+        auditWritten,
+      };
+    }
+
+    // --- Commit 3: Cleanup + Audit ---
+    this.cancelPendingPairing();
+    const auditWritten = await this.appendSecurityAudit({
+      ts: nowIso,
+      event: 'password_reset',
+      trigger: options.trigger,
+      outcome: 'succeeded',
+      revokedSessions: revokedSessionCount,
+      pairedDevicesUntouched: true,
+      previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
+      newRequirePasswordOnPc: true,
+    });
+    return {
+      ok: true,
+      revokedSessionCount,
+      pairedDevicesUntouched: true,
+      previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
+      auditWritten,
+    };
   }
 
   /**
@@ -670,8 +967,10 @@ export class Store {
     return { ok: false, code: causeCode, message, causeCode, rollback };
   }
 
-  /** ย้อน credential เดิมหลัง commit ล้มเหลว — อ่าน settings ล่าสุดแล้วแก้เฉพาะ hash/salt (ไม่ทับฟิลด์อื่น) */
-  private async restoreStoredCredentials(previous: { passwordHash?: string; passwordSalt?: string }): Promise<boolean> {
+  /** ย้อน credential เดิมหลัง commit ล้มเหลว — อ่าน settings ล่าสุดแล้วแก้เฉพาะ hash/salt (+ auth policy ถ้ามี) */
+  private async restoreStoredCredentials(
+    previous: { passwordHash?: string; passwordSalt?: string; requirePasswordOnPc?: boolean },
+  ): Promise<boolean> {
     try {
       const current = await this.getSettings();
       const restored: Settings = { ...current };
@@ -679,6 +978,9 @@ export class Store {
       else restored.passwordHash = previous.passwordHash;
       if (previous.passwordSalt === undefined) delete restored.passwordSalt;
       else restored.passwordSalt = previous.passwordSalt;
+      if (typeof previous.requirePasswordOnPc === 'boolean') {
+        restored.auth = { requirePasswordOnPc: previous.requirePasswordOnPc };
+      }
       await this.atomicWrite(this.file('settings.json'), JSON.stringify(restored, null, 2));
       return true;
     } catch {
@@ -921,7 +1223,8 @@ export class Store {
   private async serializeSettingsMutation<T>(task: () => Promise<T>): Promise<T> {
     const key = await canonicalRootKey(this.root);
     const previous = settingsMutationQueues.get(key) ?? Promise.resolve();
-    const run = previous.then(() => task(), () => task());
+    const lockedTask = () => this.withSettingsLock(task);
+    const run = previous.then(lockedTask, lockedTask);
     const tail = run.then(() => undefined, () => undefined);
     settingsMutationQueues.set(key, tail);
     void tail.then(() => {
@@ -1243,6 +1546,7 @@ export class Store {
           next.passwordHash = current.passwordHash;
           next.passwordSalt = current.passwordSalt;
         }
+        next.auth = { requirePasswordOnPc: current.auth.requirePasswordOnPc };
         next.remoteAccess.mode = current.remoteAccess.mode;
         // Preserve the host that the active door uses for ingress trust.
         switch (current.remoteAccess.mode) {

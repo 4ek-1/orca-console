@@ -8,6 +8,7 @@ import {
   SWARM_MIN,
   SWARM_QUOTA_GUARD_DEFAULT,
   SettingsCorruptError,
+  type AuthSettings,
   type AutoPickConfig,
   type BlockedRule,
   type Choice,
@@ -221,6 +222,13 @@ export function defaultRemoteAccess(raw: unknown): RemoteAccessSettings {
   };
 }
 
+export function defaultAuth(raw?: unknown): AuthSettings {
+  const source = isObject(raw) ? raw : {};
+  return {
+    requirePasswordOnPc: bool(source.requirePasswordOnPc, true),
+  };
+}
+
 export function defaultSettings(): Settings {
   return {
     schemaVersion: 2,
@@ -228,6 +236,7 @@ export function defaultSettings(): Settings {
     sundayThresholdsPath: DEFAULT_SUNDAY_THRESHOLDS_PATH,
     sundayLatestReadingPath: DEFAULT_SUNDAY_LATEST_READING_PATH,
     coordinatorProvider: 'claude',
+    auth: defaultAuth(),
     server: { port: 3000, bindHost: DEFAULT_BIND_HOST },
     remoteAccess: defaultRemoteAccess(null),
     desktop: { autoStart: true, minimizeToTray: true, autoCheckUpdates: true },
@@ -269,6 +278,7 @@ export function migrateSettings(raw: unknown): Settings {
     sundayThresholdsPath: str(source.sundayThresholdsPath, base.sundayThresholdsPath) || base.sundayThresholdsPath,
     sundayLatestReadingPath: str(source.sundayLatestReadingPath, base.sundayLatestReadingPath) || base.sundayLatestReadingPath,
     coordinatorProvider: str(source.coordinatorProvider, base.coordinatorProvider) || base.coordinatorProvider,
+    auth: defaultAuth(source.auth),
     server: {
       port: intInRange(server.port, base.server.port, 1, 65535),
       bindHost: DEFAULT_BIND_HOST,

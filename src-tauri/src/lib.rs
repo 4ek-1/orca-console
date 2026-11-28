@@ -33,6 +33,8 @@ pub struct AppState {
     pub start_minimized: bool,
     /// กันการปิดซ้ำตอนกำลังออกจากโปรแกรม
     pub exiting: AtomicBool,
+    /// กันการกดรีเซ็ตรหัสผ่านซ้อนกันหลายครั้งพร้อมกัน
+    pub resetting_password: AtomicBool,
 }
 
 fn show_dialog(app: &AppHandle, title: &str, message: &str, kind: MessageDialogKind) {
@@ -189,14 +191,25 @@ fn webview_capability_only_grants_the_ui_wrappers_at_the_backend_origin() {
     }
     for name in [
         "desktop_install_update",
+        "desktop_reset_password",
+        "reset_password",
+        "password_reset",
+        "prompt_password_reset",
         "plugin:updater|install",
         "plugin:opener|open_path",
         "plugin:clipboard-manager|write_text",
+        "plugin:dialog|confirm",
     ] {
         assert!(authority
             .resolve_access(name, "main", "main", &backend)
             .is_none());
     }
+    assert!(
+        REMOTE_PERMISSIONS
+            .iter()
+            .all(|permission| !permission.contains("reset") && !permission.contains("password")),
+        "REMOTE_PERMISSIONS must never include any password reset permission"
+    );
 }
 
 /// สร้างหน้าต่าง WebView2 หลัง Healthcheck ผ่านแล้วเท่านั้น
@@ -484,6 +497,215 @@ pub fn prompt_update_check(app: AppHandle) {
     });
 }
 
+/// รีเซ็ตรหัสผ่านผ่าน Native System Tray + Native OS Dialog เท่านั้น (ไม่มี Tauri IPC command)
+pub fn prompt_password_reset(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.resetting_password.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        struct ResetGuard(AppHandle);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                self.0
+                    .state::<AppState>()
+                    .resetting_password
+                    .store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetGuard(app.clone());
+
+        let confirmed = app
+            .dialog()
+            .message(
+                "ต้องการรีเซ็ตรหัสผ่านของ Orca Console หรือไม่?\n\n\
+                 • ระบบจะลบรหัสผ่านเดิมและคืนค่าบังคับใช้รหัสผ่านบนคอมหลัก\n\
+                 • เซสชันที่ล็อกอินด้วยรหัสผ่านทั้งหมดจะถูกออกจากระบบทันที\n\
+                 • อุปกรณ์มือถือที่จับคู่ไว้แล้วจะยังใช้งานต่อได้ตามเดิม (เพิกถอนแยกได้ในหน้าตั้งค่า)",
+            )
+            .title("Orca Console • รีเซ็ตรหัสผ่าน")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show();
+
+        if !confirmed {
+            return;
+        }
+
+        let node = match server_manager::find_node() {
+            Ok(node) => node,
+            Err(_) => {
+                show_dialog(
+                    &app,
+                    "Orca Console • รีเซ็ตรหัสผ่าน",
+                    server_manager::NODE_MISSING_MESSAGE,
+                    MessageDialogKind::Error,
+                );
+                return;
+            }
+        };
+
+        let resource_dir = app.path().resource_dir().ok();
+        let Some(entry) = server_manager::resolve_server_entry(resource_dir.as_deref()) else {
+            show_dialog(
+                &app,
+                "Orca Console • รีเซ็ตรหัสผ่าน",
+                "ไม่พบไฟล์เซิร์ฟเวอร์ภายในของ Orca Console กรุณาติดตั้งโปรแกรมใหม่",
+                MessageDialogKind::Error,
+            );
+            return;
+        };
+
+        let data_dir = server_manager::resolve_data_dir();
+        if let Err(error) = std::fs::create_dir_all(&data_dir) {
+            eprintln!("cannot create data dir before reset: {error}");
+        }
+
+        // 1. หยุด Node child เดิมเพื่อกันสถานะค้างในหน่วยความจำแข่งกับการรีเซ็ต
+        {
+            let state = app.state::<AppState>();
+            let mut guard = state
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            server_manager::stop_child(&mut guard);
+        }
+
+        // 2. รันตัวช่วยรีเซ็ตออฟไลน์ (ไม่ผ่าน HTTP และไม่แตะ devices.json)
+        let reset_result = server_manager::run_reset_password_cli(&node, &entry, &data_dir);
+
+        // 3. เริ่ม Node Backend ใหม่เสมอเพื่อให้หน้าต่างยังทำงานต่อได้
+        let snapshot = server_manager::read_remote_access_snapshot(&data_dir);
+        let port = snapshot.port;
+        let restart_ok = match server_manager::spawn_server(&node, &entry, port, &data_dir) {
+            Ok(child) => {
+                {
+                    let state = app.state::<AppState>();
+                    state.port.store(port, Ordering::SeqCst);
+                    let mut guard = state
+                        .child
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Some(child);
+                }
+                let wait_result = {
+                    let state = app.state::<AppState>();
+                    server_manager::wait_for_backend(
+                        &state.child,
+                        port,
+                        server_manager::HEALTH_TIMEOUT,
+                    )
+                };
+                if wait_result == server_manager::HealthWait::Ready {
+                    grant_loopback_remote_capability(&app, port);
+                    tray::refresh(&app);
+                    true
+                } else {
+                    let state = app.state::<AppState>();
+                    let mut guard = state
+                        .child
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    server_manager::stop_child(&mut guard);
+                    false
+                }
+            }
+            Err(error) => {
+                eprintln!("cannot restart node backend after reset: {error}");
+                false
+            }
+        };
+
+        if !restart_ok {
+            show_dialog(
+                &app,
+                "Orca Console • เริ่มเซิร์ฟเวอร์ไม่สำเร็จ",
+                server_manager::SERVER_START_FAILED_MESSAGE,
+                MessageDialogKind::Error,
+            );
+            return;
+        }
+
+        match reset_result {
+            Ok(outcome) if outcome.exit_code == 0 => {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let url_text = format!("http://127.0.0.1:{port}/");
+                    if let Some(window) = handle.get_webview_window("main") {
+                        if let Ok(url) = url_text.parse() {
+                            let _ = window.navigate(url);
+                        }
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    } else {
+                        open_main_window(handle.clone(), port);
+                    }
+                });
+                show_dialog(
+                    &app,
+                    "Orca Console • รีเซ็ตรหัสผ่านสำเร็จ",
+                    "รีเซ็ตรหัสผ่านสำเร็จแล้ว กรุณาตั้งรหัสผ่านใหม่ในหน้าต่าง Orca Console\n\
+                     (เซสชันรหัสผ่านเดิมทั้งหมดถูกออกจากระบบแล้ว และอุปกรณ์มือถือที่จับคู่ไว้ยังคงใช้งานได้ตามเดิม)",
+                    MessageDialogKind::Info,
+                );
+            }
+            Ok(outcome) if outcome.exit_code == 3 => {
+                show_dialog(
+                    &app,
+                    "Orca Console • ไฟล์ตั้งค่าเสียหาย",
+                    "ไฟล์ settings.json เสียหายหรืออ่านไม่ได้ จึงไม่สามารถรีเซ็ตรหัสผ่านได้ กรุณากู้คืนจากโฟลเดอร์ backups บนเครื่องคอมหลัก",
+                    MessageDialogKind::Error,
+                );
+            }
+            Ok(outcome) if outcome.exit_code == 4 => {
+                let message = match outcome.retry_after_sec {
+                    Some(sec) => format!(
+                        "รีเซ็ตรหัสผ่านถี่เกินกำหนด กรุณารอ {sec} วินาที แล้วลองใหม่อีกครั้ง"
+                    ),
+                    None => outcome.message.unwrap_or_else(|| {
+                        "รีเซ็ตรหัสผ่านถี่เกินกำหนด กรุณารอสักครู่แล้วลองใหม่อีกครั้ง".to_string()
+                    }),
+                };
+                show_dialog(
+                    &app,
+                    "Orca Console • รีเซ็ตรหัสผ่าน",
+                    &message,
+                    MessageDialogKind::Warning,
+                );
+            }
+            Ok(outcome) if outcome.exit_code == 5 => {
+                show_dialog(
+                    &app,
+                    "Orca Console • รีเซ็ตรหัสผ่าน",
+                    "เครื่องนี้ยังไม่ได้ตั้งรหัสผ่าน กรุณาเปิดหน้าต่าง Orca Console เพื่อตั้งรหัสผ่านครั้งแรก",
+                    MessageDialogKind::Info,
+                );
+            }
+            Ok(outcome) => {
+                let message = outcome.message.unwrap_or_else(|| {
+                    "รีเซ็ตรหัสผ่านไม่สำเร็จ กรุณาตรวจสอบไฟล์การตั้งค่าแล้วลองใหม่อีกครั้ง".to_string()
+                });
+                show_dialog(
+                    &app,
+                    "Orca Console • รีเซ็ตรหัสผ่านไม่สำเร็จ",
+                    &message,
+                    MessageDialogKind::Error,
+                );
+            }
+            Err(message) => {
+                show_dialog(
+                    &app,
+                    "Orca Console • รีเซ็ตรหัสผ่านไม่สำเร็จ",
+                    &message,
+                    MessageDialogKind::Error,
+                );
+            }
+        }
+    });
+}
+
 /// ปิด Backend ให้สะอาด (เรียกครั้งเดียว)
 pub fn shutdown_backend(app: &AppHandle) {
     let state = app.state::<AppState>();
@@ -524,6 +746,7 @@ pub fn run() {
             port: AtomicU16::new(server_manager::DEFAULT_PORT),
             start_minimized,
             exiting: AtomicBool::new(false),
+            resetting_password: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             desktop_autostart_get,

@@ -21,6 +21,7 @@ pub const MENU_STATUS: &str = "status";
 pub const MENU_COPY_LINK: &str = "copy-link";
 pub const MENU_CHECK_UPDATE: &str = "check-update";
 pub const MENU_AUTOSTART: &str = "autostart";
+pub const MENU_RESET_PASSWORD: &str = "reset-password";
 pub const MENU_QUIT: &str = "quit";
 
 /// ที่จับเมนูที่ต้องอัปเดตข้อความระหว่างทำงาน
@@ -100,6 +101,13 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
+    let reset_password_item = MenuItem::with_id(
+        app,
+        MENU_RESET_PASSWORD,
+        "รีเซ็ตรหัสผ่าน…",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "ออกจากโปรแกรม", true, None::<&str>)?;
 
     let menu = Menu::with_items(
@@ -111,6 +119,8 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
             &update_item,
             &PredefinedMenuItem::separator(app)?,
             &autostart_item,
+            &PredefinedMenuItem::separator(app)?,
+            &reset_password_item,
             &PredefinedMenuItem::separator(app)?,
             &quit_item,
         ],
@@ -179,6 +189,7 @@ pub fn handle_menu_event(app: &AppHandle, event: &MenuEvent) {
         MENU_COPY_LINK => copy_active_link(app),
         MENU_CHECK_UPDATE => crate::prompt_update_check(app.clone()),
         MENU_AUTOSTART => toggle_autostart(app),
+        MENU_RESET_PASSWORD => crate::prompt_password_reset(app.clone()),
         MENU_QUIT => {
             crate::shutdown_backend(app);
             app.exit(0);
@@ -243,5 +254,10 @@ mod tests {
     fn copy_link_disabled_without_url() {
         assert_eq!(copy_link_label(true), "คัดลอกลิงก์สำหรับมือถือ");
         assert!(copy_link_label(false).contains("เปิดโหมดระยะไกลก่อน"));
+    }
+
+    #[test]
+    fn exposes_reset_password_tray_menu_id() {
+        assert_eq!(MENU_RESET_PASSWORD, "reset-password");
     }
 }
