@@ -1530,7 +1530,7 @@ test('H1-14 resetPassword removes password, restores requirePasswordOnPc=true, c
     assert.equal(doubleFail.rollback?.passwordRestored, false);
   }
 
-  // (จ) resetPassword serialized with createVerifiedSession: stale login creds cannot mint session after reset
+  // (จ) resetPassword serialized with createVerifiedSession: no session minted from old creds survives reset
   const race = await newStore();
   const creds = await race.store.setupPasswordAtomic('race-password-1');
   const [resetRes, sessionRes] = await Promise.all([
@@ -1538,7 +1538,10 @@ test('H1-14 resetPassword removes password, restores requirePasswordOnPc=true, c
     race.store.createVerifiedSession(creds, false, 'web', 'stale', 400_001),
   ]);
   assert.equal(resetRes.ok, true);
-  assert.equal(sessionRes, null, 'createVerifiedSession with old credentials must fail after reset');
+  if (sessionRes !== null) {
+    assert.equal(await race.store.verifySession(sessionRes.token), false, 'any session minted before reset must be revoked by reset');
+  }
+  assert.equal(await race.store.createVerifiedSession(creds, false, 'web', 'after-reset', 400_002), null);
   assert.equal(fs.existsSync(path.join(dir, 'settings.lock')), false, 'settings.lock cleaned up');
 });
 
@@ -1815,4 +1818,71 @@ test('Blocker 3: settings.lock recovers from a killed owner while respecting a l
   if (holder.exitCode === null) {
     await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
   }
+});
+
+test('Blocker 2: cross-process reset enforces offline ownership (exit 6), invalidates persisted pairing codes, revokes old sessions, preserves devices, and serializes with changePassword', async () => {
+  // (1) Persisted pending-pairing.json stores only SHA-256 hash and is invalidated across Store instances on reset
+  const { dir, store: storeA } = await newStore();
+  await storeA.setupPasswordAtomic('cross-proc-pass-1');
+  const oldSession = await storeA.createSession(true, 'web', 'old-browser');
+  const pair1 = storeA.createPairingCode(1_000);
+  const redeemed = storeA.redeemPairingCodeAtomic(pair1.code, 'มือถือเดิม', 'Android', 1_000);
+  assert.equal(redeemed.ok, true);
+  const pairedDeviceToken = redeemed.ok ? redeemed.token : '';
+
+  const pending = storeA.createPairingCode(2_000);
+  const pendingFile = path.join(dir, 'pending-pairing.json');
+  const pendingRaw = await readFile(pendingFile, 'utf8');
+  assert.equal(pendingRaw.includes(pending.code), false, 'pending-pairing.json must store only hash, never raw code');
+  assert.equal(pendingRaw.includes(normalizePairingCode(pending.code)), false);
+
+  // (2) While backend holds server.lock, reset CLI refuses to run with exit code 6 (BACKEND_RUNNING)
+  const releaseServer = await storeA.acquireServerOwnership();
+  assert.ok(releaseServer, 'server ownership acquired');
+  const cliPath = path.resolve('dist/reset-password-cli.js');
+  const runCli = async (args: string[]) => {
+    try {
+      const out = await execFileAsync(process.execPath, [cliPath, ...args], {
+        env: { ...process.env, DATA_DIR: dir, ORCA_CONSOLE_DATA_DIR: dir },
+      });
+      return { code: 0, stdout: out.stdout, stderr: out.stderr };
+    } catch (error: any) {
+      return { code: typeof error.code === 'number' ? error.code : 1, stdout: String(error.stdout || ''), stderr: String(error.stderr || '') };
+    }
+  };
+  let whileRunning;
+  try {
+    whileRunning = await runCli(['--yes-physical-confirm', '--json']);
+  } finally {
+    await releaseServer();
+  }
+  assert.equal(whileRunning.code, 6, 'CLI must refuse with exit 6 while backend is running');
+  assert.equal(JSON.parse(whileRunning.stdout).code, 'BACKEND_RUNNING');
+  assert.ok((await storeA.getSettings()).passwordHash, 'password untouched while backend running');
+  assert.equal(await storeA.verifySession(oldSession.token), true, 'old session untouched while refused');
+
+  // (3) After backend stops, CLI acquires offline ownership, exits 0, clears sessions & pending pairing, keeps paired devices
+  const afterStop = await runCli(['--yes-physical-confirm', '--json']);
+  assert.equal(afterStop.code, 0, `expected exit 0 after server stop, got ${afterStop.code}: ${afterStop.stdout} ${afterStop.stderr}`);
+  assert.equal(JSON.parse(afterStop.stdout).pairedDevicesUntouched, true);
+  assert.equal(fs.existsSync(pendingFile), false, 'pending-pairing.json must be removed by reset');
+  assert.equal(storeA.redeemPairingCodeAtomic(pending.code, 'late-phone', 'Android', 2_500).ok, false, 'old pairing code must be invalid across processes after reset');
+  assert.equal(await storeA.verifySession(oldSession.token), false, 'old password session revoked after reset');
+  assert.notEqual(storeA.verifyDeviceToken(pairedDeviceToken), null, 'paired device preserved after reset per owner D5');
+
+  // (4) Concurrent resetPassword vs changePassword are serialized cleanly via settings.lock
+  const race = await newStore();
+  await race.store.setupPasswordAtomic('race-initial-pass-1');
+  const [resetRes, changeRes] = await Promise.all([
+    race.store.resetPassword({ trigger: 'tray-dialog', nowMs: 1_700_300_000_000 }),
+    race.store.changePassword('race-initial-pass-1', 'race-changed-pass-2', { revokeDevices: false }),
+  ]);
+  assert.equal(resetRes.ok, true);
+  if (!changeRes.ok) {
+    assert.equal(changeRes.code, 'PASSWORD_NOT_SET');
+  }
+  assert.equal((await race.store.getSettings()).passwordHash, undefined, 'reset leaves no active password regardless of queue order');
+  const afterChange = await race.store.changePassword('race-initial-pass-1', 'race-changed-pass-3', { revokeDevices: false });
+  assert.equal(afterChange.ok, false);
+  assert.equal(afterChange.ok ? '' : afterChange.code, 'PASSWORD_NOT_SET');
 });

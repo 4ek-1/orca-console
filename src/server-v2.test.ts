@@ -1,4 +1,5 @@
 import { afterEach, test, type TestContext } from 'node:test';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import vm from 'node:vm';
+
+const execFileAsync = promisify(execFile);
 import { Store } from './store';
 import {
   createServerV2,
@@ -2054,4 +2058,61 @@ test('H4-6/H4-7 settings panel renders PC-only password policy toggle, S4 banner
     const content = fs.readFileSync(path.resolve(rel), 'utf8');
     assert.equal(content.includes('randomUUID'), false, `${rel} must not use crypto.randomUUID()`);
   }
+});
+
+test('Blocker 2 E2E: CLI refuses while startServerV2 is live (exit 6), succeeds after shutdown, and invalidates old session & pending pairing while keeping paired device', async () => {
+  const store = await tempStore();
+  await setRemoteMode(store, 'tailscale-funnel');
+  const started = await startServerV2(store, {
+    port: 0,
+    publicDir: path.resolve('public'),
+    cliRunner: createFakeRunner(),
+    delay: async () => undefined,
+  });
+  const base = `http://127.0.0.1:${started.port}`;
+
+  const desktopCookie = await setupPassword(base);
+  const pairedPhoneToken = await pairPhone(base, desktopCookie, 'มือถือที่ต้องอยู่ต่อ');
+  const pendingRes = await post(base, '/api/pairing/create', {}, { cookie: desktopCookie });
+  assert.equal(pendingRes.status, 200);
+  const { code: pendingCode } = await pendingRes.json();
+
+  const cliPath = path.resolve('dist/reset-password-cli.js');
+  const runCli = async () => {
+    try {
+      const out = await execFileAsync(process.execPath, [cliPath, '--yes-physical-confirm', '--json'], {
+        env: { ...process.env, DATA_DIR: store.root, ORCA_CONSOLE_DATA_DIR: store.root },
+      });
+      return { code: 0, stdout: out.stdout };
+    } catch (error: any) {
+      return { code: typeof error.code === 'number' ? error.code : 1, stdout: String(error.stdout || '') };
+    }
+  };
+
+  // While live server holds server.lock -> CLI refuses with exit 6
+  const blocked = await runCli();
+  assert.equal(blocked.code, 6);
+  assert.equal(JSON.parse(blocked.stdout).code, 'BACKEND_RUNNING');
+
+  // Stop server -> server.lock released -> CLI reset succeeds with exit 0
+  await new Promise<void>((resolve) => started.server.close(() => resolve()));
+  const reset = await runCli();
+  assert.equal(reset.code, 0);
+
+  // Restart server -> old password session is 401, old pending pairing is 401, paired phone is still 200
+  const restarted = await startServerV2(store, {
+    port: 0,
+    publicDir: path.resolve('public'),
+    cliRunner: createFakeRunner(),
+    delay: async () => undefined,
+  });
+  servers.push(restarted.server);
+  const base2 = `http://127.0.0.1:${restarted.port}`;
+
+  assert.equal((await fetch(`${base2}/api/state`, { headers: { cookie: desktopCookie } })).status, 401);
+  assert.equal((await post(base2, '/api/pairing/redeem', { code: pendingCode, deviceName: 'late' }, proxyHeaders)).status, 401);
+  assert.equal(
+    (await fetch(`${base2}/api/state`, { headers: { ...proxyHeaders, authorization: `Bearer ${pairedPhoneToken}` } })).status,
+    200,
+  );
 });

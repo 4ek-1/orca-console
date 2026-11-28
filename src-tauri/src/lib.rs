@@ -684,6 +684,14 @@ pub fn prompt_password_reset(app: AppHandle) {
                     MessageDialogKind::Info,
                 );
             }
+            Ok(outcome) if outcome.exit_code == 6 => {
+                show_dialog(
+                    &app,
+                    "Orca Console • เซิร์ฟเวอร์ยังทำงานอยู่",
+                    "พบเซิร์ฟเวอร์ Orca Console อื่นกำลังใช้งานโฟลเดอร์ข้อมูลนี้อยู่ กรุณาปิดเซิร์ฟเวอร์นั้นก่อนแล้วลองใหม่อีกครั้ง",
+                    MessageDialogKind::Warning,
+                );
+            }
             Ok(outcome) => {
                 let message = outcome.message.unwrap_or_else(|| {
                     "รีเซ็ตรหัสผ่านไม่สำเร็จ กรุณาตรวจสอบไฟล์การตั้งค่าแล้วลองใหม่อีกครั้ง".to_string()

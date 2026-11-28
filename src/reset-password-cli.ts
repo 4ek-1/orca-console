@@ -32,6 +32,8 @@ function exitCodeForError(result: Extract<ResetPasswordResult, { ok: false }>): 
       return 4;
     case 'PASSWORD_NOT_SET':
       return 5;
+    case 'BACKEND_RUNNING':
+      return 6;
     default:
       return 1;
   }
@@ -42,6 +44,20 @@ async function main(): Promise<void> {
   const physicalConfirm = args.has('--yes-physical-confirm');
   const jsonMode = args.has('--json');
 
+  if (args.has('--help') || args.has('-h')) {
+    process.stdout.write(
+      'Orca Console — รีเซ็ตรหัสผ่านแบบออฟไลน์บนเครื่องคอมหลัก\n\n' +
+      'วิธีใช้: npm run reset-password [-- --json]\n' +
+      'เงื่อนไข:\n' +
+      '• ต้องหยุดเซิร์ฟเวอร์ Orca Console ก่อนรัน (ปิด npm start หรือออกจากโปรแกรมที่ System Tray)\n' +
+      '• ใช้โฟลเดอร์ข้อมูลตามลำดับ DATA_DIR > ORCA_CONSOLE_DATA_DIR > ./data (ตรงกับ npm start)\n' +
+      '• ล้างเซสชันรหัสผ่าน (sessions.json) และรหัสจับคู่ค้างทั้งหมด คืนค่าบังคับรหัสบนคอมเป็นเปิด และคงอุปกรณ์มือถือที่จับคู่ไว้\n' +
+      '• รหัสสถานะ: 0=สำเร็จ, 1=ข้อผิดพลาดระบบ/audit, 2=ยกเลิก/ไม่มี TTY, 3=settings เสีย, 4=ติด cooldown/rate limit, 5=ยังไม่ตั้งรหัส, 6=เซิร์ฟเวอร์ยังทำงานอยู่\n',
+    );
+    process.exitCode = 0;
+    return;
+  }
+
   if (!physicalConfirm) {
     if (!process.stdin.isTTY) {
       const message = 'ต้องยืนยันการรีเซ็ตรหัสผ่านจากหน้าเครื่องคอมหลักแบบ interactive terminal (ไม่พบ TTY)';
@@ -50,9 +66,9 @@ async function main(): Promise<void> {
       return;
     }
     process.stdout.write(
-      '\nคำเตือน: กำลังจะรีเซ็ตรหัสผ่านของ Orca Console บนเครื่องนี้\n' +
+      '\nคำเตือน: กำลังจะรีเซ็ตรหัสผ่านของ Orca Console บนเครื่องนี้ (ต้องหยุดเซิร์ฟเวอร์ก่อน)\n' +
       '• ระบบจะลบรหัสผ่านเดิมและคืนค่าบังคับใช้รหัสผ่านบนคอมหลัก\n' +
-      '• เซสชันที่ล็อกอินด้วยรหัสผ่านทั้งหมดจะถูกออกจากระบบทันที\n' +
+      '• เซสชันที่ล็อกอินด้วยรหัสผ่านและรหัสจับคู่ค้างทั้งหมดจะถูกยกเลิกทันที\n' +
       '• อุปกรณ์มือถือที่จับคู่ไว้แล้วจะไม่ถูกเพิกถอน (จัดการแยกได้ในหน้าตั้งค่า)\n\n',
     );
     const answer = (await askConfirmation('พิมพ์ RESET เพื่อยืนยัน (หรือกด Enter เพื่อยกเลิก): ')).trim();
@@ -65,6 +81,15 @@ async function main(): Promise<void> {
   }
 
   const store = new Store(defaultDataDir());
+  const releaseOffline = await store.acquireOfflineResetOwnership().catch(() => null);
+  if (!releaseOffline) {
+    const message =
+      'เซิร์ฟเวอร์ Orca Console กำลังทำงานอยู่ กรุณาหยุดเซิร์ฟเวอร์ (ปิด npm start หรือออกจากโปรแกรมที่ System Tray) ก่อนรัน npm run reset-password';
+    printResult(jsonMode, { ok: false, code: 'BACKEND_RUNNING', message }, message, true);
+    process.exitCode = 6;
+    return;
+  }
+
   let result: ResetPasswordResult;
   try {
     result = await store.resetPassword({
@@ -85,6 +110,8 @@ async function main(): Promise<void> {
     printResult(jsonMode, { ok: false, code: 'SETTINGS_WRITE_FAILED', message }, message, true);
     process.exitCode = 1;
     return;
+  } finally {
+    await releaseOffline();
   }
 
   if (result.ok) {

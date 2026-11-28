@@ -559,17 +559,29 @@ export async function startServerV2(
   store: Store,
   options: ServerV2Options & { port?: number; host?: string } = {},
 ): Promise<{ server: Server; port: number; host: string }> {
-  const settings = await store.getSettings();
-  const port = options.port ?? settings.server.port ?? 3000;
-  const host = DEFAULT_BIND_HOST;
-  const server = createServerV2(store, options);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => resolve());
-  });
-  const address = server.address();
-  const actualPort = address && typeof address !== 'string' ? address.port : port;
-  return { server, port: actualPort, host };
+  const releaseOwnership = await store.acquireServerOwnership();
+  if (!releaseOwnership) {
+    throw new Error('มีเซิร์ฟเวอร์ Orca Console หรือคำสั่งรีเซ็ตกำลังใช้งานโฟลเดอร์ข้อมูลนี้อยู่แล้ว');
+  }
+  try {
+    const settings = await store.getSettings();
+    const port = options.port ?? settings.server.port ?? 3000;
+    const host = DEFAULT_BIND_HOST;
+    const server = createServerV2(store, options);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => resolve());
+    });
+    server.once('close', () => {
+      void releaseOwnership();
+    });
+    const address = server.address();
+    const actualPort = address && typeof address !== 'string' ? address.port : port;
+    return { server, port: actualPort, host };
+  } catch (error) {
+    await releaseOwnership();
+    throw error;
+  }
 }
 
 /** Exposed for tests that need to assert the public route list. */

@@ -63,6 +63,8 @@ const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const CROCKFORD_CONFUSABLE: Record<string, string> = { O: '0', I: '1', L: '1' };
 const SECURITY_AUDIT_FILE = 'security-audit.jsonl';
 const SETTINGS_LOCK_FILE = 'settings.lock';
+const SERVER_LOCK_FILE = 'server.lock';
+const PENDING_PAIRING_FILE = 'pending-pairing.json';
 const UNREADABLE_LOCK_STALE_MS = 5_000;
 
 function isProcessAlive(pid: number): boolean {
@@ -272,7 +274,6 @@ async function canonicalRootKey(root: string): Promise<string> {
 export class Store {
   readonly root: string;
   private settingsCorrupt = false;
-  private pendingPairing: { codeHash: Buffer; expiresAt: number } | null = null;
   /**
    * สถานะธุรกรรม changePassword ที่กำลังเพิกถอนอุปกรณ์แบบ bulk อยู่ (null = ไม่มี)
    * ใช้บันทึก id ที่ถูกเพิกถอนรายเครื่องแทรกระหว่างทาง เพื่อไม่ให้ rollback คืนชีพอุปกรณ์นั้น
@@ -298,84 +299,85 @@ export class Store {
     await fsp.rename(temp, file);
   }
 
-  /** สร้างโฟลเดอร์ข้อมูล + migrate v1→v2 โดยสำรองของเดิมลง backups/pre-v2-* ก่อนเขียนทับ */
+  /** สร้างโฟลเดอร์ข้อมูล + migrate v1→v2 โดยสำรองของเดิมลง backups/pre-v2-* ก่อนเขียนทับ (ใต้ settings.lock) */
   async init(): Promise<void> {
     await fsp.mkdir(this.file('profiles'), { recursive: true });
-
-    const settingsFile = this.file('settings.json');
-    let rawSettings: unknown = null;
-    let settingsExists = false;
-    try {
-      rawSettings = JSON.parse(await fsp.readFile(settingsFile, 'utf8'));
-      settingsExists = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        settingsExists = false;
-      } else {
+    await this.serializeSettingsMutation(async () => {
+      const settingsFile = this.file('settings.json');
+      let rawSettings: unknown = null;
+      let settingsExists = false;
+      try {
+        rawSettings = JSON.parse(await fsp.readFile(settingsFile, 'utf8'));
+        settingsExists = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          settingsExists = false;
+        } else {
+          this.settingsCorrupt = true;
+          throw new SettingsCorruptError();
+        }
+      }
+      if (settingsExists && !isObject(rawSettings)) {
         this.settingsCorrupt = true;
         throw new SettingsCorruptError();
       }
-    }
-    if (settingsExists && !isObject(rawSettings)) {
-      this.settingsCorrupt = true;
-      throw new SettingsCorruptError();
-    }
-    if (settingsExists) {
-      try {
-        validateStoredCredentials(rawSettings);
-      } catch {
-        this.settingsCorrupt = true;
-        throw new SettingsCorruptError();
+      if (settingsExists) {
+        try {
+          validateStoredCredentials(rawSettings);
+        } catch {
+          this.settingsCorrupt = true;
+          throw new SettingsCorruptError();
+        }
       }
-    }
 
-    const profileNames = (await fsp.readdir(this.file('profiles')).catch(() => [] as string[]))
-      .filter((name) => name.toLowerCase().endsWith('.json'));
-    const profileEntries: Array<{ name: string; raw: unknown }> = [];
-    for (const name of profileNames) {
-      try {
-        profileEntries.push({ name, raw: JSON.parse(await fsp.readFile(this.file('profiles', name), 'utf8')) });
-      } catch {
-        // ไฟล์โปรไฟล์ที่เสียหายไม่บล็อกการเริ่มระบบ — เก็บไว้ให้ผู้ใช้ตรวจเอง
+      const profileNames = (await fsp.readdir(this.file('profiles')).catch(() => [] as string[]))
+        .filter((name) => name.toLowerCase().endsWith('.json'));
+      const profileEntries: Array<{ name: string; raw: unknown }> = [];
+      for (const name of profileNames) {
+        try {
+          profileEntries.push({ name, raw: JSON.parse(await fsp.readFile(this.file('profiles', name), 'utf8')) });
+        } catch {
+          // ไฟล์โปรไฟล์ที่เสียหายไม่บล็อกการเริ่มระบบ — เก็บไว้ให้ผู้ใช้ตรวจเอง
+        }
       }
-    }
 
-    const activeFile = this.file('active-profile.json');
-    let rawActive: unknown = null;
-    try {
-      rawActive = JSON.parse(await fsp.readFile(activeFile, 'utf8'));
-    } catch {
-      rawActive = null;
-    }
+      const activeFile = this.file('active-profile.json');
+      let rawActive: unknown = null;
+      try {
+        rawActive = JSON.parse(await fsp.readFile(activeFile, 'utf8'));
+      } catch {
+        rawActive = null;
+      }
 
-    const settingsNeedsMigration = settingsExists && !isV2Settings(rawSettings);
-    const profilesNeedMigration = profileEntries.filter((entry) => !isV2Profile(entry.raw));
-    const activeNeedsMigration = Boolean(rawActive) && !isV2ActiveProfile(rawActive);
+      const settingsNeedsMigration = settingsExists && !isV2Settings(rawSettings);
+      const profilesNeedMigration = profileEntries.filter((entry) => !isV2Profile(entry.raw));
+      const activeNeedsMigration = Boolean(rawActive) && !isV2ActiveProfile(rawActive);
 
-    if (settingsNeedsMigration || profilesNeedMigration.length || activeNeedsMigration) {
-      const backupDir = this.file('backups', `pre-v2-${timestampSlug(new Date())}`);
-      await fsp.mkdir(path.join(backupDir, 'profiles'), { recursive: true });
-      // สำรองทุกไฟล์ที่จะถูกเขียนทับ — ถ้าสำเนาล้มเหลวต้อง abort ก่อนแตะข้อมูลเดิม
+      if (settingsNeedsMigration || profilesNeedMigration.length || activeNeedsMigration) {
+        const backupDir = this.file('backups', `pre-v2-${timestampSlug(new Date())}`);
+        await fsp.mkdir(path.join(backupDir, 'profiles'), { recursive: true });
+        // สำรองทุกไฟล์ที่จะถูกเขียนทับ — ถ้าสำเนาล้มเหลวต้อง abort ก่อนแตะข้อมูลเดิม
+        if (settingsNeedsMigration) {
+          await fsp.copyFile(settingsFile, path.join(backupDir, 'settings.json'));
+        }
+        for (const entry of profilesNeedMigration) {
+          await fsp.copyFile(this.file('profiles', entry.name), path.join(backupDir, 'profiles', entry.name));
+        }
+        if (activeNeedsMigration) {
+          await fsp.copyFile(activeFile, path.join(backupDir, 'active-profile.json'));
+        }
+      }
+
       if (settingsNeedsMigration) {
-        await fsp.copyFile(settingsFile, path.join(backupDir, 'settings.json'));
+        await this.atomicWrite(settingsFile, JSON.stringify(migrateSettings(rawSettings), null, 2));
       }
       for (const entry of profilesNeedMigration) {
-        await fsp.copyFile(this.file('profiles', entry.name), path.join(backupDir, 'profiles', entry.name));
+        await this.atomicWrite(this.file('profiles', entry.name), JSON.stringify(migrateProfile(entry.raw), null, 2));
       }
       if (activeNeedsMigration) {
-        await fsp.copyFile(activeFile, path.join(backupDir, 'active-profile.json'));
+        await this.setActive(migrateProfile(rawActive));
       }
-    }
-
-    if (settingsNeedsMigration) {
-      await this.atomicWrite(settingsFile, JSON.stringify(migrateSettings(rawSettings), null, 2));
-    }
-    for (const entry of profilesNeedMigration) {
-      await this.atomicWrite(this.file('profiles', entry.name), JSON.stringify(migrateProfile(entry.raw), null, 2));
-    }
-    if (activeNeedsMigration) {
-      await this.setActive(migrateProfile(rawActive));
-    }
+    });
   }
 
   hasCorruptSettings(): boolean {
@@ -466,6 +468,73 @@ export class Store {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * จองสิทธิ์การใช้งานโฟลเดอร์ข้อมูลแบบ exclusive ผ่าน `<DATA_DIR>/server.lock`:
+   * - เซิร์ฟเวอร์ (`startServerV2`) ถือ lock นี้ตลอดเวลาที่ทำงานอยู่
+   * - คำสั่งรีเซ็ตออฟไลน์ (`reset-password-cli`) ต้องถือ lock นี้ก่อนรีเซ็ต และจะปฏิเสธหากเซิร์ฟเวอร์ยังทำงานอยู่
+   * - หากโปรเซสเจ้าของเดิมตาย (เช่น ถูก force-kill) จะกู้คืน stale lockfile ให้อัตโนมัติ
+   */
+  private async tryAcquireServerLock(owner: 'server' | 'reset-cli'): Promise<(() => Promise<void>) | null> {
+    await fsp.mkdir(this.root, { recursive: true });
+    const lockPath = this.file(SERVER_LOCK_FILE);
+    const lockBody = JSON.stringify({
+      pid: process.pid,
+      token: randomBytes(8).toString('hex'),
+      owner,
+      startedAt: Date.now(),
+    });
+    let handle: FileHandle | null = null;
+    for (let attempt = 0; attempt < 3 && !handle; attempt += 1) {
+      try {
+        handle = await fsp.open(lockPath, 'wx');
+        await handle.writeFile(lockBody, 'utf8');
+      } catch (error) {
+        if (handle) {
+          await handle.close().catch(() => undefined);
+          await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+          handle = null;
+        }
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const recovered = await this.tryRecoverStaleLock(lockPath);
+        if (!recovered) return null;
+      }
+    }
+    if (!handle) return null;
+
+    let released = false;
+    const syncCleanup = () => {
+      if (released) return;
+      released = true;
+      try {
+        if (fs.readFileSync(lockPath, 'utf8') === lockBody) {
+          fs.rmSync(lockPath, { force: true });
+        }
+      } catch {
+        // ข้ามหากไฟล์ถูกลบไปแล้ว
+      }
+    };
+    process.once('exit', syncCleanup);
+
+    return async () => {
+      if (released) return;
+      released = true;
+      process.removeListener('exit', syncCleanup);
+      await handle!.close().catch(() => undefined);
+      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
+      if (current === lockBody) {
+        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+      }
+    };
+  }
+
+  acquireServerOwnership(): Promise<(() => Promise<void>) | null> {
+    return this.tryAcquireServerLock('server');
+  }
+
+  acquireOfflineResetOwnership(): Promise<(() => Promise<void>) | null> {
+    return this.tryAcquireServerLock('reset-cli');
   }
 
   /** Cross-process lockfile `<DATA_DIR>/settings.lock` (wx + owner PID metadata + stale-lock recovery) */
@@ -1514,17 +1583,43 @@ export class Store {
     atomicWriteSync(this.file('devices.json'), JSON.stringify(file, null, 2));
   }
 
-  /** สร้างรหัสจับคู่ 120-bit ใช้ครั้งเดียว อายุ 10 นาที (เก็บเฉพาะ hash ในหน่วยความจำ) */
+  private readPendingPairing(): { codeHash: Buffer; expiresAt: number } | null {
+    let raw: unknown;
+    try {
+      raw = readJsonSync(this.file(PENDING_PAIRING_FILE));
+    } catch {
+      return null;
+    }
+    if (
+      !isObject(raw)
+      || typeof raw.codeHashHex !== 'string'
+      || !/^[a-f0-9]{64}$/i.test(raw.codeHashHex)
+      || typeof raw.expiresAt !== 'number'
+      || !Number.isFinite(raw.expiresAt)
+    ) {
+      return null;
+    }
+    return { codeHash: Buffer.from(raw.codeHashHex, 'hex'), expiresAt: raw.expiresAt };
+  }
+
+  /** สร้างรหัสจับคู่ 120-bit ใช้ครั้งเดียว อายุ 10 นาที (เก็บเฉพาะ SHA-256 hash ลง pending-pairing.json เพื่อใช้ร่วมข้ามโปรเซส) */
   createPairingCode(nowMs: number = Date.now()): PairingCreateResult {
     const bytes = randomBytes(15);
     const normalized = encodeCrockford(bytes);
     const expiresAt = nowMs + PAIRING_CODE_TTL_MS;
-    this.pendingPairing = { codeHash: sha256Buffer(normalized), expiresAt };
+    atomicWriteSync(
+      this.file(PENDING_PAIRING_FILE),
+      JSON.stringify({ schemaVersion: 1, codeHashHex: sha256Hex(normalized), expiresAt }, null, 2),
+    );
     return { code: formatPairingCode(normalized), expiresAt: new Date(expiresAt).toISOString() };
   }
 
   cancelPendingPairing(): void {
-    this.pendingPairing = null;
+    try {
+      fs.rmSync(this.file(PENDING_PAIRING_FILE), { force: true });
+    } catch {
+      // ลบไม่ได้ก็ไม่มีรหัสค้างให้แลก
+    }
   }
 
   /** แลกรหัสแบบ synchronous/atomic: ผ่านได้ครั้งเดียว และลบรหัสก่อนออก token */
@@ -1536,10 +1631,10 @@ export class Store {
   ): PairingRedeemResult {
     const invalid: PairingRedeemResult = { ok: false, reason: 'invalid_or_expired' };
     if (typeof code !== 'string' || code.length > PAIRING_CODE_MAX_INPUT_LEN) return invalid;
-    const pending = this.pendingPairing;
+    const pending = this.readPendingPairing();
     if (!pending) return invalid;
     if (nowMs >= pending.expiresAt) {
-      this.pendingPairing = null;
+      this.cancelPendingPairing();
       return invalid;
     }
     const normalized = normalizePairingCode(code);
@@ -1547,8 +1642,8 @@ export class Store {
     const actual = sha256Buffer(normalized);
     if (actual.length !== pending.codeHash.length || !timingSafeEqual(actual, pending.codeHash)) return invalid;
 
-    // Critical section: ทำเครื่องหมายใช้แล้วแบบ synchronous ก่อนออก token กัน double-redeem
-    this.pendingPairing = null;
+    // Critical section: ลบไฟล์ hash รหัสจับคู่แบบ synchronous ก่อนออก token กัน double-redeem
+    this.cancelPendingPairing();
 
     const token = randomBytes(32).toString('base64url');
     const nowIso = new Date(nowMs).toISOString();

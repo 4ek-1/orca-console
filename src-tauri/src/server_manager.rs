@@ -1393,7 +1393,7 @@ mod tests {
         fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
 
         // จำลอง child process ที่กำลังถือ settings.lock แล้วถูก Tray เรียก stop_child ทันที
-        let mut child = node_command(&node.program)
+        let child = node_command(&node.program)
             .args(["-e", "setInterval(()=>{}, 1000)"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
