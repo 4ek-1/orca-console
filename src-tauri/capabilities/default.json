@@ -9,6 +9,13 @@
     "updater:default",
     "dialog:default",
     "opener:default",
-    "clipboard-manager:allow-write-text"
+    "clipboard-manager:allow-write-text",
+    "allow-desktop-version",
+    "allow-desktop-autostart-get",
+    "allow-desktop-autostart-set",
+    "allow-desktop-check-update",
+    "allow-desktop-install-update",
+    "allow-desktop-prompt-update-check",
+    "allow-desktop-open-data-dir"
   ]
 }

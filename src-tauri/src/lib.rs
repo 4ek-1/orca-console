@@ -103,6 +103,14 @@ const REMOTE_PERMISSIONS: &[&str] = &[
     "dialog:default",
     "opener:default",
     "clipboard-manager:allow-write-text",
+    // คำสั่งของแอปเอง (สร้าง permission อัตโนมัติจาก build.rs)
+    "allow-desktop-version",
+    "allow-desktop-autostart-get",
+    "allow-desktop-autostart-set",
+    "allow-desktop-check-update",
+    "allow-desktop-install-update",
+    "allow-desktop-prompt-update-check",
+    "allow-desktop-open-data-dir",
 ];
 
 /// ให้สิทธิ์ IPC เฉพาะพอร์ตที่ Backend ใช้จริง (ไม่ hardcode 3000)

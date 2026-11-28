@@ -2,7 +2,18 @@ use std::path::PathBuf;
 
 fn main() {
     ensure_placeholder_server_entry();
-    tauri_build::build()
+    let attributes = tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "desktop_version",
+            "desktop_autostart_get",
+            "desktop_autostart_set",
+            "desktop_check_update",
+            "desktop_install_update",
+            "desktop_prompt_update_check",
+            "desktop_open_data_dir",
+        ]),
+    );
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }
 
 /// `bundle.resources` ของ Tauri ต้องพบไฟล์จริงตั้งแต่ตอน compile จึงทำให้ `cargo check`
