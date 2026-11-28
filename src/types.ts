@@ -36,6 +36,8 @@ export type ResetPasswordErrorCode =
   | 'PASSWORD_NOT_SET'
   | 'RESET_RATE_LIMITED'
   | 'RESET_LOCK_TIMEOUT'
+  | 'AUDIT_UNAVAILABLE'
+  | 'AUDIT_WRITE_FAILED'
   | 'SETTINGS_INVALID_PATH'
   | 'SETTINGS_WRITE_FAILED'
   | 'SESSIONS_REVOKE_FAILED'
@@ -47,14 +49,14 @@ export type ResetPasswordResult =
       revokedSessionCount: number;
       pairedDevicesUntouched: true;
       previousRequirePasswordOnPc: boolean;
-      auditWritten: boolean;
+      auditWritten: true;
     }
   | {
       ok: false;
       code: ResetPasswordErrorCode;
       message: string;
       retryAfterSec?: number;
-      causeCode?: 'SESSIONS_REVOKE_FAILED';
+      causeCode?: 'SESSIONS_REVOKE_FAILED' | 'AUDIT_WRITE_FAILED';
       rollback?: ChangePasswordRollbackStatus;
       auditWritten?: boolean;
     };

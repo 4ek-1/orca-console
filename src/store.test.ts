@@ -1642,3 +1642,113 @@ test('Blocker 5: reset CLI and web entrypoint use the same DATA_DIR > ORCA_CONSO
   assert.equal((await webStore.getSettings()).passwordHash, undefined, 'DATA_DIR credentials must be cleared');
   assert.equal(fs.existsSync(path.join(otherDir, 'settings.json')), false, 'ORCA_CONSOLE_DATA_DIR must remain untouched');
 });
+
+test('Blocker 4: reset audit fails safe on read/write I/O errors and rotation preserves in-window successes under 500-line cap', async () => {
+  // (1) Audit read failure (EACCES) refuses reset without touching settings or sessions
+  const readFail = await newStore();
+  await readFail.store.setupPasswordAtomic('audit-read-pass-1');
+  const sessionReadFail = await readFail.store.createSession(false, 'web', 'pc');
+  const origReadFile = (fsp as any).readFile;
+  (fsp as any).readFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('security-audit.jsonl')) {
+      const err: NodeJS.ErrnoException = new Error('denied');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origReadFile(file, ...args);
+  };
+  let readErrRes;
+  try {
+    readErrRes = await readFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
+  } finally {
+    (fsp as any).readFile = origReadFile;
+  }
+  assert.equal(readErrRes.ok, false);
+  assert.equal(readErrRes.ok ? '' : readErrRes.code, 'AUDIT_UNAVAILABLE');
+  assert.ok((await readFail.store.getSettings()).passwordHash, 'settings must remain untouched on audit read error');
+  assert.equal(await readFail.store.verifySession(sessionReadFail.token), true);
+
+  // (2) Corrupt audit line fails safe as AUDIT_UNAVAILABLE (cannot bypass cooldown via corrupted file)
+  await writeFile(path.join(readFail.dir, 'security-audit.jsonl'), '{corrupt-line\n', 'utf8');
+  const corruptAuditRes = await readFail.store.resetPassword({ trigger: 'local-cli', nowMs: 1_700_000_000_000 });
+  assert.equal(corruptAuditRes.ok, false);
+  assert.equal(corruptAuditRes.ok ? '' : corruptAuditRes.code, 'AUDIT_UNAVAILABLE');
+
+  // (3) Audit write failure rolls back settings + sessions and returns AUDIT_WRITE_FAILED (never ok: true)
+  const writeFail = await newStore();
+  await writeFail.store.setupPasswordAtomic('audit-write-pass-1', { requirePasswordOnPc: false });
+  const sessionWriteFail = await writeFail.store.createSession(false, 'web', 'pc');
+  const origWriteFile = (fsp as any).writeFile;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('security-audit.jsonl')) {
+      const err: NodeJS.ErrnoException = new Error('disk full');
+      err.code = 'ENOSPC';
+      throw err;
+    }
+    return origWriteFile(file, ...args);
+  };
+  let writeErrRes;
+  try {
+    writeErrRes = await writeFail.store.resetPassword({ trigger: 'tray-dialog', nowMs: 1_700_000_000_000 });
+  } finally {
+    (fsp as any).writeFile = origWriteFile;
+  }
+  assert.equal(writeErrRes.ok, false);
+  if (!writeErrRes.ok) {
+    assert.equal(writeErrRes.code, 'AUDIT_WRITE_FAILED');
+    assert.equal(writeErrRes.auditWritten, false);
+    assert.equal(writeErrRes.rollback?.passwordRestored, true);
+  }
+  const restored = await writeFail.store.getSettings();
+  assert.equal(restored.auth.requirePasswordOnPc, false);
+  assert.equal(await verifyPasswordAsync('audit-write-pass-1', restored.passwordHash || '', restored.passwordSalt || ''), true);
+  assert.equal(await writeFail.store.verifySession(sessionWriteFail.token), true);
+
+  // (4) Rotation preserves in-window succeeded resets even after 500+ policy/rate-limited events
+  const rot = await newStore();
+  const t0 = 1_700_100_000_000;
+  for (let i = 0; i < 3; i += 1) {
+    await rot.store.setupPasswordAtomic(`rot-pass-${i}-1234`);
+    const res = await rot.store.resetPassword({ trigger: 'local-cli', nowMs: t0 + i * (RESET_COOLDOWN_MS + 1_000) });
+    assert.equal(res.ok, true);
+  }
+  await rot.store.setupPasswordAtomic('rot-pass-final-1');
+  // Flood 520 non-reset entries within the same 15-minute window
+  const floodTime = t0 + 3 * (RESET_COOLDOWN_MS + 1_000);
+  const existingLines = (await readFile(path.join(rot.dir, 'security-audit.jsonl'), 'utf8')).trim().split('\n');
+  const floodLines = Array.from({ length: 520 }, (_, i) =>
+    JSON.stringify({
+      ts: new Date(floodTime + i).toISOString(),
+      event: 'pc_password_policy_changed',
+      trigger: 'pc-http-policy',
+      outcome: 'succeeded',
+    }));
+  await writeFile(path.join(rot.dir, 'security-audit.jsonl'), [...existingLines, ...floodLines].join('\n') + '\n', 'utf8');
+
+  // Trigger a rotation via policy change right after flood
+  const policyRes = await rot.store.setRequirePasswordOnPc(false, {
+    currentPassword: 'rot-pass-final-1',
+    nowMs: floodTime + 1_000,
+  });
+  assert.equal(policyRes.ok, true);
+  const rotatedLines = (await readFile(path.join(rot.dir, 'security-audit.jsonl'), 'utf8')).trim().split('\n');
+  assert.equal(rotatedLines.length, SECURITY_AUDIT_MAX_ENTRIES, 'must enforce 500-line cap');
+  assert.equal(rotatedLines.join('\n').includes('rot-pass-'), false, 'metadata-only rule preserved');
+
+  // 4th reset within the 15-minute window MUST still be rate-limited!
+  const blocked = await rot.store.resetPassword({ trigger: 'local-cli', nowMs: floodTime + 2_000 });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.ok ? '' : blocked.code, 'RESET_RATE_LIMITED');
+
+  // (5) CLI exit code 1 when audit fails (corrupt security-audit.jsonl -> AUDIT_UNAVAILABLE -> exit 1)
+  const cliPath = path.resolve('dist/reset-password-cli.js');
+  let exit1Code = 0;
+  try {
+    await execFileAsync(process.execPath, [cliPath, '--yes-physical-confirm', '--json'], {
+      env: { ...process.env, DATA_DIR: readFail.dir, ORCA_CONSOLE_DATA_DIR: readFail.dir },
+    });
+  } catch (error: any) {
+    exit1Code = typeof error.code === 'number' ? error.code : -1;
+  }
+  assert.equal(exit1Code, 1, 'AUDIT_UNAVAILABLE in CLI must return exit code 1');
+});

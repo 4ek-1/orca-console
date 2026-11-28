@@ -513,7 +513,7 @@ export class Store {
     return { passwordHash: hash, passwordSalt: salt };
   }
 
-  async readSecurityAudit(): Promise<SecurityAuditEntry[]> {
+  async readSecurityAudit(options: { strict?: boolean } = {}): Promise<SecurityAuditEntry[]> {
     const raw = await fsp.readFile(this.file(SECURITY_AUDIT_FILE), 'utf8').catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return '';
       throw error;
@@ -523,27 +523,59 @@ export class Store {
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(trimmed);
-        if (isObject(parsed) && typeof parsed.ts === 'string' && typeof parsed.event === 'string') {
-          entries.push(parsed as SecurityAuditEntry);
-        }
-      } catch {
-        // ข้ามบรรทัดที่เสียหายเพื่อให้รายการอื่นยังอ่านได้
+        parsed = JSON.parse(trimmed);
+      } catch (error) {
+        if (options.strict) throw error;
+        continue;
+      }
+      if (isObject(parsed) && typeof parsed.ts === 'string' && typeof parsed.event === 'string') {
+        entries.push(parsed as SecurityAuditEntry);
+      } else if (options.strict) {
+        throw new Error('บันทึกความปลอดภัยมีรูปแบบไม่ถูกต้อง');
       }
     }
     return entries;
   }
 
-  private async appendSecurityAudit(entry: SecurityAuditEntry): Promise<boolean> {
+  /**
+   * ตัดขนาด audit ไม่เกิน SECURITY_AUDIT_MAX_ENTRIES (500) บรรทัด โดยรักษา
+   * รายการ `password_reset` ที่ `succeeded` และยังอยู่ในหน้าต่าง RESET_WINDOW_MS (15 นาที)
+   * ไว้เสมอ ไม่ให้ถูกเหตุการณ์อื่นเบียดหลุดหน้าต่างบังคับใช้ cooldown/rate-limit
+   */
+  private rotateSecurityAudit(entries: SecurityAuditEntry[], nowMs: number): SecurityAuditEntry[] {
+    if (entries.length <= SECURITY_AUDIT_MAX_ENTRIES) return entries;
+    const isProtectedSuccess = (entry: SecurityAuditEntry): boolean => {
+      if (entry.event !== 'password_reset' || entry.outcome !== 'succeeded') return false;
+      const ts = Date.parse(entry.ts);
+      return Number.isFinite(ts) && ts <= nowMs && nowMs - ts < RESET_WINDOW_MS;
+    };
+    const keep = new Set<number>();
+    for (let i = entries.length - 1; i >= 0 && keep.size < SECURITY_AUDIT_MAX_ENTRIES; i -= 1) {
+      if (isProtectedSuccess(entries[i])) keep.add(i);
+    }
+    for (let i = entries.length - 1; i >= 0 && keep.size < SECURITY_AUDIT_MAX_ENTRIES; i -= 1) {
+      keep.add(i);
+    }
+    return entries.filter((_, index) => keep.has(index));
+  }
+
+  private async persistSecurityAudit(
+    existing: SecurityAuditEntry[],
+    entry: SecurityAuditEntry,
+    nowMs: number,
+  ): Promise<void> {
+    const bounded = this.rotateSecurityAudit([...existing, entry], nowMs);
+    const body = bounded.map((item) => JSON.stringify(item)).join('\n') + '\n';
+    await this.atomicWrite(this.file(SECURITY_AUDIT_FILE), body);
+  }
+
+  private async appendSecurityAudit(entry: SecurityAuditEntry, nowMs: number = Date.now()): Promise<boolean> {
     try {
-      const existing = await this.readSecurityAudit().catch(() => [] as SecurityAuditEntry[]);
-      existing.push(entry);
-      const bounded = existing.length > SECURITY_AUDIT_MAX_ENTRIES
-        ? existing.slice(existing.length - SECURITY_AUDIT_MAX_ENTRIES)
-        : existing;
-      const body = bounded.map((item) => JSON.stringify(item)).join('\n') + '\n';
-      await this.atomicWrite(this.file(SECURITY_AUDIT_FILE), body);
+      // ห้าม fallback เป็น [] เมื่ออ่านไฟล์ไม่ได้ เพื่อไม่ให้เขียนทับประวัติ cooldown เดิม
+      const existing = await this.readSecurityAudit({ strict: false });
+      await this.persistSecurityAudit(existing, entry, nowMs);
       return true;
     } catch {
       return false;
@@ -602,7 +634,7 @@ export class Store {
         outcome: 'succeeded',
         previousRequirePasswordOnPc: current.auth.requirePasswordOnPc,
         newRequirePasswordOnPc: requirePasswordOnPc,
-      });
+      }, nowMs);
       return { ok: true, settings: next, changed: true };
     });
   }
@@ -636,7 +668,19 @@ export class Store {
     // --- Preflight (ห้ามเขียน settings.json หรือ sessions.json) ---
     const settings = await this.getSettings();
 
-    const auditEntries = await this.readSecurityAudit().catch(() => [] as SecurityAuditEntry[]);
+    // Fail-safe: ถ้าอ่านหรือตรวจสอบ security-audit.jsonl ไม่ได้ ห้ามรีเซ็ต (ไม่ยอมข้าม cooldown/limit)
+    let auditEntries: SecurityAuditEntry[];
+    try {
+      auditEntries = await this.readSecurityAudit({ strict: true });
+    } catch {
+      return {
+        ok: false,
+        code: 'AUDIT_UNAVAILABLE',
+        message: 'ไม่สามารถอ่านบันทึกความปลอดภัย (security-audit.jsonl) ได้ จึงปฏิเสธการรีเซ็ตรหัสผ่านเพื่อความปลอดภัย',
+        auditWritten: false,
+      };
+    }
+
     const succeededTimestamps = auditEntries
       .filter((entry) => entry.event === 'password_reset' && entry.outcome === 'succeeded')
       .map((entry) => Date.parse(entry.ts))
@@ -656,13 +700,19 @@ export class Store {
       }
     }
     if (retryAfterSec > 0) {
-      const auditWritten = await this.appendSecurityAudit({
-        ts: nowIso,
-        event: 'password_reset',
-        trigger: options.trigger,
-        outcome: 'rate_limited',
-        code: 'RESET_RATE_LIMITED',
-      });
+      let auditWritten = false;
+      try {
+        await this.persistSecurityAudit(auditEntries, {
+          ts: nowIso,
+          event: 'password_reset',
+          trigger: options.trigger,
+          outcome: 'rate_limited',
+          code: 'RESET_RATE_LIMITED',
+        }, nowMs);
+        auditWritten = true;
+      } catch {
+        auditWritten = false;
+      }
       return {
         ok: false,
         code: 'RESET_RATE_LIMITED',
@@ -701,6 +751,7 @@ export class Store {
       passwordSalt: settings.passwordSalt,
       requirePasswordOnPc: settings.auth.requirePasswordOnPc,
     };
+    const previousSessions = await this.readSessions();
     try {
       await this.writeSettingsAndSync(nextSettings);
     } catch {
@@ -710,7 +761,7 @@ export class Store {
         trigger: options.trigger,
         outcome: 'failed',
         code: 'SETTINGS_WRITE_FAILED',
-      });
+      }, nowMs);
       return {
         ok: false,
         code: 'SETTINGS_WRITE_FAILED',
@@ -738,7 +789,7 @@ export class Store {
         trigger: options.trigger,
         outcome: 'failed',
         code,
-      });
+      }, nowMs);
       if (!passwordRestored) {
         return {
           ok: false,
@@ -759,24 +810,57 @@ export class Store {
       };
     }
 
-    // --- Commit 3: Cleanup + Audit ---
+    // --- Commit 3: บันทึก cooldown/audit แบบ durable ใต้ reset lock — ถ้าเขียนไม่ได้ต้อง rollback และปฏิเสธ ---
+    try {
+      await this.persistSecurityAudit(auditEntries, {
+        ts: nowIso,
+        event: 'password_reset',
+        trigger: options.trigger,
+        outcome: 'succeeded',
+        revokedSessions: revokedSessionCount,
+        pairedDevicesUntouched: true,
+        previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
+        newRequirePasswordOnPc: true,
+      }, nowMs);
+    } catch {
+      const passwordRestored = await this.restoreStoredCredentials(previousState);
+      if (revokedSessionCount > 0) {
+        await this.serializeSessionMutation(() => this.writeSessions(previousSessions)).catch(() => undefined);
+      }
+      const rollback: ChangePasswordRollbackStatus = {
+        passwordRestored,
+        devicesRestored: 'not_needed',
+        preservedConcurrentRevocations: 0,
+        ...(passwordRestored ? {} : { details: ['กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ'] }),
+      };
+      if (!passwordRestored) {
+        return {
+          ok: false,
+          code: 'ROLLBACK_FAILED',
+          causeCode: 'AUDIT_WRITE_FAILED',
+          message: 'บันทึกประวัติการรีเซ็ตรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json',
+          rollback,
+          auditWritten: false,
+        };
+      }
+      return {
+        ok: false,
+        code: 'AUDIT_WRITE_FAILED',
+        causeCode: 'AUDIT_WRITE_FAILED',
+        message: 'ไม่สามารถบันทึกประวัติความปลอดภัย (security-audit.jsonl) ได้ จึงย้อนการรีเซ็ตรหัสผ่านกลับเพื่อความปลอดภัย',
+        rollback,
+        auditWritten: false,
+      };
+    }
+
+    // --- Cleanup ---
     this.cancelPendingPairing();
-    const auditWritten = await this.appendSecurityAudit({
-      ts: nowIso,
-      event: 'password_reset',
-      trigger: options.trigger,
-      outcome: 'succeeded',
-      revokedSessions: revokedSessionCount,
-      pairedDevicesUntouched: true,
-      previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
-      newRequirePasswordOnPc: true,
-    });
     return {
       ok: true,
       revokedSessionCount,
       pairedDevicesUntouched: true,
       previousRequirePasswordOnPc: previousState.requirePasswordOnPc,
-      auditWritten,
+      auditWritten: true,
     };
   }
 
