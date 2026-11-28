@@ -1,24 +1,109 @@
 # Orca Console
 
-## เปิดใช้งาน
+Orca Console คือหน้าจัดการทีมเอเจนต์ (profiles, แผนก, ค่าย/โมเดล, โควตา และ Auto-pick) ที่รันบนคอมของผู้ใช้เอง
+มีทั้งหน้าเว็บและโปรแกรม Windows (Tauri) พร้อมระบบจับคู่มือถือและช่องทางเข้าถึงระยะไกล 4 โหมด
+โดยข้อมูลทั้งหมดเก็บไว้ในเครื่อง ไม่มีเซิร์ฟเวอร์ภายนอก
 
-ติดตั้ง Node.js แล้วรันคำสั่งเดียวจากโฟลเดอร์โปรเจกต์:
+## สิ่งที่ต้องมี
+
+- **Node.js >= 22 LTS** ดาวน์โหลดจาก <https://nodejs.org/>
+- Windows 10/11 สำหรับโปรแกรมเดสก์ท็อป (ต้องมี Rust + Tauri CLI เฉพาะตอนพัฒนา/สร้างตัวติดตั้ง)
+- ไม่ต้องติดตั้งอะไรเพิ่มสำหรับหน้าเว็บ
+
+## รันหน้าเว็บ (Web)
 
 ```sh
+npm install
 npm start
 ```
 
-เปิด `http://localhost:3000` บนคอม และเปิด `http://<IP-ของคอม>:3000` จากมือถือที่อยู่ Wi-Fi วงเดียวกัน แอป bind ที่ `0.0.0.0` และให้ตั้งรหัสผ่านครั้งแรกเมื่อเปิดใช้
-การเชื่อมต่อใช้ HTTP ใน LAN เท่านั้น ไม่มี HTTPS
+เปิด <http://127.0.0.1:3000> บนคอมเครื่องเดียวกัน เซิร์ฟเวอร์ฟังเฉพาะ `127.0.0.1` เสมอ
+(ไม่ bind `0.0.0.0` และไม่เปิดพอร์ตออก LAN โดยตรง) การเข้าถึงจากมือถือให้ใช้ช่องทางระยะไกลด้านล่าง
 
-## ไฟล์ข้อมูล
+รันเทสต์ทั้งหมด (app, store, adapters, server-v2):
 
-ข้อมูลทั้งหมดอยู่ใน `data/` ซึ่งไม่ถูกติดตามด้วย Git:
+```sh
+npm test
+# หรือ
+npm run test:all
+```
 
-- `settings.json` เก็บ path ของ `departments.json`, ค่ายผู้ประสาน และ hash รหัสผ่านพร้อม salt
-- `profiles/<ชื่อที่ปรับให้ปลอดภัย>-<id 8 ตัวแรก>.json` เก็บโปรไฟล์แต่ละชุด
-- `active-profile.json` เก็บสำเนาโปรไฟล์ที่ใช้งานพร้อม `name` และ `savedAt` ให้โปรแกรมอื่นอ่านได้โดยตรง
+## รันโปรแกรม Windows (Tauri)
 
-ค่าเริ่มต้นของไฟล์ตัวเลือกคือ `%USERPROFILE%\.orca\bots\sunday\data\departments.json` แอปอ่านไฟล์นี้อย่างเดียว เปลี่ยน path ได้ในหน้าการตั้งค่า
+```sh
+npm install
+npm run tauri:dev     # โหมดพัฒนา
+npm run tauri:build   # build หน้าเว็บ/เซิร์ฟเวอร์ก่อน แล้วสร้างตัวติดตั้ง
+```
 
-รันเทสต์ด้วย `npm test` เทสต์ใช้โฟลเดอร์ชั่วคราว ไม่แตะข้อมูลจริง
+โปรแกรมจะตรวจ `node.exe` เวอร์ชัน >= 22 ก่อนเริ่มทำงาน และแจ้งเป็น Dialog ภาษาไทยพร้อมลิงก์
+<https://nodejs.org/> หากไม่พบหรือเวอร์ชันเก่าเกินไป (ไม่ปิดเงียบ)
+
+ข้อมูลของโปรแกรม Windows อยู่ที่ `%USERPROFILE%\.orca\console-data\` และจะไม่ถูกลบเมื่ออัปเดต
+ส่วนโฟลเดอร์ `data/` ใช้เมื่อรันจากซอร์สในโหมด Web
+
+## ช่องทางเข้าถึงระยะไกล 4 โหมด
+
+เลือกได้จากหน้า **การตั้งค่า** บนคอมหลักเท่านั้น (มือถือดูสถานะได้แต่เปลี่ยนโหมดไม่ได้):
+
+1. **Tailscale Funnel (ค่าเริ่มต้นที่แนะนำ)** — เปิดลิงก์ HTTPS สาธารณะผ่าน Tailscale โดยไม่ต้องติดตั้ง VPN บนมือถือ
+2. **Tailscale Serve (ส่วนตัว)** — เปิดเฉพาะใน tailnet ของเจ้าของ ต้องล็อกอิน Tailscale ก่อนเข้าถึง
+3. **Cloudflare Tunnel (Named Tunnel + Access)** — ใช้โดเมนส่วนตัวของเจ้าของพร้อม Cloudflare Access
+   (ไม่รองรับ Quick Tunnel / `trycloudflare.com`)
+4. **ปิด (เฉพาะคอมหลัก)** — ไม่เปิดประตูระยะไกลใด ๆ
+
+แอปจะปิดประตูเดิมและยืนยันว่าปิดจริงก่อนเปิดประตูใหม่เสมอ หากตรวจสถานะประตูไม่ได้จะไม่รายงานว่าปิดแล้ว
+และไม่เปิดประตูใหม่
+
+## จับคู่มือถือ (Phone Pairing)
+
+1. บนคอมหลัก เปิด **การตั้งค่า → จับคู่มือถือ** แล้วสแกน QR หรือคัดลอกรหัสจับคู่
+2. รหัสมีอายุ 10 นาที ใช้ได้ครั้งเดียว และเก็บเฉพาะ hash บนเครื่อง
+3. มือถือที่จับคู่จะได้ per-device pass (เก็บเฉพาะ SHA-256 hash ใน `devices.json`) และคงสถานะจนกว่าจะเพิกถอน
+4. เพิกถอนรายเครื่องหรือทั้งหมดได้จากหน้าการตั้งค่า และมีผลทันที
+5. ใช้รหัสผ่านสำรองพร้อมตัวเลือก "จำ 30 วัน" ได้เช่นกัน
+
+เมื่อเปลี่ยนรหัสผ่านพร้อมตัวเลือก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย" การเปลี่ยนแปลงจะเป็นแบบ
+all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจะกู้รหัสผ่านเดิมและรายการอุปกรณ์ที่ยังไม่ถูกเพิกถอนคืน
+
+## ความปลอดภัยและข้อมูล
+
+- เซิร์ฟเวอร์ฟังเฉพาะ `127.0.0.1`; endpoint ทั้งหมดต้องล็อกอิน ยกเว้นหน้าล็อกอิน,
+  `GET /api/auth-state`, `POST /api/login` และ `POST /api/pairing/redeem`
+- `/api/setup`, การสร้างรหัสจับคู่ และการสลับโหมดระยะไกล ใช้ได้เฉพาะ direct loopback บนคอมหลัก
+- มี rate limiting, progressive delay และ temporary lockout ทั้งบนล็อกอินและแลกรหัสจับคู่
+- Cookie เป็น `HttpOnly; SameSite=Strict` และเป็น `Secure` เมื่อเข้าผ่าน HTTPS
+- อ่านไฟล์ภายนอกได้เฉพาะ path ที่อนุญาต (ปฏิเสธ UNC, device path และ symlink escape)
+
+ข้อมูลผู้ใช้:
+
+- Web จากซอร์ส: `data/` (ไม่ถูกติดตามด้วย Git)
+- โปรแกรม Windows: `%USERPROFILE%\.orca\console-data\`
+- ไฟล์สำคัญ: `settings.json`, `profiles/`, `active-profile.json`, `sessions.json`, `devices.json`
+
+`exportBackup()` ไม่รวม `sessions.json` และ `devices.json` เด็ดขาด
+
+## Owner: signing a release
+
+ทำใน PowerShell ที่ repo root และเก็บ private key **นอก repo** เสมอ:
+
+1. `$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw "$env:USERPROFILE\.orca\secrets\orca-console\tauri-updater.key"`
+2. `$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '<passphrase>'`
+3. `npm run build`
+4. `cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'`
+5. ไฟล์ผลลัพธ์อยู่ใน `src-tauri/target/release/bundle/nsis/`: ตัวติดตั้ง `.exe`, `.nsis.zip` และ `.nsis.zip.sig`
+6. สร้าง `latest.json` ในรูปแบบ
+   `{ "version": "<version>", "notes": "<notes>", "pub_date": "<ISO-8601>", "platforms": { "windows-x86_64": { "signature": "<contents of .sig>", "url": "https://github.com/<owner>/<repo>/releases/download/v<version>/<artifact>.nsis.zip" } } }`
+7. `gh release create v<version> <setup>.exe <artifact>.nsis.zip <artifact>.nsis.zip.sig latest.json`
+   (แอปตรวจ `releases/latest/download/latest.json`)
+8. ทดสอบ H5-5: อัปเดตจากรุ่นที่เซ็นแล้วไปรุ่นที่เซ็นแล้วต้องไม่ลบ `console-data`
+   และไฟล์ที่ถูกดัดแปลงหรือลายเซ็นผิดต้องถูกปฏิเสธ
+
+`createUpdaterArtifacts` ยังเป็น `false` โดยค่าเริ่มต้น (เปิดเฉพาะตอนสร้าง release)
+
+> **ตรวจก่อนปล่อยทุกครั้ง:** เจ้าของต้องตรวจว่า public key id ของ updater ใน `src-tauri/tauri.conf.json`
+> ตรงกับไฟล์ `.pub` ของ keypair ที่ใช้เซ็นจริง
+
+## License
+
+MIT — ดู [LICENSE](./LICENSE)

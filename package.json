@@ -2,10 +2,17 @@
   "name": "orca-console",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "npm run build && node dist/server.js",
-    "test": "npm run build && node --test dist/app.test.js"
+    "test": "npm run test:all",
+    "test:all": "npm run build && node --test dist/app.test.js dist/store.test.js dist/adapters/adapters.test.js dist/server-v2.test.js",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "npm run build && tauri build"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
