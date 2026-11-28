@@ -43,14 +43,6 @@ async function newStore(): Promise<{ dir: string; store: Store }> {
   return { dir, store };
 }
 
-/** ปล่อย event loop หลายรอบ (I/O poll + check) เพื่อให้ async fs ที่ pending รันจนครบก่อนตรวจ race */
-async function settleEventLoop(): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
 const IDS = [
   '11111111-1111-4111-8111-111111111111',
   '22222222-2222-4222-8222-222222222222',
@@ -861,42 +853,67 @@ test('importBackup ที่แข่งกับสลับโหมดต้�
     return originalGetSettings();
   };
 
-  // Gate การ commit (rename) ของ settings.json ทุกครั้ง และนับว่ามีการเขียนถึงขั้น commit
-  // กี่ครั้ง — competing write ที่ไม่มีคิวจะถึง commit ทันทีแม้ import ยังค้างอยู่
+  // Gate การ commit (rename) ของ settings.json ทุกครั้ง: import จะค้างที่ขั้นนี้
+  // และ competing write ที่ไม่มีคิวก็จะถึงขั้นนี้ทันทีแม้ import ยังค้าง
   let releaseRename!: () => void;
   const renameGate = new Promise<void>((resolve) => { releaseRename = resolve; });
   let renameReachedCount = 0;
-  let signalRename!: () => void;
-  const renameReached = new Promise<void>((resolve) => { signalRename = resolve; });
+  let signalFirstRename!: () => void;
+  let signalSecondRename!: () => void;
+  const importAtCommit = new Promise<void>((resolve) => { signalFirstRename = resolve; });
+  const competingCommitted = new Promise<void>((resolve) => { signalSecondRename = resolve; });
   const originalRename = fsp.rename;
   (fsp as any).rename = async (from: any, to: any) => {
     if (typeof to === 'string' && to.endsWith('settings.json')) {
       renameReachedCount += 1;
-      signalRename();
+      if (renameReachedCount === 1) signalFirstRename();
+      else signalSecondRename();
       await renameGate;
     }
     return originalRename(from, to);
   };
 
+  // จุดซิงก์ deterministic: canonicalRootKey เป็นขั้น async สุดท้ายก่อน competing write
+  // จะลงคิว (และ fsp.realpath ถูกเรียกเฉพาะจาก canonicalRootKey ในโค้ดนี้) — รอสัญญาณนี้
+  // แทนการนับ setImmediate/setTimeout ที่ไม่การันตีว่า fs เสร็จจริง
+  let signalQueued!: () => void;
+  const competingQueued = new Promise<void>((resolve) => { signalQueued = resolve; });
+  let watchForCompeting = false;
+  const originalRealpath = fsp.realpath;
+  (fsp as any).realpath = async (p: any, opts?: any) => {
+    const result = await originalRealpath(p, opts);
+    if (watchForCompeting) {
+      watchForCompeting = false;
+      // fs (realpath) เสร็จแล้ว ณ จุดนี้ — setImmediate รอให้หาง synchronous ของ
+      // serializeSettingsMutation (ลงคิวหลัง `await canonicalRootKey`) ทำงานครบ
+      // ไม่ใช่การเดาเวลารอ fs
+      setImmediate(signalQueued);
+    }
+    return result;
+  };
+
+  let importPromise!: Promise<number>;
+  let switchPromise!: Promise<Settings>;
   try {
-    const importPromise = store.importBackup(backup);
-    await renameReached; // import อ่านโหมด (funnel) แล้ว ถึงขั้น commit settings.json (ค้าง)
+    importPromise = store.importBackup(backup);
+    await importAtCommit; // import อ่านโหมด (funnel) แล้ว ถึงขั้น commit settings.json (ค้าง)
 
     // สลับโหมดระหว่างที่ import ยังค้าง — ต้องถูกคิวต่อท้าย ไม่แทรกอ่าน/เขียนกลางทาง
-    const switchPromise = store.saveSettings({ remoteAccess: { ...baseRemote, mode: 'tailscale-serve' } });
+    watchForCompeting = true;
+    switchPromise = store.saveSettings({ remoteAccess: { ...baseRemote, mode: 'tailscale-serve' } });
 
-    // ปล่อยให้ competing write ผ่าน canonicalRootKey (mkdir + realpath) และเข้าแถวจริงก่อนตรวจ —
-    // ไม่เช่นนั้นการตรวจจะทำก่อนที่ competing write มีโอกาสรัน จึงไม่พิสูจน์การ serialize
-    await settleEventLoop();
+    // รอจน competing write ลงคิวแล้ว (โค้ดถูก) หรือถึงขั้น commit แล้ว (โค้ดพัง)
+    await Promise.race([competingQueued, competingCommitted]);
+
     assert.equal(renameReachedCount, 1, 'competing write ต้องไม่ถึง commit settings.json ขณะ import ยังค้าง');
     assert.equal(getSettingsCalls, 1, 'competing write ต้องไม่แทรกอ่าน settings กลางทาง import');
-
-    releaseRename();
-    await Promise.all([importPromise, switchPromise]);
   } finally {
+    releaseRename();
     store.getSettings = originalGetSettings;
     (fsp as any).rename = originalRename;
+    (fsp as any).realpath = originalRealpath;
   }
+  await Promise.all([importPromise, switchPromise]);
 
   const persisted = JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8'));
   assert.equal(persisted.remoteAccess.mode, 'tailscale-serve', 'โหมดสุดท้ายต้องเป็นโหมดที่สลับ ไม่ใช่โหมดเก่าที่ import เขียนทับ');
