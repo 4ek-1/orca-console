@@ -694,6 +694,46 @@
       /Tauri/i.test((global.navigator && global.navigator.userAgent) || ''));
   };
 
+  // Tauri v2 IPC for the shell commands. The injected desktop bootstrap exposes
+  // `__TAURI_INTERNALS__`; `__TAURI__.core` is kept as a fallback.
+  App.desktopInvoke = function (command, args) {
+    var internals = global.__TAURI_INTERNALS__;
+    if (internals && typeof internals.invoke === 'function') {
+      return internals.invoke(command, args || {});
+    }
+    if (global.__TAURI__ && global.__TAURI__.core && typeof global.__TAURI__.core.invoke === 'function') {
+      return global.__TAURI__.core.invoke(command, args || {});
+    }
+    return Promise.reject(new Error('desktop bridge unavailable'));
+  };
+
+  // Keep settings.desktop.autoStart and the real HKCU Run entry aligned: the
+  // shell owns the OS state, so the checkbox reflects what the registry says.
+  App.syncAutostart = async function () {
+    if (!App.isDesktop()) return false;
+    var enabled;
+    try {
+      enabled = await App.desktopInvoke('desktop_autostart_get', {});
+    } catch (error) {
+      return false;
+    }
+    if (typeof enabled !== 'boolean') return false;
+    var settings = App.desktopSettings();
+    if (settings.autoStart === enabled) return false;
+    try {
+      var response = await App.api('/api/settings', {
+        method: 'POST',
+        body: { desktop: Object.assign({}, settings, { autoStart: enabled }) }
+      });
+      if (response && response.settings) App.state.settings = mergeSettings(response.settings);
+      else if (App.state && App.state.settings) App.state.settings.desktop.autoStart = enabled;
+      App.renderView();
+    } catch (error) {
+      // เก็บค่าที่บันทึกไว้เดิมถ้าซิงก์ไม่ได้ — ไม่ทำให้หน้าจอพัง
+    }
+    return true;
+  };
+
   App.desktopVersion = function () {
     return global.__ORCA_APP_VERSION__ || (App.health && App.health.version) || 'ไม่ทราบเวอร์ชัน';
   };
@@ -858,6 +898,9 @@
     updateDirtyBar();
     refreshSupplementary();
     loadHealth();
+    if (App.isDesktop()) {
+      App.syncAutostart();
+    }
   };
 
   function refreshSupplementary() {
@@ -1276,6 +1319,17 @@
 
   App.saveDesktopSettings = async function (patch) {
     var desktop = Object.assign({}, App.desktopSettings(), patch);
+    if (App.isDesktop() && patch && typeof patch.autoStart === 'boolean') {
+      try {
+        var actual = await App.desktopInvoke('desktop_autostart_set', { enabled: patch.autoStart });
+        if (typeof actual === 'boolean') desktop.autoStart = actual;
+      } catch (error) {
+        var detail = error && error.message ? error.message : String(error || '');
+        App.toast('ปรับการเปิดอัตโนมัติพร้อม Windows ไม่สำเร็จ' + (detail ? ': ' + detail : ''), 'danger');
+        App.renderView();
+        return;
+      }
+    }
     try {
       var response = await App.api('/api/settings', { method: 'POST', body: { desktop: desktop } });
       if (response.settings) App.state.settings = mergeSettings(response.settings);
