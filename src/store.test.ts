@@ -2114,6 +2114,102 @@ test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner 
     releaseOwnerC();
     await ownerCPromise;
     assert.equal(fs.existsSync(raceGuardDir), false);
+
+    // (2b) Process exit before owner.json publication (aged legacy empty guardDir) recovers cleanly
+    //      without rejecting its own claim via mtime change, AND concurrent reaper still leaves a fresh owner intact
+    const emptyDir = await tempDir();
+    const emptyGuardDir = path.join(emptyDir, `${lockName}.guard`);
+    await fsp.mkdir(emptyGuardDir, { recursive: true });
+    const agedDate = new Date(Date.now() - 10_000);
+    await fsp.utimes(emptyGuardDir, agedDate, agedDate);
+
+    const recoverStore = new Store(emptyDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 1_000 });
+    const recoveredVal = await recoverStore.withLockGuardForTest(lockName, async () => {
+      const published = JSON.parse(await readFile(path.join(emptyGuardDir, 'owner.json'), 'utf8'));
+      assert.equal(published.pid, process.pid);
+      assert.equal(typeof published.instanceId, 'string');
+      return 'recovered-empty';
+    });
+    assert.equal(recoveredVal, 'recovered-empty');
+    assert.equal(fs.existsSync(emptyGuardDir), false, `aged empty ${lockName}.guard must be removed after recovery`);
+    const leftoversAfterEmpty = await fsp.readdir(emptyDir);
+    assert.deepEqual(
+      leftoversAfterEmpty.filter((name) => name.includes('.guard')),
+      [],
+      `no stray guard/claim/init files may remain after recovering empty ${lockName}.guard`,
+    );
+
+    // Also verify end-to-end Store lock API recovers from an aged empty guardDir for BOTH lock names
+    const e2eEmptyDir = await tempDir();
+    const e2eEmptyGuard = path.join(e2eEmptyDir, `${lockName}.guard`);
+    await fsp.mkdir(e2eEmptyGuard, { recursive: true });
+    await fsp.utimes(e2eEmptyGuard, agedDate, agedDate);
+    const e2eStore = new Store(e2eEmptyDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 1_000 });
+    if (lockName === 'server.lock') {
+      const rel = await e2eStore.acquireServerOwnership();
+      assert.ok(rel, 'acquireServerOwnership must recover aged empty server.lock.guard');
+      await rel!();
+      assert.equal(fs.existsSync(path.join(e2eEmptyDir, 'server.lock')), false);
+    } else {
+      await e2eStore.setupPasswordAtomic('empty-guard-pass-1');
+      assert.ok((await e2eStore.getSettings()).passwordHash, 'settings.lock must recover aged empty settings.lock.guard');
+    }
+
+    // Concurrent reaper race on aged empty guardDir: paused Reaper B must NOT remove Fresh Owner C's guard
+    const emptyRaceDir = await tempDir();
+    const emptyRaceGuard = path.join(emptyRaceDir, `${lockName}.guard`);
+    await fsp.mkdir(emptyRaceGuard, { recursive: true });
+    await fsp.utimes(emptyRaceGuard, agedDate, agedDate);
+
+    let emptyReaperBPausedResolve!: () => void;
+    const emptyReaperBPaused = new Promise<void>((resolve) => { emptyReaperBPausedResolve = resolve; });
+    let resumeEmptyReaperB!: () => void;
+    const emptyReaperBGate = new Promise<void>((resolve) => { resumeEmptyReaperB = resolve; });
+    let emptyHookCalls = 0;
+
+    const emptyReaperB = new Store(emptyRaceDir, {
+      lockGuardStrategy: 'directory',
+      lockGuardTimeoutMs: 250,
+      beforeFallbackGuardReapClaim: async () => {
+        emptyHookCalls += 1;
+        if (emptyHookCalls === 1) {
+          emptyReaperBPausedResolve();
+          await emptyReaperBGate;
+        }
+      },
+    });
+    const emptyOwnerC = new Store(emptyRaceDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 2_000 });
+
+    const emptyReaperBPromise = emptyReaperB.withLockGuardForTest(lockName, async () => 'stole-fresh-after-empty');
+    await emptyReaperBPaused;
+
+    let emptyOwnerCReady!: () => void;
+    const emptyOwnerCHolding = new Promise<void>((resolve) => { emptyOwnerCReady = resolve; });
+    let releaseEmptyOwnerC!: () => void;
+    const emptyOwnerCGate = new Promise<void>((resolve) => { releaseEmptyOwnerC = resolve; });
+    let emptyFreshOwner = '';
+    const emptyOwnerCPromise = emptyOwnerC.withLockGuardForTest(lockName, async () => {
+      emptyFreshOwner = await readFile(path.join(emptyRaceGuard, 'owner.json'), 'utf8');
+      emptyOwnerCReady();
+      await emptyOwnerCGate;
+      assert.equal(await readFile(path.join(emptyRaceGuard, 'owner.json'), 'utf8'), emptyFreshOwner);
+    });
+
+    await emptyOwnerCHolding;
+    resumeEmptyReaperB();
+    await assert.rejects(
+      emptyReaperBPromise,
+      (err: any) => err && err.name === 'SettingsLockTimeoutError',
+      `paused empty-guard reaper must not remove Fresh Owner C's ${lockName}.guard`,
+    );
+    releaseEmptyOwnerC();
+    await emptyOwnerCPromise;
+    const raceLeftovers = await fsp.readdir(emptyRaceDir);
+    assert.deepEqual(
+      raceLeftovers.filter((name) => name.includes('.guard')),
+      [],
+      `no stray external claim/init files may remain after empty-guard race on ${lockName}`,
+    );
   }
 
   // (3) Multi-process simultaneous stale-lock contention using the forced fallback directory guard
