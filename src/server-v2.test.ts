@@ -652,6 +652,19 @@ test('H3-7 sessions.json เขียนล้มเหลว: 500 SESSIONS_REVO
   assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${phoneToken}` } })).status, 200);
 });
 
+test('H3-7 settings.json เสียหายระหว่างใช้งาน: change-password ตอบ 503 (fail-closed)', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  await writeFile(path.join(store.root, 'settings.json'), '{ broken');
+  const response = await post(base, '/api/change-password', {
+    currentPassword: PASSWORD,
+    newPassword: 'replacement-123',
+    signOutAllDevices: true,
+  }, { cookie });
+  assert.equal(response.status, 503);
+});
+
 test('H3-7 sessions ล้มเหลว + กู้ devices ไม่ได้: 500 ROLLBACK_PARTIAL และรหัสเดิมยังใช้ได้', async () => {
   const store = await tempStore();
   const base = await start(store);
