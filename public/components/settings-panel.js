@@ -286,13 +286,20 @@
       '</section>';
   }
 
+  // Section headings are written as "N. title"; renumber them by visible order so the
+  // web build (no desktop-only "Windows" section) shows 1..N without a gap.
+  function numberSections(html) {
+    var n = 0;
+    return html.replace(/(<h2[^>]*>)\d+\. /g, function (match, open) { n += 1; return open + n + '. '; });
+  }
+
   function render(app) {
     var settings = app.state.settings || {};
     var status = app.remoteStatus();
     var providers = providerEntries(app);
     // Owner decision: the three data-source paths are editable on the PC only.
     var canEditPaths = app.canManage();
-    return '<section aria-labelledby="settingsTitle">' +
+    return numberSections('<section aria-labelledby="settingsTitle">' +
       '<div class="section-title"><h2 id="settingsTitle">การตั้งค่า</h2></div>' +
 
       '<div class="card settings-section">' +
@@ -317,7 +324,7 @@
       '<div class="card settings-section">' + devicesSection(app) + '</div>' +
       (app.isDesktop() ? '<div class="card settings-section">' + windowsSection(app) + '</div>' : '') +
       '<div class="card settings-section">' + securitySection(app) + '</div>' +
-      '</section>';
+      '</section>');
   }
 
   function openChangePassword(app) {
@@ -377,6 +384,8 @@
       '<p class="form-error hidden" data-pc-policy-error></p>' +
       '</form>';
 
+    var ctx = null;
+    var busy = false;
     return app.modal({
       title: 'ยืนยันการปิดรหัสผ่านบนเครื่องคอมหลัก',
       bodyHtml: body,
@@ -384,24 +393,31 @@
         { label: 'ยกเลิก', value: null },
         { label: 'ยืนยันปิดการถามรหัสผ่านบนคอม', value: 'confirm', primary: true }
       ],
+      onMount: function (dialog, api) { ctx = api; },
+      // The dialog stays open until the server accepts the password; every failure
+      // (wrong password, lockout, rate limit) is shown inline and the field is cleared.
       beforeClose: function (value, root) {
         if (value !== 'confirm') return value;
         var input = root.querySelector('[data-pc-policy-password]');
         var error = root.querySelector('[data-pc-policy-error]');
-        var password = input ? input.value : '';
-        if (!password) {
-          error.textContent = 'กรุณากรอกรหัสผ่านปัจจุบัน';
+        function fail(message) {
+          error.textContent = message;
           error.classList.remove('hidden');
-          return false;
+          if (input) { input.value = ''; input.focus(); }
         }
-        return password;
+        if (busy) return false;
+        var password = input ? input.value : '';
+        if (!password) { fail('กรุณากรอกรหัสผ่านปัจจุบัน'); return false; }
+        busy = true;
+        error.classList.add('hidden');
+        app.setPcPasswordPolicy(false, password, fail).then(function (ok) {
+          busy = false;
+          if (ok && ctx) ctx.close('done');
+        });
+        return false;
       }
-    }).then(function (currentPassword) {
-      if (!currentPassword) {
-        app.renderView();
-        return;
-      }
-      return app.setPcPasswordPolicy(false, currentPassword);
+    }).then(function (result) {
+      if (result !== 'done') app.renderView();
     });
   }
 

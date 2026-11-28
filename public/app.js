@@ -1564,7 +1564,7 @@
     } catch (error) { App.toast(error.message, 'danger'); }
   };
 
-  App.setPcPasswordPolicy = async function (requirePasswordOnPc, currentPassword) {
+  App.setPcPasswordPolicy = async function (requirePasswordOnPc, currentPassword, onError) {
     var body = { requirePasswordOnPc: !!requirePasswordOnPc };
     if (currentPassword !== undefined) body.currentPassword = currentPassword;
     try {
@@ -1587,6 +1587,8 @@
         : 'ปิดการถามรหัสผ่านบนเครื่องคอมหลักแล้ว (มือถือและระยะไกลยังบังคับยืนยันตัวตนเสมอ)', 'ok');
       return true;
     } catch (error) {
+      // With onError (the confirm dialog) the failure is shown inline and nothing re-renders.
+      if (typeof onError === 'function') { onError(error.message); return false; }
       App.toast(error.message, 'danger');
       renderAll();
       return false;

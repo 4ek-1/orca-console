@@ -75,7 +75,7 @@ npm test
 
 เทสต์นี้จะ build ก่อน แล้วรัน `node --test` กับ 4 ไฟล์:
 `dist/app.test.js`, `dist/store.test.js`, `dist/adapters/adapters.test.js`, `dist/server-v2.test.js`
-(ณ เวอร์ชัน 2.0.0 มี 199 เทสต์)
+(ณ เวอร์ชัน 2.0.0 มี 202 เทสต์)
 
 ```sh
 cd src-tauri

@@ -2174,3 +2174,114 @@ test('narrow-screen CSS lets the department card header wrap instead of squeezin
   assert.match(media, /\.dept-head\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(media, /\.dept-head \.dept-main\s*\{[^}]*flex:\s*1 1 100%/);
 });
+
+test('settings sections are numbered by visible order: web 1..4 without a gap, desktop keeps 1..5', () => {
+  const nums = (html: string): string[] => [...html.matchAll(/<h2[^>]*>(\d+)\. ([^<]*)<\/h2>/g)].map((m) => m[1]);
+  assert.deepEqual(nums(renderSettingsTabWith({ isDesktop: () => false })), ['1', '2', '3', '4']);
+  const desktopHtml = renderSettingsTabWith({
+    isDesktop: () => true,
+    desktopSettings: () => ({ autoStart: false }),
+    desktopVersion: () => '2.0.0',
+  });
+  assert.deepEqual(nums(desktopHtml), ['1', '2', '3', '4', '5']);
+  assert.match(desktopHtml, /<h2 id="winTitle">4\. โปรแกรม Windows/);
+  assert.match(desktopHtml, /<h2 id="secTitle">5\. /);
+  assert.match(renderSettingsTabWith({ isDesktop: () => false }), /<h2 id="secTitle">4\. /);
+});
+
+test('disable-PC-password dialog stays open on a rejected password, shows the error inline, clears and focuses the field', async () => {
+  const context: any = { OrcaQR: { toSvg: () => '' } };
+  vm.runInNewContext(fs.readFileSync(path.resolve('public/components/settings-panel.js'), 'utf8'), context);
+
+  const input: any = { value: '', focused: 0, focus() { this.focused += 1; } };
+  const classes = new Set<string>(['hidden']);
+  const error: any = {
+    textContent: '',
+    classList: { add: (c: string) => classes.add(c), remove: (c: string) => classes.delete(c) },
+  };
+  const dialog: any = {
+    querySelector: (sel: string) => (sel === '[data-pc-policy-password]' ? input : sel === '[data-pc-policy-error]' ? error : null),
+  };
+
+  let modalOptions: any = null;
+  let closed: any = null;
+  let resolveModal: (v: any) => void = () => {};
+  const policyCalls: Array<{ on: boolean; pw: string }> = [];
+  let nextError: string | null = 'รหัสผ่านปัจจุบันไม่ถูกต้อง';
+  const toasts: string[] = [];
+  let renders = 0;
+  const app: any = Object.assign(settingsTabApp(true), {
+    modal: (options: any) => {
+      modalOptions = options;
+      return new Promise((resolve) => {
+        resolveModal = resolve;
+        options.onMount(dialog, { close: (v: any) => { closed = v; resolve(v); }, attempt: () => {} });
+      });
+    },
+    setPcPasswordPolicy: async (on: boolean, pw: string, onError?: (m: string) => void) => {
+      policyCalls.push({ on, pw });
+      if (nextError) { onError!(nextError); return false; }
+      return true;
+    },
+    toast: (m: string) => toasts.push(m),
+    renderView: () => { renders += 1; },
+  });
+
+  const root: any = {};
+  context.OrcaSettingsPanel.bind(root, app);
+  const checkbox: any = { checked: false, matches: (sel: string) => sel === '[data-pc-password-policy]' };
+  root.onchange({ target: checkbox });
+  assert.ok(modalOptions, 'turning the policy off opens the confirm dialog');
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  // wrong password -> dialog stays open (beforeClose returns false), inline error, field cleared + focused
+  input.value = 'wrong';
+  assert.equal(modalOptions.beforeClose('confirm', dialog), false);
+  await flush();
+  assert.deepEqual(policyCalls, [{ on: false, pw: 'wrong' }]);
+  assert.equal(error.textContent, 'รหัสผ่านปัจจุบันไม่ถูกต้อง');
+  assert.equal(classes.has('hidden'), false, 'error must be visible');
+  assert.equal(input.value, '');
+  assert.ok(input.focused >= 1);
+  assert.equal(closed, null, 'dialog must not close on failure');
+  assert.deepEqual(toasts, [], 'failure must not be a toast');
+  assert.equal(renders, 0);
+
+  // empty field -> inline validation, no request
+  assert.equal(modalOptions.beforeClose('confirm', dialog), false);
+  assert.equal(policyCalls.length, 1);
+  assert.equal(error.textContent, 'กรุณากรอกรหัสผ่านปัจจุบัน');
+
+  // lockout message is inline too
+  nextError = 'ลองผิดหลายครั้งเกินไป กรุณารอ 15 นาที';
+  input.value = 'again';
+  assert.equal(modalOptions.beforeClose('confirm', dialog), false);
+  await flush();
+  assert.equal(error.textContent, nextError);
+  assert.equal(closed, null);
+
+  // correct password -> dialog closes after the server accepts
+  nextError = null;
+  input.value = 'right';
+  assert.equal(modalOptions.beforeClose('confirm', dialog), false);
+  await flush();
+  assert.equal(closed, 'done');
+  await flush();
+  assert.equal(renders, 0, 'success path leaves rendering to setPcPasswordPolicy');
+  void resolveModal;
+});
+
+test('disable-PC-password dialog cancel re-renders so the checkbox returns to checked', async () => {
+  const context: any = { OrcaQR: { toSvg: () => '' } };
+  vm.runInNewContext(fs.readFileSync(path.resolve('public/components/settings-panel.js'), 'utf8'), context);
+  let renders = 0;
+  const app: any = Object.assign(settingsTabApp(true), {
+    modal: () => Promise.resolve(null),
+    renderView: () => { renders += 1; },
+  });
+  const root: any = {};
+  context.OrcaSettingsPanel.bind(root, app);
+  root.onchange({ target: { checked: false, matches: (sel: string) => sel === '[data-pc-password-policy]' } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(renders, 1);
+});
