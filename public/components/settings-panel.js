@@ -271,20 +271,24 @@
     var settings = app.state.settings || {};
     var status = app.remoteStatus();
     var providers = providerEntries(app);
+    // Owner decision: the three data-source paths are editable on the PC only.
+    var canEditPaths = app.canManage();
+    var pathReadonly = canEditPaths ? '' : ' readonly aria-readonly="true"';
     return '<section aria-labelledby="settingsTitle">' +
       '<div class="section-title"><h2 id="settingsTitle">การตั้งค่า</h2></div>' +
 
       '<div class="card settings-section">' +
       '<div class="card-head"><h2>1. แหล่งข้อมูลและผู้ประสาน</h2>' +
       '<span class="hint">อ่านได้เฉพาะในโฟลเดอร์ที่อนุญาต ห้าม UNC</span></div>' +
+      (canEditPaths ? '' : '<p class="hint">ไฟล์แหล่งข้อมูลทั้งสามเปลี่ยนได้เฉพาะบนเครื่องคอมหลักเท่านั้น</p>') +
       '<form data-settings-form novalidate>' +
       '<div class="settings-grid">' +
       '<label class="field wide"><span>ไฟล์รายการตัวเลือก</span>' +
-      '<input name="optionsPath" dir="ltr" value="' + esc(settings.optionsPath || '') + '" placeholder="%USERPROFILE%\\.orca\\bots\\sunday\\data\\departments.json"></label>' +
+      '<input name="optionsPath" dir="ltr" value="' + esc(settings.optionsPath || '') + '" placeholder="%USERPROFILE%\\.orca\\bots\\sunday\\data\\departments.json"' + pathReadonly + '></label>' +
       '<label class="field"><span>ไฟล์เกณฑ์โควตา</span>' +
-      '<input name="sundayThresholdsPath" dir="ltr" value="' + esc(settings.sundayThresholdsPath || '') + '"></label>' +
+      '<input name="sundayThresholdsPath" dir="ltr" value="' + esc(settings.sundayThresholdsPath || '') + '"' + pathReadonly + '></label>' +
       '<label class="field"><span>ไฟล์ผลอ่านโควตาล่าสุด</span>' +
-      '<input name="sundayLatestReadingPath" dir="ltr" value="' + esc(settings.sundayLatestReadingPath || '') + '"></label>' +
+      '<input name="sundayLatestReadingPath" dir="ltr" value="' + esc(settings.sundayLatestReadingPath || '') + '"' + pathReadonly + '></label>' +
       '<label class="field"><span>ค่ายของผู้ประสาน</span><select name="coordinatorProvider">' +
       coordinatorOptions(app, settings.coordinatorProvider) + '</select></label>' +
       '</div>' +

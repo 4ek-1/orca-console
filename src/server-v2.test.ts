@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { Store } from './store';
 import {
   createServerV2,
@@ -1234,11 +1235,11 @@ test('H3-11 POST /api/settings: server/desktop/remoteAccess are 403 off the PC',
   }, headers);
   assert.equal(allowed.status, 200, 'ฟิลด์ที่ไม่ใช่ PC-only ยังแก้ได้จากมือถือ');
 
-  // Pending owner choice: Sunday-file paths stay remotely editable per current design.
+  // Owner decision: the three data-source paths are PC-only now.
   const sundayPath = await post(base, '/api/settings', {
     sundayThresholdsPath: path.join(store.root, 'sunday-thresholds.json'),
   }, headers);
-  assert.equal(sundayPath.status, 200);
+  assert.equal(sundayPath.status, 403);
 
   const loopback = await post(base, '/api/settings', {
     server: { port: 4321 },
@@ -1248,6 +1249,103 @@ test('H3-11 POST /api/settings: server/desktop/remoteAccess are 403 off the PC',
   }, { cookie: desktop });
   assert.equal(loopback.status, 200, 'direct loopback แก้ได้ครบ');
   assert.equal((await store.getSettings()).server.port, 4321);
+});
+
+// ---------------------------------------------------------------------------
+// Owner decision · data-source paths are PC-only, but unchanged values are OK
+// ---------------------------------------------------------------------------
+
+test('owner decision: optionsPath/sunday paths เปลี่ยนได้เฉพาะ direct loopback', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktop = await setupPassword(base);
+  const phoneToken = await pairPhone(base, desktop, 'มือถือ paths');
+  const phone = { ...proxyHeaders, authorization: `Bearer ${phoneToken}` };
+  const current = await store.getSettings();
+  const phoneOptions = path.join(store.root, 'phone-options.json');
+  const phoneThresholds = path.join(store.root, 'phone-thresholds.json');
+
+  assert.equal((await post(base, '/api/settings', { optionsPath: phoneOptions }, phone)).status, 403);
+  assert.equal((await post(base, '/api/settings', { sundayThresholdsPath: phoneThresholds }, phone)).status, 403);
+  assert.equal((await post(base, '/api/settings', { sundayLatestReadingPath: phoneThresholds }, {
+    ...proxyHeaders,
+    cookie: desktop,
+  })).status, 403);
+  const blocked = await store.getSettings();
+  assert.equal(blocked.optionsPath, current.optionsPath);
+  assert.equal(blocked.sundayThresholdsPath, current.sundayThresholdsPath);
+  assert.equal(blocked.sundayLatestReadingPath, current.sundayLatestReadingPath);
+
+  // The phone UI posts the read-only fields back unchanged; that must not block
+  // other settings it is still allowed to edit.
+  const unchanged = await post(base, '/api/settings', {
+    optionsPath: current.optionsPath,
+    sundayThresholdsPath: current.sundayThresholdsPath,
+    sundayLatestReadingPath: current.sundayLatestReadingPath,
+    coordinatorProvider: 'codex',
+  }, phone);
+  assert.equal(unchanged.status, 200);
+  assert.equal((await store.getSettings()).coordinatorProvider, 'codex');
+
+  // Direct loopback on the PC can still change all three.
+  assert.equal((await post(base, '/api/settings', { optionsPath: phoneOptions }, { cookie: desktop })).status, 200);
+  assert.equal((await post(base, '/api/settings', { sundayThresholdsPath: phoneThresholds }, { cookie: desktop })).status, 200);
+  const saved = await store.getSettings();
+  assert.equal(saved.optionsPath, phoneOptions);
+  assert.equal(saved.sundayThresholdsPath, phoneThresholds);
+});
+
+// ---------------------------------------------------------------------------
+// Owner decision · the settings tab renders the path fields read-only off the PC
+// ---------------------------------------------------------------------------
+
+function settingsTabApp(isPc: boolean): any {
+  return {
+    isLoopbackDirect: isPc,
+    canManage: () => isPc,
+    state: {
+      settings: {
+        optionsPath: 'C:\\data\\options.json',
+        sundayThresholdsPath: 'C:\\data\\thresholds.json',
+        sundayLatestReadingPath: 'C:\\data\\latest.json',
+        coordinatorProvider: 'claude',
+      },
+    },
+    options: { optionsByProvider: { claude: { label: 'Claude' } } },
+    ui: { selectedMode: 'off' },
+    remoteStatus: () => ({
+      mode: 'off', preferredMode: 'off', options: [], port: 3000, tailscale: {}, cloudflare: {},
+    }),
+    devices: () => [],
+    formatRelative: () => '',
+    isDesktop: () => false,
+  };
+}
+
+function renderSettingsTab(isPc: boolean): string {
+  const context: any = {};
+  vm.runInNewContext(fs.readFileSync(path.resolve('public/components/settings-panel.js'), 'utf8'), context);
+  return context.OrcaSettingsPanel.render(settingsTabApp(isPc));
+}
+
+test('แท็บการตั้งค่า: ฟิลด์เส้นทางไฟล์ read-only เมื่อไม่ได้อยู่บนเครื่องคอมหลัก', () => {
+  const pathFields = ['optionsPath', 'sundayThresholdsPath', 'sundayLatestReadingPath'];
+  const inputTag = (html: string, name: string): string =>
+    html.match(new RegExp('<input name="' + name + '"[^>]*>'))?.[0] || '';
+
+  const phoneHtml = renderSettingsTab(false);
+  for (const name of pathFields) {
+    const tag = inputTag(phoneHtml, name);
+    assert.match(tag, /\breadonly\b/, `${name} ต้อง read-only บนมือถือ`);
+    assert.match(tag, /aria-readonly="true"/);
+  }
+  assert.match(phoneHtml, /เปลี่ยนได้เฉพาะบนเครื่องคอมหลัก/);
+  assert.match(phoneHtml, /<select name="coordinatorProvider">/, 'ฟิลด์อื่นยังแก้ได้จากมือถือ');
+
+  const pcHtml = renderSettingsTab(true);
+  for (const name of pathFields) {
+    assert.doesNotMatch(inputTag(pcHtml, name), /readonly/, `${name} ต้องแก้ได้บนเครื่องคอมหลัก`);
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -55,6 +55,9 @@ import { reorderByQuota } from './adapters/autopick';
 export const AUTH_BODY_LIMIT = 16 * 1024;
 export const DATA_BODY_LIMIT = 1024 * 1024;
 const DEPARTMENTS_CONFIG_FILE = 'departments-config.json';
+// เส้นทางไฟล์แหล่งข้อมูลที่แก้ได้เฉพาะบนเครื่องคอมหลัก (owner decision 28 พ.ย. 2569)
+const PC_ONLY_PATH_FIELDS = ['optionsPath', 'sundayThresholdsPath', 'sundayLatestReadingPath'] as const;
+const PC_ONLY_SETTINGS_ERROR = 'แก้ไขช่องทางระยะไกล พอร์ตเซิร์ฟเวอร์ หรือการตั้งค่าโปรแกรมได้เฉพาะบนเครื่องคอมหลักเท่านั้น';
 
 // S1 will widen the adapter signatures with `listenPort`; keep the call site
 // ready so the real listener port is passed as soon as that branch merges.
@@ -803,10 +806,19 @@ async function handleSettings(ctx: ApiRouteContext): Promise<void> {
   }
   if (!ctx.loopbackDirect
     && (body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined)) {
-    sendJson(ctx.res, 403, {
-      error: 'แก้ไขช่องทางระยะไกล พอร์ตเซิร์ฟเวอร์ หรือการตั้งค่าโปรแกรมได้เฉพาะบนเครื่องคอมหลักเท่านั้น',
-    });
+    sendJson(ctx.res, 403, { error: PC_ONLY_SETTINGS_ERROR });
     return;
+  }
+  // เส้นทางไฟล์แหล่งข้อมูลเป็น PC-only เช่นกัน แต่ยอมรับคำขอที่ส่งค่ามาเท่าเดิม (มือถือบันทึกฟิลด์อื่นได้)
+  if (!ctx.loopbackDirect && PC_ONLY_PATH_FIELDS.some((field) => typeof body[field] === 'string')) {
+    const current = await ctx.store.getSettings();
+    const changed = PC_ONLY_PATH_FIELDS.some(
+      (field) => typeof body[field] === 'string' && body[field] !== current[field],
+    );
+    if (changed) {
+      sendJson(ctx.res, 403, { error: PC_ONLY_SETTINGS_ERROR });
+      return;
+    }
   }
 
   const patch: Partial<Settings> = {};

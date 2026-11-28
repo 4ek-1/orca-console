@@ -10,9 +10,12 @@ import os from 'node:os';
 
 const unsigned = process.argv.includes('--unsigned');
 const home = process.env.USERPROFILE || os.homedir();
-const quotedHome = `"${home.replace(/"/g, '\\"')}"`;
-const remap = `--remap-path-prefix=${quotedHome}=/build`;
-const rustflags = [process.env.RUSTFLAGS, remap].filter(Boolean).join(' ');
+const remap = `--remap-path-prefix=${home}=/build`;
+// CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f, so paths containing spaces
+// survive intact (RUSTFLAGS quoting is passed to rustc literally and never matches).
+const inherited = process.env.CARGO_ENCODED_RUSTFLAGS
+  || (process.env.RUSTFLAGS || '').split(/\s+/).filter(Boolean).join('\x1f');
+const encodedRustflags = [inherited, remap].filter(Boolean).join('\x1f');
 
 if (!unsigned && !process.env.TAURI_SIGNING_PRIVATE_KEY) {
   console.error(
@@ -28,7 +31,7 @@ const config = unsigned
 
 const child = spawn('cargo', ['tauri', 'build', '--config', config], {
   stdio: 'inherit',
-  env: { ...process.env, RUSTFLAGS: rustflags },
+  env: { ...process.env, CARGO_ENCODED_RUSTFLAGS: encodedRustflags },
   shell: false,
 });
 
