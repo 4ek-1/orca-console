@@ -32,9 +32,13 @@ npm run test:all
 
 ```sh
 npm install
-npm run tauri:dev     # โหมดพัฒนา
-npm run tauri:build   # build หน้าเว็บ/เซิร์ฟเวอร์ก่อน แล้วสร้างตัวติดตั้ง
+npm run tauri:dev            # โหมดพัฒนา
+npm run tauri:build:unsigned # build ท้องถิ่น (ไม่สร้าง updater artifacts และไม่ต้องมี signing key)
+npm run tauri:build          # release build (เปิด updater artifacts; ต้องมี signing key)
 ```
+
+สคริปต์ `tauri:build` ตั้ง `RUSTFLAGS=--remap-path-prefix=<USERPROFILE>=/build` ให้อัตโนมัติ
+เพื่อไม่ให้ path ของเจ้าของติดไปในไบนารี และจะไม่ทำงานถ้าไม่ได้ตั้ง `TAURI_SIGNING_PRIVATE_KEY`
 
 โปรแกรมจะตรวจ `node.exe` เวอร์ชัน >= 22 ก่อนเริ่มทำงาน และแจ้งเป็น Dialog ภาษาไทยพร้อมลิงก์
 <https://nodejs.org/> หากไม่พบหรือเวอร์ชันเก่าเกินไป (ไม่ปิดเงียบ)
@@ -89,17 +93,18 @@ all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจ
 
 1. `$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw "$env:USERPROFILE\.orca\secrets\orca-console\tauri-updater.key"`
 2. `$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '<passphrase>'`
-3. `npm run build`
-4. `cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'`
-5. ไฟล์ผลลัพธ์อยู่ใน `src-tauri/target/release/bundle/nsis/`: ตัวติดตั้ง `.exe`, `.nsis.zip` และ `.nsis.zip.sig`
-6. สร้าง `latest.json` ในรูปแบบ
+3. `$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"` (ถ้ารันผ่าน `npm run tauri:build` สคริปต์ตั้งค่านี้ให้แล้ว)
+4. `npm run build`
+5. `cargo tauri build` (หรือ `npm run tauri:build` ซึ่งเปิด `createUpdaterArtifacts`)
+6. ไฟล์ผลลัพธ์อยู่ใน `src-tauri/target/release/bundle/nsis/`: ตัวติดตั้ง `.exe`, `.nsis.zip` และ `.nsis.zip.sig`
+7. สร้าง `latest.json` ในรูปแบบ
    `{ "version": "<version>", "notes": "<notes>", "pub_date": "<ISO-8601>", "platforms": { "windows-x86_64": { "signature": "<contents of .sig>", "url": "https://github.com/<owner>/<repo>/releases/download/v<version>/<artifact>.nsis.zip" } } }`
-7. `gh release create v<version> <setup>.exe <artifact>.nsis.zip <artifact>.nsis.zip.sig latest.json`
+8. `gh release create v<version> <setup>.exe <artifact>.nsis.zip <artifact>.nsis.zip.sig latest.json`
    (แอปตรวจ `releases/latest/download/latest.json`)
-8. ทดสอบ H5-5: อัปเดตจากรุ่นที่เซ็นแล้วไปรุ่นที่เซ็นแล้วต้องไม่ลบ `console-data`
+9. ทดสอบ H5-5: อัปเดตจากรุ่นที่เซ็นแล้วไปรุ่นที่เซ็นแล้วต้องไม่ลบ `console-data`
    และไฟล์ที่ถูกดัดแปลงหรือลายเซ็นผิดต้องถูกปฏิเสธ
 
-`createUpdaterArtifacts` ยังเป็น `false` โดยค่าเริ่มต้น (เปิดเฉพาะตอนสร้าง release)
+build ท้องถิ่นที่ไม่ต้องใช้ key ใช้ `npm run tauri:build:unsigned` (ตั้ง `createUpdaterArtifacts: false`)
 
 > **ตรวจก่อนปล่อยทุกครั้ง:** เจ้าของต้องตรวจว่า public key id ของ updater ใน `src-tauri/tauri.conf.json`
 > ตรงกับไฟล์ `.pub` ของ keypair ที่ใช้เซ็นจริง

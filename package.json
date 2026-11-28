@@ -12,7 +12,8 @@
     "test": "npm run test:all",
     "test:all": "npm run build && node --test dist/app.test.js dist/store.test.js dist/adapters/adapters.test.js dist/server-v2.test.js",
     "tauri:dev": "tauri dev",
-    "tauri:build": "npm run build && tauri build"
+    "tauri:build": "npm run build && node scripts/tauri-build.mjs",
+    "tauri:build:unsigned": "npm run build && node scripts/tauri-build.mjs --unsigned"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
