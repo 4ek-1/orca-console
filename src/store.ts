@@ -197,11 +197,22 @@ function isV2ActiveProfile(raw: unknown): boolean {
     && (dept.escalation.effectiveStrategy === 'increase_effort' || dept.escalation.effectiveStrategy === 'fallback_list'));
 }
 
+/**
+ * คิว mutation ของ sessions.json ใช้ร่วมกันทั้งโปรเซสต่อ DATA_DIR (ไม่ใช่ต่อ Store instance)
+ * เพื่อให้หลาย Store ที่ชี้โฟลเดอร์เดียวกัน — เช่น W3 สร้าง Store ในหลาย route — ไม่แย่งกัน
+ * read-modify-write แล้วทำให้ token ที่ล็อกอินสำเร็จหายไป
+ */
+const sessionMutationQueues = new Map<string, Promise<unknown>>();
+
+function dataRootKey(root: string): string {
+  const resolved = path.resolve(root);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 export class Store {
   readonly root: string;
   private settingsCorrupt = false;
   private setupQueue: Promise<unknown> = Promise.resolve();
-  private sessionQueue: Promise<unknown> = Promise.resolve();
   private pendingPairing: { codeHash: Buffer; expiresAt: number } | null = null;
 
   constructor(root: string = defaultDataDir()) {
@@ -356,7 +367,7 @@ export class Store {
       if (candidate) validateAllowedReadPath(candidate, roots);
     }
     await this.atomicWrite(this.file('settings.json'), JSON.stringify(next, null, 2));
-    await this.syncActiveProfileBestEffort();
+    await this.syncActiveProfileBestEffort({ refreshSources: true });
     return next;
   }
 
@@ -394,11 +405,13 @@ export class Store {
         let parsed: unknown;
         try {
           parsed = JSON.parse(text);
+          if (!isObject(parsed)) throw new SettingsCorruptError();
+          validateStoredCredentials(parsed);
         } catch {
+          // ตั้ง flag แบบเดียวกับ getSettings()/init() เพื่อให้ API รายงาน settingsError ได้สม่ำเสมอ
+          this.settingsCorrupt = true;
           throw new SettingsCorruptError();
         }
-        if (!isObject(parsed)) throw new SettingsCorruptError();
-        validateStoredCredentials(parsed);
         current = migrateSettings(parsed);
       }
       if (current.passwordHash) throw new SetupConflictError();
@@ -415,6 +428,8 @@ export class Store {
   /**
    * เปลี่ยนรหัสผ่าน: async scrypt + ล้างเซสชันรหัสผ่านอื่น (คงเซสชันผู้เรียกถ้าระบุ)
    * และเพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดเมื่อ `revokeDevices` (ติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
+   * ถ้าเพิกถอนอุปกรณ์ไม่สำเร็จ (devices.json อ่าน/เขียนไม่ได้) ต้องคืน false และ **ยังไม่** เปลี่ยนรหัสผ่าน
+   * เพื่อไม่ให้รายงานว่าออกจากระบบทุกเครื่องสำเร็จทั้งที่มือถือยังใช้ token เดิมได้
    */
   async changePassword(
     currentPassword: string,
@@ -426,9 +441,15 @@ export class Store {
     if (!(await verifyPasswordAsync(currentPassword, settings.passwordHash, settings.passwordSalt))) return false;
     assertPasswordLength(newPassword);
     const { hash, salt } = await hashPasswordAsync(newPassword);
+    if (options.revokeDevices) {
+      try {
+        this.revokeAllPairedDevices();
+      } catch {
+        return false;
+      }
+    }
     await this.saveSettings({ passwordHash: hash, passwordSalt: salt });
     await this.revokeAllSessionsExcept(options.keepSessionToken);
-    if (options.revokeDevices) this.revokeAllPairedDevices();
     return true;
   }
 
@@ -608,12 +629,17 @@ export class Store {
     return active;
   }
 
-  private async syncActiveProfileBestEffort(): Promise<void> {
+  private async syncActiveProfileBestEffort(opts: { refreshSources?: boolean } = {}): Promise<void> {
     try {
       const raw = await this.readActiveRaw();
       if (!isObject(raw)) return;
       const profile = migrateProfile(raw);
-      if (profile.id) await this.setActive(profile, this.activeMetadata(raw));
+      if (!profile.id) return;
+      const meta = this.activeMetadata(raw);
+      // เมื่อ settings เปลี่ยน (เช่น optionsPath) ต้อง refresh source provenance จาก settings ใหม่
+      // แต่ยังคง metadata แผนก (label/botName) ของ active snapshot ไว้
+      if (opts.refreshSources) delete meta.sources;
+      await this.setActive(profile, meta);
     } catch {
       // ไม่มี active-profile.json หรือไฟล์เสีย — ไม่ต้องซิงก์
     }
@@ -641,10 +667,16 @@ export class Store {
     await this.atomicWrite(this.file('sessions.json'), JSON.stringify(file, null, 2));
   }
 
-  /** Serialize การอ่าน-แก้-เขียน sessions.json ทั้งหมดกัน token ของ login ที่สำเร็จหายจาก race */
+  /** Serialize การอ่าน-แก้-เขียน sessions.json ด้วยคิวร่วมต่อ DATA_DIR กัน token ของ login ที่สำเร็จหายจาก race */
   private serializeSessionMutation<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.sessionQueue.then(() => task(), () => task());
-    this.sessionQueue = run.then(() => undefined, () => undefined);
+    const key = dataRootKey(this.root);
+    const previous = sessionMutationQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(() => task(), () => task());
+    const tail = run.then(() => undefined, () => undefined);
+    sessionMutationQueues.set(key, tail);
+    void tail.then(() => {
+      if (sessionMutationQueues.get(key) === tail) sessionMutationQueues.delete(key);
+    });
     return run;
   }
 
@@ -853,12 +885,8 @@ export class Store {
   }
 
   revokeAllPairedDevices(): number {
-    let file: DevicesFile;
-    try {
-      file = this.readDevices();
-    } catch {
-      return 0;
-    }
+    // อ่าน devices.json ไม่ได้ = ไม่รู้ว่าเพิกถอนครบหรือยัง → ต้องโยน error ไม่ใช่คืน 0 เงียบๆ
+    const file = this.readDevices();
     const count = file.devices.length;
     if (count) this.writeDevices({ schemaVersion: 1, devices: [] });
     return count;
@@ -887,31 +915,50 @@ export class Store {
 
   async importBackup(payload: unknown): Promise<number> {
     if (!isObject(payload)) throw new Error('ไฟล์สำรองไม่ถูกต้อง');
-    let restored = 0;
+    // ตรวจทุกส่วนให้ผ่านก่อน แล้วค่อยเขียน เพื่อไม่ให้ backup ที่ไม่ผ่าน bounds ทำให้ข้อมูลบางส่วนถูกเขียนทับ
+    const roots = this.allowedRoots();
+    let nextSettings: Settings | null = null;
     if (isObject(payload.settings)) {
-      const settings = migrateSettings(payload.settings);
-      const roots = this.allowedRoots();
-      for (const candidate of [settings.optionsPath, settings.sundayThresholdsPath, settings.sundayLatestReadingPath]) {
+      nextSettings = migrateSettings(payload.settings);
+      for (const candidate of [nextSettings.optionsPath, nextSettings.sundayThresholdsPath, nextSettings.sundayLatestReadingPath]) {
         if (candidate) validateAllowedReadPath(candidate, roots);
       }
-      await this.atomicWrite(this.file('settings.json'), JSON.stringify(settings, null, 2));
-      restored += 1;
     }
+    const profiles: Profile[] = [];
     if (Array.isArray(payload.profiles)) {
       for (const raw of payload.profiles) {
         validateProfileInput(raw);
         const profile = migrateProfile(raw);
         validateProfile(profile);
-        await this.atomicWrite(this.file('profiles', profileFileName(profile)), JSON.stringify(profile, null, 2));
-        restored += 1;
+        profiles.push(profile);
       }
+    }
+    let activeProfile: Profile | null = null;
+    let activeMeta: ActiveProfileMeta = {};
+    if (isObject(payload.activeProfile)) {
+      // ตรวจ bounds ของ payload ดิบก่อน migrate: ห้ามค่าเกินช่วงถูกกลืนเป็น default (H1-3)
+      validateProfileInput(payload.activeProfile);
+      activeProfile = migrateProfile(payload.activeProfile);
+      validateProfile(activeProfile);
+      // คง activation metadata (label/botName/sources) ของ snapshot ที่สำรองไว้
+      activeMeta = this.activeMetadata(payload.activeProfile);
+    }
+
+    let restored = 0;
+    if (nextSettings) {
+      await this.atomicWrite(this.file('settings.json'), JSON.stringify(nextSettings, null, 2));
+      restored += 1;
+    }
+    for (const profile of profiles) {
+      await this.atomicWrite(this.file('profiles', profileFileName(profile)), JSON.stringify(profile, null, 2));
+      restored += 1;
     }
     if (isObject(payload.departmentsConfig)) {
       await this.atomicWrite(this.file('departments-config.json'), JSON.stringify(payload.departmentsConfig, null, 2));
       restored += 1;
     }
-    if (isObject(payload.activeProfile)) {
-      await this.setActive(migrateProfile(payload.activeProfile));
+    if (activeProfile) {
+      await this.setActive(activeProfile, activeMeta);
       restored += 1;
     }
     return restored;
