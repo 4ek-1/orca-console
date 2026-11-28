@@ -288,37 +288,38 @@ function classifyServeConfig(payload: Record<string, unknown>): ServeConfigClass
     }
   }
 
-  // A non-empty Foreground/Services map is itself an active serve surface.
-  // Only `undefined`/`null`/`{}` may count as both doors closed (§3.4.2 (2b)).
-  let hasActiveContainers = false;
-
+  // A non-empty Foreground/Services entry is itself an active serve surface,
+  // but its contents are still classified by endpoint so a nested public
+  // Funnel listener counts as Funnel only — never as a second Serve door
+  // (§3.4.2 (4)). The container supplies the Serve fallback only when an
+  // entry's own classification yields no open door (§3.4.2 (5)).
   const foreground = payload.Foreground;
   const foregroundConfigs: Record<string, unknown>[] = [];
   if (foreground !== undefined && foreground !== null) {
     if (!isPlainObject(foreground)) return null;
     for (const value of Object.values(foreground)) {
-      if (!isPlainObject(value) || classifyServeConfig(value) === null) return null;
+      if (!isPlainObject(value)) return null;
       foregroundConfigs.push(value);
-      hasActiveContainers = true;
     }
   }
 
   const services = payload.Services;
   const serviceConfigs: Record<string, unknown>[] = [];
+  let unstructuredServiceEntry = false;
   if (services !== undefined && services !== null) {
     if (!isPlainObject(services)) return null;
     for (const value of Object.values(services)) {
       if (!isPlainObject(value)) return null;
-      hasActiveContainers = true;
       if (['Web', 'TCP', 'AllowFunnel'].some((key) => key in value)) {
-        if (classifyServeConfig(value) === null) return null;
         serviceConfigs.push(value);
+      } else {
+        unstructuredServiceEntry = true;
       }
     }
   }
 
   let funnelOpen = false;
-  let serveOpen = hasActiveContainers;
+  let serveOpen = false;
   const webPorts = new Set<string>();
 
   const webEntries = isPlainObject(web) ? Object.entries(web) : [];
@@ -352,7 +353,13 @@ function classifyServeConfig(payload: Record<string, unknown>): ServeConfigClass
     if (inner === null) return null;
     if (inner.funnel === 'open') funnelOpen = true;
     if (inner.serve === 'open') serveOpen = true;
+    // A container entry that yields no open door of its own (e.g. an empty
+    // session or an empty TCP map) is still an active Serve surface.
+    if (inner.funnel !== 'open' && inner.serve !== 'open') serveOpen = true;
   }
+  // A Services entry without a Web/TCP/AllowFunnel structure is an active
+  // Serve surface (§3.4.2 (4) step 5) and is never classified as Funnel.
+  if (unstructuredServiceEntry) serveOpen = true;
 
   return { funnel: funnelOpen ? 'open' : 'closed', serve: serveOpen ? 'open' : 'closed' };
 }
@@ -388,7 +395,16 @@ export function parseTailscaleServeConfig(outcome: RunOutcome): ServeConfigClass
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    if (saysNothingConfigured(trimmed)) return { funnel: 'closed', serve: 'closed' };
+    // Exit-zero plain text is only closure evidence when the whole-line
+    // diagnostic stands alone on stdout AND stderr carries nothing but the
+    // same whitelist. A generic stderr error (e.g. `failed to connect to local
+    // tailscaled`) means the probe is unusable, not that the door is closed
+    // (§3.4.2 (2c)(3)).
+    const stderrText = outcome.stderr.trim();
+    const stdoutDiagnostic = saysNothingConfigured(trimmed);
+    const stderrDiagnostic = stderrText !== '' && saysNothingConfigured(stderrText);
+    const stderrClean = stderrText === '' || stderrDiagnostic;
+    if (stdoutDiagnostic && stderrClean) return { funnel: 'closed', serve: 'closed' };
     return unknown;
   }
   if (!isPlainObject(parsed)) return unknown;
@@ -1017,7 +1033,13 @@ async function applyRemoteAccessModeUnlocked(
       if (openDoors.length > 0) updatedRemoteAccess.mode = openDoors[0];
       else if (unknownDoorModes(observed).length > 0) updatedRemoteAccess.mode = modeToKeep;
     } else if (doorState(observed, updatedRemoteAccess.mode) === 'closed') {
-      updatedRemoteAccess.mode = 'off';
+      // The door we tried to open did not come up. Never invent `off` while
+      // any other door is still unverified: report the previously-open mode
+      // (or an open door) instead of claiming everything is closed (§3.4.2 (3)).
+      const openDoors = openDoorModes(observed);
+      if (openDoors.length > 0) updatedRemoteAccess.mode = openDoors[0];
+      else if (unknownDoorModes(observed).length > 0) updatedRemoteAccess.mode = modeToKeep;
+      else updatedRemoteAccess.mode = 'off';
     }
     observed = await observeDoors({ ...settings, remoteAccess: updatedRemoteAccess }, cliRunner);
     problem = claimedStateProblem(observed, updatedRemoteAccess.mode);

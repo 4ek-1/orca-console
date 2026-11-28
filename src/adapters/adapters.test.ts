@@ -1887,3 +1887,93 @@ test('H2-7 unverified final probe after a clean teardown keeps the previous mode
   assert.deepEqual(result.status.unverifiedDoors, ['tailscale-funnel', 'tailscale-serve']);
   assert.match(result.error ?? '', /ยืนยัน|ตรวจสอบสถานะ/);
 });
+
+test('H2-8 nested public listener under Foreground/Services is Funnel only (never counted twice)', async () => {
+  const dir = await tempDir();
+  const nestedFunnel = JSON.stringify({
+    Foreground: {
+      'session-a': {
+        TCP: { '443': { HTTPS: true } },
+        Web: { 'pc-home.tailnet.ts.net:443': { Handlers: { '/': { Proxy: loopback } } } },
+        AllowFunnel: { 'pc-home.tailnet.ts.net:443': true },
+      },
+    },
+  });
+  const nestedServiceFunnel = JSON.stringify({
+    Services: {
+      'svc:a': {
+        TCP: { '443': { HTTPS: true } },
+        Web: { 'pc-home.tailnet.ts.net:443': { Handlers: { '/': { Proxy: loopback } } } },
+        AllowFunnel: { 'pc-home.tailnet.ts.net:443': true },
+      },
+    },
+  });
+
+  for (const payload of [nestedFunnel, nestedServiceFunnel]) {
+    // Endpoint-level classification: a single nested public listener is Funnel
+    // open and Serve closed, never both (§3.4.2 (4)(5)).
+    assert.deepEqual(parseTailscaleServeConfig(outcome(payload)), { funnel: 'open', serve: 'closed' });
+
+    const { runner } = fixtureRunner(outcome(payload));
+    const status = await getRemoteAccessStatus(settingsFor(dir), runner);
+    assert.equal(status.tailscale.funnelState, 'open', payload);
+    assert.equal(status.tailscale.serveState, 'closed', `${payload} ต้องไม่นับ 1 public listener เป็น Serve`);
+    assert.equal(status.tailscale.funnelEnabled, true);
+    assert.equal(status.tailscale.serveEnabled, false);
+  }
+});
+
+test('H2-8 exit-zero diagnostic with a non-clean stderr is unknown, not closed', async () => {
+  const dir = await tempDir();
+  // stdout says "nothing configured" but stderr is a generic connection error:
+  // the clean stdout diagnostic alone is not closure evidence (§3.4.2 (2c)(3)).
+  assert.deepEqual(
+    parseTailscaleServeConfig(outcome('No serve config.', 'failed to connect to local tailscaled', true)),
+    { funnel: 'unknown', serve: 'unknown' },
+  );
+
+  const { runner } = fixtureRunner(outcome('No serve config.', 'failed to connect to local tailscaled', true));
+  const status = await getRemoteAccessStatus(settingsFor(dir), runner);
+  assert.equal(status.tailscale.funnelState, 'unknown');
+  assert.equal(status.tailscale.serveState, 'unknown');
+  assert.deepEqual(status.unverifiedDoors, ['tailscale-funnel', 'tailscale-serve']);
+  assert.equal(status.options.find((option) => option.mode === 'off')?.active, false);
+});
+
+test('H2-7 Funnel→Serve with closed Serve and malformed Funnel keeps the previous Funnel mode', async () => {
+  const dir = await tempDir();
+  const funnelJson = JSON.stringify({
+    TCP: { '443': { HTTPS: true } },
+    Web: { 'node.tailnet.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } },
+    AllowFunnel: { 'node.tailnet.ts.net:443': true },
+  });
+  let funnelStatusCalls = 0;
+  const { runner } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') return ok('{}'); // Serve never actually comes up
+    if (key === 'tailscale funnel status --json') {
+      funnelStatusCalls += 1;
+      if (funnelStatusCalls === 1) return ok(funnelJson); // Funnel open before the switch
+      if (funnelStatusCalls === 2) return ok('{}'); // clean after teardown (closure passes)
+      return fail('ตรวจสถานะ Funnel ไม่สำเร็จ'); // malformed final probe → unverified
+    }
+    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') return ok();
+    if (key === 'tailscale serve --bg http://127.0.0.1:3000') return ok(); // "opens" but never reflects
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+
+  const result = await applyRemoteAccessMode('tailscale-serve', settings, runner);
+  assert.equal(result.ok, false);
+  assert.equal(
+    result.updatedRemoteAccess.mode,
+    'tailscale-funnel',
+    'ห้ามบันทึก off เมื่อเหลือเพียงประตูที่ยืนยันสถานะไม่ได้ — คงโหมด Funnel เดิมไว้',
+  );
+  assert.deepEqual(result.status.unverifiedDoors, ['tailscale-funnel']);
+});
