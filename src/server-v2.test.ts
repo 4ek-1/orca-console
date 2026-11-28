@@ -1,5 +1,7 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import os from 'node:os';
@@ -18,24 +20,55 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-const fakeRunner: CliRunner = async (file, args) => {
-  if (file === 'tailscale') {
-    if (args[0] === 'version') return { stdout: '1.104.7\n', stderr: '' };
-    if (args[0] === 'status') {
-      return {
-        stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'test-node.example.ts.net.' } }),
-        stderr: '',
-      };
+/**
+ * Stateful Tailscale mock: both `serve status --json` and `funnel status --json`
+ * return the shared ServeConfig shape, exactly like upstream Tailscale.
+ */
+function createFakeRunner(): CliRunner {
+  let door: 'off' | 'funnel' | 'serve' = 'off';
+  const config = (): string => {
+    if (door === 'off') return '{}';
+    return JSON.stringify({
+      TCP: { '443': { HTTPS: true } },
+      Web: { 'test-node.example.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } },
+      ...(door === 'funnel' ? { AllowFunnel: { 'test-node.example.ts.net:443': true } } : {}),
+    });
+  };
+  return async (file, args) => {
+    if (file === 'tailscale') {
+      if (args[0] === 'version') return { stdout: '1.104.7\n', stderr: '' };
+      if (args[0] === 'status') {
+        return {
+          stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'test-node.example.ts.net.' } }),
+          stderr: '',
+        };
+      }
+      if ((args[0] === 'serve' || args[0] === 'funnel') && args.includes('status')) {
+        return { stdout: config(), stderr: '' };
+      }
+      if (args[0] === 'serve' && args[1] === 'reset') {
+        door = door === 'serve' ? 'off' : door;
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === 'funnel' && args[1] === 'reset') {
+        door = door === 'funnel' ? 'off' : door;
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === 'funnel' && args.includes('--bg')) {
+        door = 'funnel';
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === 'serve' && args.includes('--bg')) {
+        door = 'serve';
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
     }
-    if ((args[0] === 'serve' || args[0] === 'funnel') && args.includes('status')) {
-      return { stdout: '{}', stderr: '' };
-    }
-    return { stdout: '', stderr: '' };
-  }
-  if (file === 'cloudflared') throw new Error('cloudflared is not installed');
-  if (file === 'orca') return { stdout: JSON.stringify({ ok: true, result: { bots: [] } }), stderr: '' };
-  throw new Error(`unexpected command in test: ${file}`);
-};
+    if (file === 'cloudflared') throw new Error('cloudflared is not installed');
+    if (file === 'orca') return { stdout: JSON.stringify({ ok: true, result: { bots: [] } }), stderr: '' };
+    throw new Error(`unexpected command in test: ${file}`);
+  };
+}
 
 async function tempStore(): Promise<Store> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'orca-console-w3-'));
@@ -51,7 +84,7 @@ async function start(
 ): Promise<string> {
   const server = createServerV2(store, {
     publicDir: path.resolve('public'),
-    cliRunner: fakeRunner,
+    cliRunner: createFakeRunner(),
     rateLimiter: options.rateLimiter,
     now: options.now,
     delay: options.delay,
@@ -98,7 +131,7 @@ test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback �
   const started = await startServerV2(store, {
     port: 0,
     publicDir: path.resolve('public'),
-    cliRunner: fakeRunner,
+    cliRunner: createFakeRunner(),
   });
   servers.push(started.server);
   const address = started.server.address();
@@ -543,8 +576,9 @@ test('change-password ที่ติ๊กเพิกถอนอุปกร�
     newPassword: 'replacement-123',
     revokePairedDevices: true,
   }, { cookie });
-  assert.equal(corrupt.status, 400);
+  assert.equal(corrupt.status, 500);
   const corruptBody = await corrupt.json();
+  assert.equal(corruptBody.code, 'DEVICES_READ_FAILED');
   assert.match(corruptBody.error, /devices\.json/);
   assert.doesNotMatch(corruptBody.error, /รหัสผ่านปัจจุบันไม่ถูกต้อง/);
   assert.equal(corrupt.headers.get('set-cookie'), null);
@@ -558,6 +592,107 @@ test('change-password ที่ติ๊กเพิกถอนอุปกร�
   // Restoring the device store proves nothing was revoked either.
   await writeFile(devicesFile, devicesBefore);
   assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// H3-7 · change-password failure codes come from the store, never re-verified
+// ---------------------------------------------------------------------------
+
+async function pairPhone(base: string, desktopCookie: string, name: string) {
+  const pairing = await (await post(base, '/api/pairing/create', {}, { cookie: desktopCookie })).json();
+  const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: name }, proxyHeaders);
+  assert.equal(redeemed.status, 200);
+  return (await redeemed.json()).token as string;
+}
+
+function denySessionWrites(): () => void {
+  const original = (fsp as any).writeFile;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('sessions.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return original(file, ...args);
+  };
+  return () => {
+    (fsp as any).writeFile = original;
+  };
+}
+
+test('H3-7 sessions.json เขียนล้มเหลว: 500 SESSIONS_REVOKE_FAILED พร้อม rollback และรหัสเดิมยังใช้ได้', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  const phoneToken = await pairPhone(base, cookie, 'มือถือ');
+  // Another password session must exist, otherwise no sessions.json write is
+  // attempted and the fault cannot be injected.
+  assert.equal((await login(base, PASSWORD)).status, 200);
+
+  const restore = denySessionWrites();
+  let response: Response;
+  try {
+    response = await post(base, '/api/change-password', {
+      currentPassword: PASSWORD,
+      newPassword: 'replacement-123',
+      signOutAllDevices: true,
+    }, { cookie });
+  } finally {
+    restore();
+  }
+  assert.equal(response.status, 500);
+  const body = await response.json();
+  assert.equal(body.code, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(body.rollback?.passwordRestored, true);
+  assert.equal(body.rollback?.devicesRestored, 'restored');
+  assert.doesNotMatch(body.error, /รหัสผ่านปัจจุบันไม่ถูกต้อง/);
+
+  assert.equal((await login(base, PASSWORD)).status, 200);
+  assert.equal((await login(base, 'replacement-123')).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${phoneToken}` } })).status, 200);
+});
+
+test('H3-7 sessions ล้มเหลว + กู้ devices ไม่ได้: 500 ROLLBACK_PARTIAL และรหัสเดิมยังใช้ได้', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  await pairPhone(base, cookie, 'มือถือ');
+  assert.equal((await login(base, PASSWORD)).status, 200);
+
+  const restoreSessions = denySessionWrites();
+  const originalSyncWrite = fs.writeFileSync;
+  let devicesWrites = 0;
+  (fs as any).writeFileSync = (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('devices.json')) {
+      devicesWrites += 1;
+      if (devicesWrites > 1) {
+        const error: NodeJS.ErrnoException = new Error('denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+    }
+    return (originalSyncWrite as any)(file, ...args);
+  };
+  let response: Response;
+  try {
+    response = await post(base, '/api/change-password', {
+      currentPassword: PASSWORD,
+      newPassword: 'replacement-123',
+      signOutAllDevices: true,
+    }, { cookie });
+  } finally {
+    restoreSessions();
+    (fs as any).writeFileSync = originalSyncWrite;
+  }
+  assert.equal(response.status, 500);
+  const body = await response.json();
+  assert.equal(body.code, 'ROLLBACK_PARTIAL');
+  assert.equal(body.causeCode, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(body.rollback?.passwordRestored, true);
+  assert.equal(body.rollback?.devicesRestored, 'failed');
+
+  assert.equal((await login(base, PASSWORD)).status, 200);
+  assert.equal((await login(base, 'replacement-123')).status, 401);
 });
 
 // ---------------------------------------------------------------------------
@@ -711,7 +846,7 @@ test('delayFn ถูกฉีดเข้าทั้ง login และ pairing
 
 test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto และ client key', async () => {
   const store = await tempStore();
-  const server = createServerV2(store, { publicDir: path.resolve('public'), cliRunner: fakeRunner });
+  const server = createServerV2(store, { publicDir: path.resolve('public'), cliRunner: createFakeRunner() });
   const seen: Array<{ loopback: boolean; https: boolean; key: string; proxy: boolean }> = [];
   server.on('request', (req) => {
     seen.push({

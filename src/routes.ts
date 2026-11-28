@@ -573,13 +573,12 @@ async function handleLogout(ctx: ApiRouteContext): Promise<void> {
   sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
 }
 
-/** True only for a currently valid password; used to split change-password failures. */
-async function currentPasswordMatches(ctx: ApiRouteContext, candidate: string): Promise<boolean> {
-  if (candidate.length < PASSWORD_MIN_LEN || candidate.length > PASSWORD_MAX_LEN) return false;
-  const settings = await ctx.store.getSettings();
-  if (!settings.passwordHash || !settings.passwordSalt) return false;
-  return verifyPasswordAsync(candidate, settings.passwordHash, settings.passwordSalt);
-}
+const CHANGE_PASSWORD_BAD_REQUEST = new Set([
+  'PASSWORD_NOT_SET',
+  'INVALID_CURRENT_PASSWORD',
+  'INVALID_NEW_PASSWORD',
+  'SETTINGS_INVALID_PATH',
+]);
 
 async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   const body = asRecord(await readJsonBody(ctx.req, AUTH_BODY_LIMIT));
@@ -592,22 +591,22 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
     || body?.allDevices === true;
   const callerIsPairedDevice = ctx.auth.method === 'device';
 
-  const changed = await ctx.store.changePassword(currentPassword, newPassword, {
+  // The store performs the all-or-nothing transaction and returns the exact
+  // failure code (§3.4.1). W3 maps that code directly — it must never re-check
+  // the password to guess why the operation failed (a concurrent successful
+  // change could otherwise turn a device-store failure into "wrong password").
+  const result = await ctx.store.changePassword(currentPassword, newPassword, {
     keepSessionToken: ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined,
     revokeDevices,
   });
-  if (!changed) {
-    // The store answers false for a wrong current password *and* for a failed
-    // device revocation (unreadable devices.json, W1 a920e4a). With a correct
-    // password only the latter can fail, so the owner must not be told the
-    // password was wrong — and their password is still the old one.
-    if (revokeDevices && await currentPasswordMatches(ctx, currentPassword)) {
-      sendJson(ctx.res, 400, {
-        error: 'เพิกถอนอุปกรณ์ที่จับคู่ไม่สำเร็จ: ไฟล์ devices.json เสียหายหรืออ่านไม่ได้ กรุณากู้คืนจากโฟลเดอร์ backups แล้วลองใหม่ (รหัสผ่านยังไม่ถูกเปลี่ยน)',
-      });
-      return;
-    }
-    sendJson(ctx.res, 400, { error: 'รหัสผ่านปัจจุบันไม่ถูกต้อง' });
+  if (!result.ok) {
+    const status = CHANGE_PASSWORD_BAD_REQUEST.has(result.code) ? 400 : 500;
+    sendJson(ctx.res, status, {
+      error: result.message,
+      code: result.code,
+      ...(result.causeCode ? { causeCode: result.causeCode } : {}),
+      ...(result.rollback ? { rollback: result.rollback } : {}),
+    });
     return;
   }
   // The caller's own password session is kept by the store; the session
@@ -621,12 +620,12 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
     sendJson(
       ctx.res,
       200,
-      { ok: true, token: session.token, expiresAt: session.expiresAt },
+      { ok: true, token: session.token, expiresAt: session.expiresAt, revokedDeviceCount: result.revokedDeviceCount },
       { 'set-cookie': sessionCookie(session.token, SESSION_WEB_MS / 1000, ctx.https) },
     );
     return;
   }
-  sendJson(ctx.res, 200, { ok: true });
+  sendJson(ctx.res, 200, { ok: true, revokedDeviceCount: result.revokedDeviceCount });
 }
 
 async function handleState(ctx: ApiRouteContext): Promise<void> {
