@@ -1914,6 +1914,90 @@ test('Blocker 3: settings.lock recovers from a killed owner while respecting a l
   if (holder.exitCode === null) {
     await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
   }
+
+  // (3) Simultaneous stale-lock recovery contention across 6 processes on server.lock:
+  //     strictly ONE contender wins and its lock is NOT stolen while held
+  const srvContendDir = await tempDir();
+  const doomedSrv = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const deadSrvPid = doomedSrv.pid!;
+  await writeFile(
+    path.join(srvContendDir, 'server.lock'),
+    JSON.stringify({ pid: deadSrvPid, token: 'dead-srv', owner: 'server', startedAt: Date.now() }),
+    'utf8',
+  );
+  await new Promise<void>((resolve) => {
+    doomedSrv.once('exit', () => resolve());
+    doomedSrv.kill('SIGKILL');
+  });
+
+  const storeModulePath = path.resolve('dist/store.js');
+  const srvContenderScript = [
+    'const fs = require("fs"), path = require("path");',
+    'const { Store } = require(process.argv[1]);',
+    'const dir = process.argv[2];',
+    '(async () => {',
+    '  const s = new Store(dir);',
+    '  const release = await s.acquireServerOwnership();',
+    '  if (!release) { process.stdout.write("LOST\\n"); return; }',
+    '  const lockPath = path.join(dir, "server.lock");',
+    '  const before = fs.readFileSync(lockPath, "utf8");',
+    '  await new Promise((r) => setTimeout(r, 200));',
+    '  const after = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, "utf8") : "MISSING";',
+    '  await release();',
+    '  process.stdout.write(before === after ? "WON_INTACT\\n" : "STOLEN\\n");',
+    '})().catch((e) => { console.error(e); process.exit(1); });',
+  ].join('\n');
+
+  const srvOutcomes = await Promise.all(
+    Array.from({ length: 6 }, () =>
+      execFileAsync(process.execPath, ['-e', srvContenderScript, storeModulePath, srvContendDir])
+        .then((o) => o.stdout.trim()),
+    ),
+  );
+  assert.equal(srvOutcomes.filter((o) => o === 'WON_INTACT').length, 1, `expected exactly 1 intact winner, got ${JSON.stringify(srvOutcomes)}`);
+  assert.equal(srvOutcomes.filter((o) => o === 'LOST').length, 5, `expected exactly 5 losers, got ${JSON.stringify(srvOutcomes)}`);
+  assert.equal(srvOutcomes.includes('STOLEN'), false, 'no contender may steal a newly acquired server.lock');
+  assert.equal(fs.existsSync(path.join(srvContendDir, 'server.lock')), false, 'server.lock cleaned up after winner release');
+
+  // (4) Simultaneous stale-lock recovery contention across 5 processes on settings.lock:
+  //     all contenders serialize recovery + setupPasswordAtomic -> strictly 1 succeeds, 4 get SETUP_ALREADY_COMPLETED
+  const setContendDir = await tempDir();
+  const doomedSet = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const deadSetPid = doomedSet.pid!;
+  await writeFile(
+    path.join(setContendDir, 'settings.lock'),
+    JSON.stringify({ pid: deadSetPid, token: 'dead-set', createdAt: Date.now() }),
+    'utf8',
+  );
+  await new Promise<void>((resolve) => {
+    doomedSet.once('exit', () => resolve());
+    doomedSet.kill('SIGKILL');
+  });
+
+  const setContenderScript = [
+    'const { Store } = require(process.argv[1]);',
+    'const dir = process.argv[2];',
+    'const idx = process.argv[3];',
+    '(async () => {',
+    '  const s = new Store(dir);',
+    '  try {',
+    '    await s.setupPasswordAtomic("contend-pass-" + idx + "-1234");',
+    '    process.stdout.write("SETUP_OK\\n");',
+    '  } catch (e) {',
+    '    process.stdout.write((e && e.code ? e.code : String(e)) + "\\n");',
+    '  }',
+    '})().catch((e) => { console.error(e); process.exit(1); });',
+  ].join('\n');
+
+  const setOutcomes = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) =>
+      execFileAsync(process.execPath, ['-e', setContenderScript, storeModulePath, setContendDir, String(idx)])
+        .then((o) => o.stdout.trim()),
+    ),
+  );
+  assert.equal(setOutcomes.filter((o) => o === 'SETUP_OK').length, 1, `expected strictly 1 setup winner, got ${JSON.stringify(setOutcomes)}`);
+  assert.equal(setOutcomes.filter((o) => o === 'SETUP_ALREADY_COMPLETED').length, 4, `expected 4 conflict losers, got ${JSON.stringify(setOutcomes)}`);
+  assert.equal(fs.existsSync(path.join(setContendDir, 'settings.lock')), false, 'settings.lock cleaned up after contention');
 });
 
 test('Blocker 2: cross-process reset enforces offline ownership (exit 6), invalidates persisted pairing codes, revokes old sessions, preserves devices, and serializes with changePassword', async () => {

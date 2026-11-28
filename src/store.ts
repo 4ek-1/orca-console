@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
-import type { FileHandle } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import {
@@ -432,52 +432,160 @@ export class Store {
   }
 
   /**
-   * ตรวจว่า settings.lock ที่ค้างอยู่เป็นของโปรเซสที่ตายไปแล้วหรือไม่ และลบอย่างปลอดภัย
-   * โดยไม่แตะ lock ของโปรเซสที่ยังมีชีวิตอยู่
+   * รัน critical section ของการตรวจสอบ/ยึด/กู้คืน/ปล่อย lockfile ใต้ OS guard เดียวกัน:
+   * - บน Windows ใช้ kernel named pipe (`exclusive: true`) ซึ่ง OS จะปลดให้อัตโนมัติทันทีหากโปรเซสตาย
+   * - บนแพลตฟอร์มอื่นใช้ atomic `mkdir` guard พร้อม stale-guard recovery
+   * ทุก contender (ทั้ง acquire, stale recovery และ release) ต้องผ่าน guard เดียวกันเพื่อไม่ให้เกิด TOCTOU
    */
-  private async tryRecoverStaleLock(lockPath: string): Promise<boolean> {
-    let raw: string;
-    try {
-      raw = await fsp.readFile(lockPath, 'utf8');
-    } catch {
-      return false;
+  private async withLockGuard<T>(canonicalRoot: string, lockPath: string, task: () => Promise<T>): Promise<T> {
+    const lockName = path.basename(lockPath);
+    const deadline = Date.now() + 3_000;
+
+    if (process.platform === 'win32') {
+      const hash = sha256Hex(`${canonicalRoot}::${lockName}`).slice(0, 32);
+      const pipePath = `\\\\.\\pipe\\orca-console-lg-${hash}`;
+      let guardServer: net.Server | null = null;
+      while (!guardServer) {
+        guardServer = await new Promise<net.Server | null>((resolve, reject) => {
+          const srv = net.createServer();
+          srv.unref();
+          srv.once('error', (error: NodeJS.ErrnoException) => {
+            srv.close();
+            if (error.code === 'EADDRINUSE' || error.code === 'EACCES') {
+              resolve(null);
+              return;
+            }
+            reject(error);
+          });
+          srv.listen({ path: pipePath, exclusive: true }, () => {
+            resolve(srv);
+          });
+        });
+        if (!guardServer) {
+          if (Date.now() >= deadline) throw new SettingsLockTimeoutError();
+          await new Promise((resolve) => setTimeout(resolve, 5 + Math.floor(Math.random() * 10)));
+        }
+      }
+      try {
+        return await task();
+      } finally {
+        await new Promise<void>((resolve) => guardServer!.close(() => resolve()));
+      }
     }
-    let isStale = false;
+
+    const guardDir = `${lockPath}.guard`;
+    let acquired = false;
+    while (!acquired) {
+      try {
+        await fsp.mkdir(guardDir);
+        acquired = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const stat = await fsp.stat(guardDir).catch(() => null);
+        if (stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS) {
+          await fsp.rmdir(guardDir).catch(() => undefined);
+          continue;
+        }
+        if (Date.now() >= deadline) throw new SettingsLockTimeoutError();
+        await new Promise((resolve) => setTimeout(resolve, 5 + Math.floor(Math.random() * 10)));
+      }
+    }
     try {
-      const parsed = JSON.parse(raw);
-      if (isObject(parsed) && typeof parsed.pid === 'number') {
-        isStale = !isProcessAlive(parsed.pid);
-      } else {
+      return await task();
+    } finally {
+      await fsp.rmdir(guardDir).catch(() => undefined);
+    }
+  }
+
+  /**
+   * ยึด lockfile หนึ่งครั้งใต้ withLockGuard:
+   * - ถ้ายังไม่มีไฟล์: สร้างแบบ `wx` แล้วคืน `true`
+   * - ถ้ามีไฟล์อยู่: ตรวจว่าเจ้าของตายแล้ว (stale) หรือไม่ ใต้ guard เดียวกัน
+   *   - ถ้าเจ้าของยังมีชีวิต: คืน `false` โดยไม่แตะไฟล์
+   *   - ถ้าเจ้าของตายแล้ว: ตรวจซ้ำว่าเนื้อหาไม่เปลี่ยน ลบแล้วสร้าง lock ของเราทันทีใน guard เดียวกัน
+   */
+  private async tryAcquireManagedLockOnce(
+    canonicalRoot: string,
+    lockPath: string,
+    lockBody: string,
+  ): Promise<boolean> {
+    return this.withLockGuard(canonicalRoot, lockPath, async () => {
+      try {
+        await fsp.writeFile(lockPath, lockBody, { flag: 'wx', encoding: 'utf8' });
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+
+      let raw: string;
+      try {
+        raw = await fsp.readFile(lockPath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          try {
+            await fsp.writeFile(lockPath, lockBody, { flag: 'wx', encoding: 'utf8' });
+            return true;
+          } catch (retryError) {
+            if ((retryError as NodeJS.ErrnoException).code === 'EEXIST') return false;
+            throw retryError;
+          }
+        }
+        return false;
+      }
+
+      let isStale = false;
+      try {
+        const parsed = JSON.parse(raw);
+        if (isObject(parsed) && typeof parsed.pid === 'number') {
+          isStale = !isProcessAlive(parsed.pid);
+        } else {
+          const stat = await fsp.stat(lockPath).catch(() => null);
+          isStale = Boolean(stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS);
+        }
+      } catch {
         const stat = await fsp.stat(lockPath).catch(() => null);
         isStale = Boolean(stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS);
       }
-    } catch {
-      // ไฟล์อาจเพิ่งถูกสร้างและเจ้าของกำลังเขียน metadata — ถือว่าค้างเฉพาะเมื่ออายุเกิน grace period
-      const stat = await fsp.stat(lockPath).catch(() => null);
-      isStale = Boolean(stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS);
-    }
-    if (!isStale) return false;
-    // ยืนยันว่าเนื้อหาไม่เปลี่ยนก่อนลบ เพื่อไม่ให้ลบ lock ที่โปรเซสใหม่เพิ่งสร้างแทน
-    const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
-    if (current !== raw) return false;
-    const stalePath = `${lockPath}.stale.${randomBytes(4).toString('hex')}`;
-    try {
-      await fsp.rename(lockPath, stalePath);
-      await fsp.rm(stalePath, { force: true }).catch(() => undefined);
-      return true;
-    } catch {
-      return false;
-    }
+
+      if (!isStale) return false;
+
+      // Revalidate และแทนที่ lock ภายใน guard เดียวกัน (ไม่มีช่องว่างระหว่างลบกับสร้างใหม่)
+      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
+      if (current !== raw) return false;
+      await fsp.rm(lockPath, { force: true });
+      try {
+        await fsp.writeFile(lockPath, lockBody, { flag: 'wx', encoding: 'utf8' });
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+        throw error;
+      }
+    });
+  }
+
+  private async releaseManagedLock(canonicalRoot: string, lockPath: string, lockBody: string): Promise<void> {
+    await this.withLockGuard(canonicalRoot, lockPath, async () => {
+      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
+      if (current === lockBody) {
+        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+      }
+    }).catch(async () => {
+      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
+      if (current === lockBody) {
+        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+      }
+    });
   }
 
   /**
    * จองสิทธิ์การใช้งานโฟลเดอร์ข้อมูลแบบ exclusive ผ่าน `<DATA_DIR>/server.lock`:
    * - เซิร์ฟเวอร์ (`startServerV2`) ถือ lock นี้ตลอดเวลาที่ทำงานอยู่
    * - คำสั่งรีเซ็ตออฟไลน์ (`reset-password-cli`) ต้องถือ lock นี้ก่อนรีเซ็ต และจะปฏิเสธหากเซิร์ฟเวอร์ยังทำงานอยู่
-   * - หากโปรเซสเจ้าของเดิมตาย (เช่น ถูก force-kill) จะกู้คืน stale lockfile ให้อัตโนมัติ
+   * - การสร้างและกู้คืน stale lockfile ถูก serialize ใต้ OS guard เดียวกัน (`withLockGuard`)
    */
   private async tryAcquireServerLock(owner: 'server' | 'reset-cli'): Promise<(() => Promise<void>) | null> {
     await fsp.mkdir(this.root, { recursive: true });
+    const canonicalRoot = await canonicalRootKey(this.root);
     const lockPath = this.file(SERVER_LOCK_FILE);
     const lockBody = JSON.stringify({
       pid: process.pid,
@@ -485,23 +593,8 @@ export class Store {
       owner,
       startedAt: Date.now(),
     });
-    let handle: FileHandle | null = null;
-    for (let attempt = 0; attempt < 3 && !handle; attempt += 1) {
-      try {
-        handle = await fsp.open(lockPath, 'wx');
-        await handle.writeFile(lockBody, 'utf8');
-      } catch (error) {
-        if (handle) {
-          await handle.close().catch(() => undefined);
-          await fsp.rm(lockPath, { force: true }).catch(() => undefined);
-          handle = null;
-        }
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const recovered = await this.tryRecoverStaleLock(lockPath);
-        if (!recovered) return null;
-      }
-    }
-    if (!handle) return null;
+    const acquired = await this.tryAcquireManagedLockOnce(canonicalRoot, lockPath, lockBody);
+    if (!acquired) return null;
 
     let released = false;
     const syncCleanup = () => {
@@ -521,11 +614,7 @@ export class Store {
       if (released) return;
       released = true;
       process.removeListener('exit', syncCleanup);
-      await handle!.close().catch(() => undefined);
-      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
-      if (current === lockBody) {
-        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
-      }
+      await this.releaseManagedLock(canonicalRoot, lockPath, lockBody);
     };
   }
 
@@ -537,39 +626,25 @@ export class Store {
     return this.tryAcquireServerLock('reset-cli');
   }
 
-  /** Cross-process lockfile `<DATA_DIR>/settings.lock` (wx + owner PID metadata + stale-lock recovery) */
+  /** Cross-process lockfile `<DATA_DIR>/settings.lock` (serialized under withLockGuard + PID stale recovery) */
   private async withSettingsLock<T>(task: () => Promise<T>): Promise<T> {
     await fsp.mkdir(this.root, { recursive: true });
+    const canonicalRoot = await canonicalRootKey(this.root);
     const lockPath = this.file(SETTINGS_LOCK_FILE);
     const lockToken = randomBytes(8).toString('hex');
     const lockBody = JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() });
-    let lock: FileHandle | null = null;
-    for (let attempt = 0; attempt < 100 && !lock; attempt += 1) {
-      try {
-        lock = await fsp.open(lockPath, 'wx');
-        await lock.writeFile(lockBody, 'utf8');
-      } catch (error) {
-        if (lock) {
-          await lock.close().catch(() => undefined);
-          await fsp.rm(lockPath, { force: true }).catch(() => undefined);
-          lock = null;
-        }
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const recovered = await this.tryRecoverStaleLock(lockPath);
-        if (!recovered) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        }
+    let acquired = false;
+    for (let attempt = 0; attempt < 100 && !acquired; attempt += 1) {
+      acquired = await this.tryAcquireManagedLockOnce(canonicalRoot, lockPath, lockBody);
+      if (!acquired) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
     }
-    if (!lock) throw new SettingsLockTimeoutError();
+    if (!acquired) throw new SettingsLockTimeoutError();
     try {
       return await task();
     } finally {
-      await lock.close().catch(() => undefined);
-      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
-      if (current === lockBody) {
-        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
-      }
+      await this.releaseManagedLock(canonicalRoot, lockPath, lockBody);
     }
   }
 
