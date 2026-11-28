@@ -213,6 +213,44 @@ export interface ChangePasswordOptions {
   revokeDevices?: boolean;
 }
 
+export type ChangePasswordErrorCode =
+  | 'PASSWORD_NOT_SET'
+  | 'INVALID_CURRENT_PASSWORD'
+  | 'INVALID_NEW_PASSWORD'
+  | 'SETTINGS_INVALID_PATH'
+  | 'SETTINGS_WRITE_FAILED'
+  | 'DEVICES_READ_FAILED'
+  | 'DEVICES_REVOKE_FAILED'
+  | 'SESSIONS_REVOKE_FAILED'
+  | 'ROLLBACK_PARTIAL'
+  | 'ROLLBACK_FAILED';
+
+export interface ChangePasswordRollbackStatus {
+  /** true = กู้คืนรหัสผ่านเดิมลง settings.json สำเร็จ (หรือยังไม่เคยถูกเขียนทับ) */
+  passwordRestored: boolean;
+  /** 'not_needed' = ยังไม่เคยล้าง devices.json · 'restored' = กู้คืนรายการอุปกรณ์สำเร็จ · 'failed' = กู้คืน devices.json ไม่สำเร็จ */
+  devicesRestored: 'not_needed' | 'restored' | 'failed';
+  /** จำนวนอุปกรณ์ที่ถูกเพิกถอนรายเครื่องแทรกระหว่างทางและไม่ถูกคืนชีพตอน rollback */
+  preservedConcurrentRevocations: number;
+  /** รายละเอียดเพิ่มเติมเฉพาะข้อผิดพลาดตอน rollback (ไม่มี path ภายในเครื่องหรือ stack trace) */
+  details?: string[];
+}
+
+export type ChangePasswordResult =
+  | {
+      ok: true;
+      revokedDeviceCount: number;
+    }
+  | {
+      ok: false;
+      code: ChangePasswordErrorCode;
+      /** ข้อความภาษาไทยสำหรับแสดงผลให้ผู้ใช้ (ไม่มี stack trace หรือ path ภายในเครื่อง) */
+      message: string;
+      /** สาเหตุตั้งต้นเมื่อ code เป็น ROLLBACK_PARTIAL หรือ ROLLBACK_FAILED */
+      causeCode?: 'DEVICES_REVOKE_FAILED' | 'SESSIONS_REVOKE_FAILED';
+      rollback?: ChangePasswordRollbackStatus;
+    };
+
 export interface SessionsFile {
   schemaVersion: 1;
   sessions: SessionRecord[];

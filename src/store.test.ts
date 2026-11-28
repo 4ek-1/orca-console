@@ -1,6 +1,7 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -631,17 +632,20 @@ test('changePassword คงเซสชันผู้เรียก และ�
   assert.equal(redeemed.ok, true);
   const phoneToken = redeemed.ok ? redeemed.token : '';
 
-  assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+  const first = await store.changePassword('old-password-1', 'new-password-2', {
     keepSessionToken: caller.token,
-  }), true);
+  });
+  assert.equal(first.ok, true);
   assert.equal(await store.verifySession(caller.token), true);
   assert.equal(await store.verifySession(other.token), false);
   assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'ไม่ติ๊ก = มือถือที่จับคู่ยังใช้ได้');
 
-  assert.equal(await store.changePassword('new-password-2', 'new-password-3', {
+  const second = await store.changePassword('new-password-2', 'new-password-3', {
     keepSessionToken: caller.token,
     revokeDevices: true,
-  }), true);
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.ok ? second.revokedDeviceCount : -1, 1);
   assert.equal(await store.verifySession(caller.token), true);
   assert.equal(store.verifyDeviceToken(phoneToken), null, 'ติ๊ก = เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด');
 });
@@ -808,24 +812,28 @@ test('changePassword ที่ติ๊กเพิกถอนอุปกร�
   };
   try {
     assert.throws(() => store.revokeAllPairedDevices(), /devices\.json/);
-    assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+    const rejected = await store.changePassword('old-password-1', 'new-password-2', {
       keepSessionToken: caller.token,
       revokeDevices: true,
-    }), false, 'ต้องไม่รายงานว่าสำเร็จเมื่อเพิกถอนมือถือไม่ได้');
+    });
+    assert.equal(rejected.ok, false, 'ต้องไม่รายงานว่าสำเร็จเมื่อเพิกถอนมือถือไม่ได้');
+    assert.equal(rejected.ok ? '' : rejected.code, 'DEVICES_READ_FAILED');
   } finally {
     (fs as any).readFileSync = original;
   }
 
   // รหัสเดิมยังใช้ได้ = การเปลี่ยนรหัสไม่ถูกบันทึก และมือถือยังจับคู่อยู่
-  assert.equal(await store.changePassword('old-password-1', 'new-password-3', {
+  const withoutRevoke = await store.changePassword('old-password-1', 'new-password-3', {
     keepSessionToken: caller.token,
-  }), true);
+  });
+  assert.equal(withoutRevoke.ok, true);
   assert.equal(await store.verifySession(caller.token), true);
   assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'การเปลี่ยนที่ไม่สมบูรณ์ต้องไม่เพิกถอนมือถือ');
-  assert.equal(await store.changePassword('new-password-3', 'new-password-4', {
+  const revoked = await store.changePassword('new-password-3', 'new-password-4', {
     keepSessionToken: caller.token,
     revokeDevices: true,
-  }), true);
+  });
+  assert.equal(revoked.ok, true);
   assert.equal(store.verifyDeviceToken(phoneToken), null);
 });
 
@@ -846,10 +854,12 @@ test('changePassword ที่ติ๊กเพิกถอนมือถื�
   await writeFile(settingsFile, JSON.stringify({ ...before, optionsPath: path.join(outside, 'options.json') }, null, 2));
   const bytesBefore = await readFile(settingsFile, 'utf8');
 
-  await assert.rejects(store.changePassword('old-password-1', 'new-password-2', {
+  const rejected = await store.changePassword('old-password-1', 'new-password-2', {
     keepSessionToken: caller.token,
     revokeDevices: true,
-  }), /นอกโฟลเดอร์/);
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.ok ? '' : rejected.code, 'SETTINGS_INVALID_PATH');
 
   assert.equal(await readFile(settingsFile, 'utf8'), bytesBefore, 'คำขอที่ถูกปฏิเสธต้องไม่เขียน settings');
   assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'ห้ามเพิกถอนมือถือก่อน validation ผ่าน');
@@ -857,10 +867,11 @@ test('changePassword ที่ติ๊กเพิกถอนมือถื�
 
   // รหัสเดิมต้องยังใช้ได้จริงหลังคำขอที่ถูกปฏิเสธ
   await store.saveSettings({ optionsPath: path.join(dir, 'options.json') });
-  assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+  const changed = await store.changePassword('old-password-1', 'new-password-2', {
     keepSessionToken: caller.token,
     revokeDevices: true,
-  }), true);
+  });
+  assert.equal(changed.ok, true);
   assert.equal(store.verifyDeviceToken(phoneToken), null);
 });
 
@@ -884,10 +895,13 @@ test('changePassword ที่เขียน devices.json ไม่ได้ต
     return (original as any)(file, ...args);
   };
   try {
-    assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+    const failed = await store.changePassword('old-password-1', 'new-password-2', {
       keepSessionToken: caller.token,
       revokeDevices: true,
-    }), false, 'ต้องไม่รายงานสำเร็จเมื่อเพิกถอนมือถือไม่ได้');
+    });
+    assert.equal(failed.ok, false, 'ต้องไม่รายงานสำเร็จเมื่อเพิกถอนมือถือไม่ได้');
+    assert.equal(failed.ok ? '' : failed.code, 'DEVICES_REVOKE_FAILED');
+    assert.equal(failed.ok ? undefined : failed.rollback?.passwordRestored, true);
   } finally {
     (fs as any).writeFileSync = original;
   }
@@ -899,11 +913,280 @@ test('changePassword ที่เขียน devices.json ไม่ได้ต
   assert.notEqual(store.verifyDeviceToken(phoneToken), null, 'การเปลี่ยนที่ไม่สมบูรณ์ต้องไม่เพิกถอนมือถือ');
   assert.equal(await store.verifySession(caller.token), true);
 
-  assert.equal(await store.changePassword('old-password-1', 'new-password-2', {
+  const retried = await store.changePassword('old-password-1', 'new-password-2', {
     keepSessionToken: caller.token,
     revokeDevices: true,
-  }), true);
+  });
+  assert.equal(retried.ok, true);
   assert.equal(store.verifyDeviceToken(phoneToken), null);
+});
+
+// H1-12: changePassword all-or-nothing + rollback safety ครบ 6 กรณี (03 §3.4.1 / §3.5)
+interface PasswordChangeFixture {
+  store: Store;
+  dir: string;
+  caller: string;
+  other: string;
+  devA: string;
+  devB: string;
+  devAId: string;
+  devBId: string;
+}
+
+async function passwordChangeFixture(): Promise<PasswordChangeFixture> {
+  const { dir, store } = await newStore();
+  await store.setupPasswordAtomic('old-password-1');
+  const caller = await store.createSession(true, 'web', 'caller');
+  const other = await store.createSession(true, 'web', 'other');
+  const pair = (name: string): { token: string; id: string } => {
+    const created = store.createPairingCode(1_000);
+    const redeemed = store.redeemPairingCodeAtomic(created.code, name, 'test-agent', 1_000);
+    assert.equal(redeemed.ok, true);
+    return redeemed.ok ? { token: redeemed.token, id: redeemed.device.id } : { token: '', id: '' };
+  };
+  const a = pair('devA');
+  const b = pair('devB');
+  return {
+    store,
+    dir,
+    caller: caller.token,
+    other: other.token,
+    devA: a.token,
+    devB: b.token,
+    devAId: a.id,
+    devBId: b.id,
+  };
+}
+
+function denySessionsWrites(onDeny?: () => void): () => void {
+  const original = (fsp as any).writeFile;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('sessions.json')) {
+      onDeny?.();
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return original(file, ...args);
+  };
+  return () => {
+    (fsp as any).writeFile = original;
+  };
+}
+
+test('H1-12 (ก) เปลี่ยนรหัสสำเร็จ: รหัสใหม่ใช้ได้ อุปกรณ์/เซสชันอื่นถูกเพิกถอน และคงเซสชันผู้เรียก', async () => {
+  const f = await passwordChangeFixture();
+  const result = await f.store.changePassword('old-password-1', 'new-password-2', {
+    keepSessionToken: f.caller,
+    revokeDevices: true,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.ok ? result.revokedDeviceCount : -1, 2);
+  assert.equal(f.store.verifyDeviceToken(f.devA), null);
+  assert.equal(f.store.verifyDeviceToken(f.devB), null);
+  assert.equal(await f.store.verifySession(f.caller), true);
+  assert.equal(await f.store.verifySession(f.other), false);
+  const settings = await f.store.getSettings();
+  assert.equal(await verifyPasswordAsync('new-password-2', settings.passwordHash || '', settings.passwordSalt || ''), true);
+});
+
+test('H1-12 (ข) settings path หลุด allowed roots: SETTINGS_INVALID_PATH และไม่มีอะไรถูกแตะ', async () => {
+  const f = await passwordChangeFixture();
+  const settingsFile = path.join(f.dir, 'settings.json');
+  const before = JSON.parse(await readFile(settingsFile, 'utf8'));
+  const outside = await tempDir();
+  await writeFile(settingsFile, JSON.stringify({ ...before, optionsPath: path.join(outside, 'options.json') }, null, 2));
+  const bytesBefore = await readFile(settingsFile, 'utf8');
+
+  const result = await f.store.changePassword('old-password-1', 'new-password-2', {
+    keepSessionToken: f.caller,
+    revokeDevices: true,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? '' : result.code, 'SETTINGS_INVALID_PATH');
+  assert.equal(await readFile(settingsFile, 'utf8'), bytesBefore);
+  assert.notEqual(f.store.verifyDeviceToken(f.devA), null);
+  assert.notEqual(f.store.verifyDeviceToken(f.devB), null);
+  assert.equal(await f.store.verifySession(f.caller), true);
+  assert.equal(await f.store.verifySession(f.other), true);
+});
+
+test('H1-12 (ค) devices.json เสียหายตอน preflight: DEVICES_READ_FAILED และรหัสเดิมยังอยู่', async () => {
+  const f = await passwordChangeFixture();
+  const original = fs.readFileSync;
+  (fs as any).readFileSync = (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('devices.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return (original as any)(file, ...args);
+  };
+  try {
+    const result = await f.store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: f.caller,
+      revokeDevices: true,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.ok ? '' : result.code, 'DEVICES_READ_FAILED');
+  } finally {
+    (fs as any).readFileSync = original;
+  }
+  const settings = await f.store.getSettings();
+  assert.equal(await verifyPasswordAsync('old-password-1', settings.passwordHash || '', settings.passwordSalt || ''), true);
+  assert.notEqual(f.store.verifyDeviceToken(f.devA), null);
+  assert.equal(await f.store.verifySession(f.other), true);
+});
+
+test('H1-12 (ง) sessions.json เขียนล้มเหลว: SESSIONS_REVOKE_FAILED + กู้รหัสเดิม/อุปกรณ์ครบ', async () => {
+  const f = await passwordChangeFixture();
+  const restore = denySessionsWrites();
+  let result;
+  try {
+    result = await f.store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: f.caller,
+      revokeDevices: true,
+    });
+  } finally {
+    restore();
+  }
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? '' : result.code, 'SESSIONS_REVOKE_FAILED');
+  assert.deepEqual(result.ok ? undefined : result.rollback, {
+    passwordRestored: true,
+    devicesRestored: 'restored',
+    preservedConcurrentRevocations: 0,
+  });
+  const settings = await f.store.getSettings();
+  assert.equal(await verifyPasswordAsync('old-password-1', settings.passwordHash || '', settings.passwordSalt || ''), true);
+  assert.equal(await verifyPasswordAsync('new-password-2', settings.passwordHash || '', settings.passwordSalt || ''), false);
+  assert.notEqual(f.store.verifyDeviceToken(f.devA), null);
+  assert.notEqual(f.store.verifyDeviceToken(f.devB), null);
+});
+
+test('H1-12 (จ) revoke รายเครื่องแทรกระหว่างเขียน settings: devA ไม่ถูกคืนชีพ', async () => {
+  const f = await passwordChangeFixture();
+  const originalFspWrite = (fsp as any).writeFile;
+  let injected = false;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (!injected && String(file).includes('settings.json')) {
+      injected = true;
+      assert.equal(f.store.revokePairedDevice(f.devAId), true);
+    }
+    if (String(file).includes('sessions.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return originalFspWrite(file, ...args);
+  };
+  let result;
+  try {
+    result = await f.store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: f.caller,
+      revokeDevices: true,
+    });
+  } finally {
+    (fsp as any).writeFile = originalFspWrite;
+  }
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? '' : result.code, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(f.store.verifyDeviceToken(f.devA), null, 'devA ต้องไม่ถูก rollback คืนชีพ');
+  assert.notEqual(f.store.verifyDeviceToken(f.devB), null);
+  const settings = await f.store.getSettings();
+  assert.equal(await verifyPasswordAsync('old-password-1', settings.passwordHash || '', settings.passwordSalt || ''), true);
+});
+
+test('H1-12 (จ) revoke รายเครื่องแทรกระหว่างล้าง sessions: preservedConcurrentRevocations = 1', async () => {
+  const f = await passwordChangeFixture();
+  const restore = denySessionsWrites(() => {
+    assert.equal(f.store.revokePairedDevice(f.devAId), true);
+  });
+  let result;
+  try {
+    result = await f.store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: f.caller,
+      revokeDevices: true,
+    });
+  } finally {
+    restore();
+  }
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? '' : result.code, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(result.ok ? -1 : result.rollback?.preservedConcurrentRevocations, 1);
+  assert.equal(f.store.verifyDeviceToken(f.devA), null, 'devA ต้องไม่ถูกคืนชีพ');
+  assert.notEqual(f.store.verifyDeviceToken(f.devB), null);
+});
+
+test('H1-12 (ฉ) sessions ล้มเหลว + กู้ devices ไม่ได้ แต่กู้รหัสเดิมสำเร็จ: ROLLBACK_PARTIAL', async () => {
+  const f = await passwordChangeFixture();
+  const restoreSessions = denySessionsWrites();
+  const originalSyncWrite = fs.writeFileSync;
+  let devicesWrites = 0;
+  (fs as any).writeFileSync = (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('devices.json')) {
+      devicesWrites += 1;
+      if (devicesWrites > 1) {
+        const error: NodeJS.ErrnoException = new Error('denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+    }
+    return (originalSyncWrite as any)(file, ...args);
+  };
+  let result;
+  try {
+    result = await f.store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: f.caller,
+      revokeDevices: true,
+    });
+  } finally {
+    restoreSessions();
+    (fs as any).writeFileSync = originalSyncWrite;
+  }
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? '' : result.code, 'ROLLBACK_PARTIAL');
+  assert.equal(result.ok ? '' : result.causeCode, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(result.ok ? undefined : result.rollback?.passwordRestored, true);
+  assert.equal(result.ok ? undefined : result.rollback?.devicesRestored, 'failed');
+  const settings = await f.store.getSettings();
+  assert.equal(await verifyPasswordAsync('old-password-1', settings.passwordHash || '', settings.passwordSalt || ''), true);
+  assert.equal(await verifyPasswordAsync('new-password-2', settings.passwordHash || '', settings.passwordSalt || ''), false);
+});
+
+test('H1-12 (ฉ) sessions ล้มเหลว + กู้รหัสเดิมไม่ได้: ROLLBACK_FAILED', async () => {
+  const f = await passwordChangeFixture();
+  const originalFspWrite = (fsp as any).writeFile;
+  let settingsWrites = 0;
+  (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
+    if (String(file).includes('sessions.json')) {
+      const error: NodeJS.ErrnoException = new Error('denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    if (String(file).includes('settings.json')) {
+      settingsWrites += 1;
+      if (settingsWrites > 1) {
+        const error: NodeJS.ErrnoException = new Error('denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+    }
+    return originalFspWrite(file, ...args);
+  };
+  let result;
+  try {
+    result = await f.store.changePassword('old-password-1', 'new-password-2', {
+      keepSessionToken: f.caller,
+      revokeDevices: true,
+    });
+  } finally {
+    (fsp as any).writeFile = originalFspWrite;
+  }
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? '' : result.code, 'ROLLBACK_FAILED');
+  assert.equal(result.ok ? '' : result.causeCode, 'SESSIONS_REVOKE_FAILED');
+  assert.equal(result.ok ? undefined : result.rollback?.passwordRestored, false);
 });
 
 // R3-#2: Store ที่ชี้ DATA_DIR ผ่าน Windows junction alias ต้องใช้คิว session เดียวกับโฟลเดอร์จริง

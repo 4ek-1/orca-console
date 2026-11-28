@@ -29,6 +29,8 @@ import {
   type OptionsPayload,
   type WarningItem,
   type ChangePasswordOptions,
+  type ChangePasswordResult,
+  type ChangePasswordRollbackStatus,
 } from './types';
 import {
   defaultProfile as buildDefaultProfile,
@@ -69,6 +71,13 @@ function assertPasswordLength(password: string): void {
   if (typeof password !== 'string' || password.length < PASSWORD_MIN_LEN || password.length > PASSWORD_MAX_LEN) {
     throw new Error(`รหัสผ่านต้องมี ${PASSWORD_MIN_LEN}..${PASSWORD_MAX_LEN} ตัวอักษร`);
   }
+}
+
+function changePasswordFailure(
+  code: Exclude<ChangePasswordResult, { ok: true }>['code'],
+  message: string,
+): ChangePasswordResult {
+  return { ok: false, code, message };
 }
 
 export function sha256Hex(value: string): string {
@@ -223,7 +232,13 @@ export class Store {
   readonly root: string;
   private settingsCorrupt = false;
   private setupQueue: Promise<unknown> = Promise.resolve();
+  private passwordChangeQueue: Promise<unknown> = Promise.resolve();
   private pendingPairing: { codeHash: Buffer; expiresAt: number } | null = null;
+  /**
+   * สถานะธุรกรรม changePassword ที่กำลังเพิกถอนอุปกรณ์แบบ bulk อยู่ (null = ไม่มี)
+   * ใช้บันทึก id ที่ถูกเพิกถอนรายเครื่องแทรกระหว่างทาง เพื่อไม่ให้ rollback คืนชีพอุปกรณ์นั้น
+   */
+  private activePasswordChangeRevocation: { snapshot: PairedDeviceRecord[]; tombstoneIds: Set<string> } | null = null;
 
   constructor(root: string = defaultDataDir()) {
     this.root = path.resolve(root);
@@ -451,77 +466,214 @@ export class Store {
   }
 
   /**
-   * เปลี่ยนรหัสผ่าน: async scrypt + ล้างเซสชันรหัสผ่านอื่น (คงเซสชันผู้เรียกถ้าระบุ)
-   * และเพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดเมื่อ `revokeDevices` (ติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
-   *
-   * ลำดับที่บังคับ: ตรวจ/เตรียมทุกอย่างที่ "ปฏิเสธได้" ให้ผ่านก่อน (รหัสเดิม, ขอบเขตไฟล์ settings,
-   * อ่าน devices.json ได้) → เขียนรหัสใหม่ → เพิกถอนอุปกรณ์ → ล้างเซสชัน
-   * เพื่อให้คำขอที่ถูกปฏิเสธไม่ทิ้งผลข้างเคียง (ห้ามเพิกถอนมือถือก่อน validation ผ่าน)
-   * และถ้าขั้นหลังการเขียนรหัสล้มเหลว จะย้อนรหัสเดิม/devices.json ให้ผลลัพธ์ทั้งชุดสำเร็จหรือไม่เกิดเลย
+   * เปลี่ยนรหัสผ่านแบบ all-or-nothing (03 §3.4.1, 04 H1-12):
+   * Preflight → Commit 1 (settings.json) → Commit 2 (ล้าง devices.json) → Commit 3 (sessions.json)
+   * ถ้า Commit 2/3 ล้มเหลว จะ Rollback แยก try/catch อิสระ: R1 กู้รหัสเดิมก่อนเสมอ
+   * แล้ว R2 กู้เฉพาะอุปกรณ์ที่ไม่อยู่ใน tombstone (ไม่คืนชีพอุปกรณ์ที่ถูกเพิกถอนรายเครื่องแทรก)
+   * และคืน ChangePasswordResult พร้อมรหัสสาเหตุให้ W3 — ไม่โยน Error เปล่า
+   * (ยกเว้น SettingsCorruptError ตอนอ่าน settings.json ซึ่งต้องคงไว้เพื่อ fail-closed 503)
    */
   async changePassword(
     currentPassword: string,
     newPassword: string,
     options: ChangePasswordOptions = {},
-  ): Promise<boolean> {
-    const settings = await this.getSettings();
-    if (!settings.passwordHash || !settings.passwordSalt) return false;
-    if (!(await verifyPasswordAsync(currentPassword, settings.passwordHash, settings.passwordSalt))) return false;
-    assertPasswordLength(newPassword);
-    const { hash, salt } = await hashPasswordAsync(newPassword);
+  ): Promise<ChangePasswordResult> {
+    const run = this.passwordChangeQueue.then(() =>
+      this.changePasswordCritical(currentPassword, newPassword, options),
+    );
+    this.passwordChangeQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
-    // --- ตรวจทุกเงื่อนไขที่ปฏิเสธได้ก่อนแตะ settings/devices/sessions (all-or-nothing) ---
-    const next = this.composeSettings(settings, { passwordHash: hash, passwordSalt: salt });
-    // ใช้ validator ชุดเดียวกับ saveSettings: path ที่หลุด allowed roots ต้องโยนที่นี่ ก่อนเพิกถอนใด ๆ
-    this.assertSettingsPathsAllowed(next);
-    let devicesSnapshot: DevicesFile | null = null;
+  private async changePasswordCritical(
+    currentPassword: string,
+    newPassword: string,
+    options: ChangePasswordOptions,
+  ): Promise<ChangePasswordResult> {
+    // --- Preflight: ห้ามเขียนไฟล์ใด ---
+    const settings = await this.getSettings();
+    if (!settings.passwordHash || !settings.passwordSalt) {
+      return changePasswordFailure('PASSWORD_NOT_SET', 'ยังไม่ได้ตั้งรหัสผ่านสำหรับเครื่องนี้ กรุณาตั้งรหัสผ่านก่อน');
+    }
+    if (!(await verifyPasswordAsync(currentPassword, settings.passwordHash, settings.passwordSalt))) {
+      return changePasswordFailure('INVALID_CURRENT_PASSWORD', 'รหัสผ่านปัจจุบันไม่ถูกต้อง');
+    }
+    if (
+      typeof newPassword !== 'string'
+      || newPassword.length < PASSWORD_MIN_LEN
+      || newPassword.length > PASSWORD_MAX_LEN
+    ) {
+      return changePasswordFailure(
+        'INVALID_NEW_PASSWORD',
+        `รหัสผ่านใหม่ต้องมี ${PASSWORD_MIN_LEN}..${PASSWORD_MAX_LEN} ตัวอักษร`,
+      );
+    }
+    const { hash, salt } = await hashPasswordAsync(newPassword);
+    let next: Settings;
+    try {
+      next = this.composeSettings(settings, { passwordHash: hash, passwordSalt: salt });
+      this.assertSettingsPathsAllowed(next);
+    } catch {
+      return changePasswordFailure(
+        'SETTINGS_INVALID_PATH',
+        'ที่อยู่ไฟล์ใน settings.json ไม่ถูกต้องหรืออยู่นอกโฟลเดอร์ที่อนุญาต (รหัสผ่านยังไม่ถูกเปลี่ยน)',
+      );
+    }
     if (options.revokeDevices) {
       try {
-        devicesSnapshot = this.readDevices();
+        this.readDevices();
       } catch {
-        // อ่าน devices.json ไม่ได้ = เพิกถอนไม่ได้ → ไม่เริ่มเปลี่ยนอะไรเลย
-        return false;
+        return changePasswordFailure(
+          'DEVICES_READ_FAILED',
+          'อ่านไฟล์ devices.json ไม่ได้ จึงยังไม่เพิกถอนอุปกรณ์และยังไม่เปลี่ยนรหัสผ่าน',
+        );
       }
     }
 
-    // --- commit: เขียนรหัสใหม่ก่อน (ขั้นนี้ล้มเหลว = ยังไม่มีผลข้างเคียงอื่นให้ย้อน) ---
-    await this.writeSettingsAndSync(next);
+    // --- Commit 1: เขียนรหัสใหม่ (ล้มเหลว = ยังไม่ได้แตะ devices/sessions) ---
+    const previousCreds = { passwordHash: settings.passwordHash, passwordSalt: settings.passwordSalt };
+    try {
+      await this.writeSettingsAndSync(next);
+    } catch {
+      return changePasswordFailure(
+        'SETTINGS_WRITE_FAILED',
+        'เขียนรหัสผ่านใหม่ลง settings.json ไม่สำเร็จ (รหัสผ่านยังไม่ถูกเปลี่ยน)',
+      );
+    }
 
     let devicesRevoked = false;
+    let revokedDeviceCount = 0;
+    let causeCode: 'DEVICES_REVOKE_FAILED' | 'SESSIONS_REVOKE_FAILED' | null = null;
+
     try {
+      // --- Commit 2: อ่าน devices.json สดใหม่หลัง await แล้วล้าง (ห้ามใช้ snapshot จาก preflight) ---
       if (options.revokeDevices) {
-        this.revokeAllPairedDevices();
-        devicesRevoked = true;
-      }
-      await this.revokeAllSessionsExcept(options.keepSessionToken);
-      return true;
-    } catch {
-      // ขั้นหลังเขียนรหัสล้มเหลว → ย้อนทุกอย่างเพื่อไม่ให้เหลือสถานะครึ่งเดียวหรือ sign-out ที่อธิบายไม่ได้
-      if (devicesRevoked && devicesSnapshot) {
+        let fresh: DevicesFile | null = null;
         try {
-          this.writeDevices(devicesSnapshot);
+          fresh = this.readDevices();
         } catch {
-          throw new Error('เปลี่ยนรหัสผ่านไม่สำเร็จ และกู้คืนรายการอุปกรณ์ที่จับคู่ไม่สำเร็จ กรุณาตรวจสอบ devices.json');
+          causeCode = 'DEVICES_REVOKE_FAILED';
+        }
+        if (fresh !== null && causeCode === null) {
+          this.activePasswordChangeRevocation = {
+            snapshot: fresh.devices.slice(),
+            tombstoneIds: new Set<string>(),
+          };
+          if (fresh.devices.length > 0) {
+            try {
+              this.writeDevices({ schemaVersion: 1, devices: [] });
+              devicesRevoked = true;
+              revokedDeviceCount = fresh.devices.length;
+            } catch {
+              causeCode = 'DEVICES_REVOKE_FAILED';
+            }
+          }
         }
       }
-      if (!(await this.restoreStoredCredentials(settings))) {
-        throw new Error('เปลี่ยนรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json');
+
+      // --- Commit 3: ล้างเซสชันรหัสผ่านอื่น (คง token ผู้เรียกถ้าระบุ) ---
+      if (causeCode === null) {
+        try {
+          await this.revokeAllSessionsExcept(options.keepSessionToken);
+        } catch {
+          causeCode = 'SESSIONS_REVOKE_FAILED';
+        }
       }
-      return false;
+
+      if (causeCode === null) return { ok: true, revokedDeviceCount };
+      return await this.rollbackPasswordChange(previousCreds, causeCode, devicesRevoked);
+    } finally {
+      this.activePasswordChangeRevocation = null;
     }
   }
 
+  /** R1 → R2 (try/catch อิสระ) แล้วคืนผลตาม R3 — ห้าม throw ออกไปให้ W3 เดาสาเหตุ */
+  private async rollbackPasswordChange(
+    previousCreds: { passwordHash?: string; passwordSalt?: string },
+    causeCode: 'DEVICES_REVOKE_FAILED' | 'SESSIONS_REVOKE_FAILED',
+    devicesRevoked: boolean,
+  ): Promise<ChangePasswordResult> {
+    const transaction = this.activePasswordChangeRevocation;
+    const snapshot = transaction?.snapshot ?? [];
+    const tombstones = transaction?.tombstoneIds ?? new Set<string>();
+    const details: string[] = [];
+    const rollback: ChangePasswordRollbackStatus = {
+      passwordRestored: false,
+      devicesRestored: 'not_needed',
+      preservedConcurrentRevocations: 0,
+    };
+
+    // R1 — กู้รหัสผ่านเดิมก่อนเสมอ (independent try/catch)
+    try {
+      rollback.passwordRestored = await this.restoreStoredCredentials(previousCreds);
+    } catch {
+      rollback.passwordRestored = false;
+    }
+    if (!rollback.passwordRestored) details.push('กู้คืนรหัสผ่านเดิมลง settings.json ไม่สำเร็จ');
+
+    // R2 — กู้เฉพาะอุปกรณ์ที่ไม่อยู่ใน tombstone + รวมอุปกรณ์ที่จับคู่เพิ่มระหว่างทาง
+    if (devicesRevoked) {
+      const restorable = snapshot.filter((device) => !tombstones.has(device.id));
+      rollback.preservedConcurrentRevocations = snapshot.length - restorable.length;
+      try {
+        let current: DevicesFile | null = null;
+        try {
+          current = this.readDevices();
+        } catch {
+          current = null;
+        }
+        const merged = restorable.slice();
+        const seen = new Set(merged.map((device) => device.id));
+        if (current) {
+          for (const device of current.devices) {
+            if (tombstones.has(device.id) || seen.has(device.id)) continue;
+            merged.push(device);
+            seen.add(device.id);
+          }
+        }
+        this.writeDevices({ schemaVersion: 1, devices: merged });
+        rollback.devicesRestored = 'restored';
+      } catch {
+        rollback.devicesRestored = 'failed';
+        details.push('กู้คืนรายการอุปกรณ์ที่จับคู่ใน devices.json ไม่สำเร็จ');
+      }
+    }
+    if (details.length > 0) rollback.details = details;
+
+    // R3 — เลือก code จากผล rollback จริง
+    if (!rollback.passwordRestored) {
+      return {
+        ok: false,
+        code: 'ROLLBACK_FAILED',
+        causeCode,
+        message: 'เปลี่ยนรหัสผ่านไม่สำเร็จ และกู้คืนรหัสผ่านเดิมไม่สำเร็จ กรุณาตรวจสอบ settings.json',
+        rollback,
+      };
+    }
+    if (rollback.devicesRestored === 'failed') {
+      return {
+        ok: false,
+        code: 'ROLLBACK_PARTIAL',
+        causeCode,
+        message: 'เปลี่ยนรหัสผ่านไม่สำเร็จ และกู้คืนรายการอุปกรณ์ได้เพียงบางส่วน รหัสผ่านเดิมยังใช้งานได้',
+        rollback,
+      };
+    }
+    const message = causeCode === 'DEVICES_REVOKE_FAILED'
+      ? 'เพิกถอนอุปกรณ์ที่จับคู่ไม่สำเร็จ จึงย้อนรหัสผ่านเดิมแล้ว'
+      : 'ล้างเซสชันรหัสผ่านอื่นไม่สำเร็จ จึงย้อนรหัสผ่านเดิมและอุปกรณ์ที่จับคู่แล้ว';
+    return { ok: false, code: causeCode, message, causeCode, rollback };
+  }
+
   /** ย้อน credential เดิมหลัง commit ล้มเหลว — อ่าน settings ล่าสุดแล้วแก้เฉพาะ hash/salt (ไม่ทับฟิลด์อื่น) */
-  private async restoreStoredCredentials(previous: Settings): Promise<boolean> {
+  private async restoreStoredCredentials(previous: { passwordHash?: string; passwordSalt?: string }): Promise<boolean> {
     try {
       const current = await this.getSettings();
-      const restored: Settings = {
-        ...current,
-        passwordHash: previous.passwordHash,
-        passwordSalt: previous.passwordSalt,
-      };
+      const restored: Settings = { ...current };
       if (previous.passwordHash === undefined) delete restored.passwordHash;
+      else restored.passwordHash = previous.passwordHash;
       if (previous.passwordSalt === undefined) delete restored.passwordSalt;
+      else restored.passwordSalt = previous.passwordSalt;
       await this.atomicWrite(this.file('settings.json'), JSON.stringify(restored, null, 2));
       return true;
     } catch {
@@ -953,9 +1105,19 @@ export class Store {
     } catch {
       return false;
     }
+    const transaction = this.activePasswordChangeRevocation;
+    const inSnapshot = transaction?.snapshot.some((record) => record.id === deviceId) === true;
     const before = file.devices.length;
     file.devices = file.devices.filter((record) => record.id !== deviceId);
-    if (file.devices.length === before) return false;
+    const removed = file.devices.length !== before;
+    if (transaction && (removed || inSnapshot)) {
+      // บันทึก tombstone ก่อนเขียน เพื่อให้ rollback ไม่คืนชีพอุปกรณ์นี้แม้เขียนล้มเหลว
+      transaction.tombstoneIds.add(deviceId);
+    }
+    if (!removed) {
+      // อุปกรณ์ถูกล้างแบบ bulk ไปแล้วในธุรกรรมนี้: ถ้าอยู่ใน snapshot ถือว่าเพิกถอนสำเร็จ
+      return transaction !== null && inSnapshot;
+    }
     this.writeDevices(file);
     return true;
   }
@@ -964,6 +1126,12 @@ export class Store {
     // อ่าน devices.json ไม่ได้ = ไม่รู้ว่าเพิกถอนครบหรือยัง → ต้องโยน error ไม่ใช่คืน 0 เงียบๆ
     const file = this.readDevices();
     const count = file.devices.length;
+    const transaction = this.activePasswordChangeRevocation;
+    if (transaction) {
+      // ทุก id ที่ bulk-clear ไปแล้วต้องไม่ถูก rollback คืนชีพ
+      for (const record of transaction.snapshot) transaction.tombstoneIds.add(record.id);
+      for (const record of file.devices) transaction.tombstoneIds.add(record.id);
+    }
     if (count) this.writeDevices({ schemaVersion: 1, devices: [] });
     return count;
   }
