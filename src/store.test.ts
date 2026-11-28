@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -1751,4 +1751,68 @@ test('Blocker 4: reset audit fails safe on read/write I/O errors and rotation pr
     exit1Code = typeof error.code === 'number' ? error.code : -1;
   }
   assert.equal(exit1Code, 1, 'AUDIT_UNAVAILABLE in CLI must return exit code 1');
+});
+
+test('Blocker 3: settings.lock recovers from a killed owner while respecting a live lock owner', async () => {
+  // (1) Killed owner leaves stranded settings.lock -> resetPassword recovers and succeeds
+  const killedDir = await tempDir();
+  const killedStore = new Store(killedDir);
+  await killedStore.init();
+  await killedStore.setupPasswordAtomic('stale-lock-pass-1');
+
+  const doomed = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const deadPid = doomed.pid!;
+  await writeFile(
+    path.join(killedDir, 'settings.lock'),
+    JSON.stringify({ pid: deadPid, token: 'killed-owner', createdAt: Date.now() }),
+    'utf8',
+  );
+  await new Promise<void>((resolve) => {
+    doomed.once('exit', () => resolve());
+    doomed.kill('SIGKILL');
+  });
+
+  const recovered = await killedStore.resetPassword({ trigger: 'tray-dialog', nowMs: 1_700_200_000_000 });
+  assert.equal(recovered.ok, true, 'reset must recover stale lock from dead process');
+  assert.equal(fs.existsSync(path.join(killedDir, 'settings.lock')), false);
+
+  // (2) Live owner holds settings.lock briefly -> resetPassword waits and succeeds once released
+  const liveDir = await tempDir();
+  const liveStore = new Store(liveDir);
+  await liveStore.init();
+  await liveStore.setupPasswordAtomic('live-lock-pass-1');
+
+  const holderScript =
+    'const fs=require("fs"),p=process.argv[1];' +
+    'fs.writeFileSync(p,JSON.stringify({pid:process.pid,token:"live-owner",createdAt:Date.now()}),{flag:"wx"});' +
+    'process.stdout.write("LOCKED\\n");' +
+    'setTimeout(()=>{try{fs.rmSync(p,{force:true});}catch{}process.exit(0);},180);';
+  const holder = spawn(process.execPath, ['-e', holderScript, path.join(liveDir, 'settings.lock')], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let holderStderr = '';
+  holder.stderr.on('data', (chunk) => { holderStderr += String(chunk); });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`holder timed out: ${holderStderr}`)), 5000);
+    holder.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`holder exited early (${code}): ${holderStderr}`));
+    });
+    holder.stdout.on('data', (chunk) => {
+      if (String(chunk).includes('LOCKED')) {
+        clearTimeout(timer);
+        holder.removeAllListeners('exit');
+        resolve();
+      }
+    });
+  });
+
+  const startedAt = Date.now();
+  const afterRelease = await liveStore.resetPassword({ trigger: 'tray-dialog', nowMs: 1_700_200_000_000 });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(afterRelease.ok, true, 'reset must succeed after live owner releases lock');
+  assert.ok(elapsedMs >= 100, `expected reset to wait for live holder, elapsed=${elapsedMs}ms`);
+  if (holder.exitCode === null) {
+    await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
+  }
 });

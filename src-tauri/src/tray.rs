@@ -163,10 +163,15 @@ pub fn refresh(app: &AppHandle) {
 
     let snapshot = server_manager::read_remote_access_snapshot(&server_manager::resolve_data_dir());
     let has_url = snapshot.active_url.is_some();
+    let running_port = app
+        .try_state::<crate::AppState>()
+        .map(|state| state.port.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(0);
+    let port = server_manager::restart_port(running_port, snapshot.port);
 
     let _ = handles
         .status
-        .set_text(format_status(snapshot.port, &snapshot.mode));
+        .set_text(format_status(port, &snapshot.mode));
     let _ = handles.copy.set_enabled(has_url);
     let _ = handles.copy.set_text(copy_link_label(has_url));
 

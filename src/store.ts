@@ -63,6 +63,18 @@ const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const CROCKFORD_CONFUSABLE: Record<string, string> = { O: '0', I: '1', L: '1' };
 const SECURITY_AUDIT_FILE = 'security-audit.jsonl';
 const SETTINGS_LOCK_FILE = 'settings.lock';
+const UNREADABLE_LOCK_STALE_MS = 5_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
 
 class SettingsLockTimeoutError extends Error {
   constructor() {
@@ -417,17 +429,67 @@ export class Store {
     });
   }
 
-  /** Cross-process lockfile `<DATA_DIR>/settings.lock` (wx, retry 20ms × 100 = 2s, ลบใน finally) */
+  /**
+   * ตรวจว่า settings.lock ที่ค้างอยู่เป็นของโปรเซสที่ตายไปแล้วหรือไม่ และลบอย่างปลอดภัย
+   * โดยไม่แตะ lock ของโปรเซสที่ยังมีชีวิตอยู่
+   */
+  private async tryRecoverStaleLock(lockPath: string): Promise<boolean> {
+    let raw: string;
+    try {
+      raw = await fsp.readFile(lockPath, 'utf8');
+    } catch {
+      return false;
+    }
+    let isStale = false;
+    try {
+      const parsed = JSON.parse(raw);
+      if (isObject(parsed) && typeof parsed.pid === 'number') {
+        isStale = !isProcessAlive(parsed.pid);
+      } else {
+        const stat = await fsp.stat(lockPath).catch(() => null);
+        isStale = Boolean(stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS);
+      }
+    } catch {
+      // ไฟล์อาจเพิ่งถูกสร้างและเจ้าของกำลังเขียน metadata — ถือว่าค้างเฉพาะเมื่ออายุเกิน grace period
+      const stat = await fsp.stat(lockPath).catch(() => null);
+      isStale = Boolean(stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS);
+    }
+    if (!isStale) return false;
+    // ยืนยันว่าเนื้อหาไม่เปลี่ยนก่อนลบ เพื่อไม่ให้ลบ lock ที่โปรเซสใหม่เพิ่งสร้างแทน
+    const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
+    if (current !== raw) return false;
+    const stalePath = `${lockPath}.stale.${randomBytes(4).toString('hex')}`;
+    try {
+      await fsp.rename(lockPath, stalePath);
+      await fsp.rm(stalePath, { force: true }).catch(() => undefined);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Cross-process lockfile `<DATA_DIR>/settings.lock` (wx + owner PID metadata + stale-lock recovery) */
   private async withSettingsLock<T>(task: () => Promise<T>): Promise<T> {
     await fsp.mkdir(this.root, { recursive: true });
     const lockPath = this.file(SETTINGS_LOCK_FILE);
+    const lockToken = randomBytes(8).toString('hex');
+    const lockBody = JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() });
     let lock: FileHandle | null = null;
     for (let attempt = 0; attempt < 100 && !lock; attempt += 1) {
       try {
         lock = await fsp.open(lockPath, 'wx');
+        await lock.writeFile(lockBody, 'utf8');
       } catch (error) {
+        if (lock) {
+          await lock.close().catch(() => undefined);
+          await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+          lock = null;
+        }
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        const recovered = await this.tryRecoverStaleLock(lockPath);
+        if (!recovered) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
       }
     }
     if (!lock) throw new SettingsLockTimeoutError();
@@ -435,7 +497,10 @@ export class Store {
       return await task();
     } finally {
       await lock.close().catch(() => undefined);
-      await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+      const current = await fsp.readFile(lockPath, 'utf8').catch(() => null);
+      if (current === lockBody) {
+        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+      }
     }
   }
 

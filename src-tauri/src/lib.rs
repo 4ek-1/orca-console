@@ -562,7 +562,8 @@ pub fn prompt_password_reset(app: AppHandle) {
             eprintln!("cannot create data dir before reset: {error}");
         }
 
-        // 1. หยุด Node child เดิมเพื่อกันสถานะค้างในหน่วยความจำแข่งกับการรีเซ็ต
+        // 1. จดจำพอร์ตที่กำลังฟังอยู่จริง แล้วหยุด Node child เดิมเพื่อกันสถานะค้างแข่งกับการรีเซ็ต
+        let existing_port = app.state::<AppState>().port.load(Ordering::SeqCst);
         {
             let state = app.state::<AppState>();
             let mut guard = state
@@ -572,12 +573,12 @@ pub fn prompt_password_reset(app: AppHandle) {
             server_manager::stop_child(&mut guard);
         }
 
-        // 2. รันตัวช่วยรีเซ็ตออฟไลน์ (ไม่ผ่าน HTTP และไม่แตะ devices.json)
+        // 2. รันตัวช่วยรีเซ็ตออฟไลน์ (ไม่ผ่าน HTTP และไม่แตะ devices.json; กู้ stale settings.lock ได้ถ้า child ถูกหยุดกลางทาง)
         let reset_result = server_manager::run_reset_password_cli(&node, &entry, &data_dir);
 
-        // 3. เริ่ม Node Backend ใหม่เสมอเพื่อให้หน้าต่างยังทำงานต่อได้
+        // 3. เริ่ม Node Backend ใหม่บนพอร์ตเดิมที่กำลังฟังอยู่ (ไม่สลับไปพอร์ตที่เพิ่งแก้ใน settings.json เพื่อไม่ให้หลุดจากอุโมงค์ระยะไกล)
         let snapshot = server_manager::read_remote_access_snapshot(&data_dir);
-        let port = snapshot.port;
+        let port = server_manager::restart_port(existing_port, snapshot.port);
         let restart_ok = match server_manager::spawn_server(&node, &entry, port, &data_dir) {
             Ok(child) => {
                 {

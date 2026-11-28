@@ -616,6 +616,17 @@ pub fn stop_child(child: &mut Option<Child>) {
     }
 }
 
+/// เลือกพอร์ตสำหรับรีสตาร์ทหลังรีเซ็ตรหัสผ่าน: คงพอร์ตที่กำลังฟังอยู่เดิมเพื่อไม่ให้หลุดจากอุโมงค์ระยะไกล
+pub fn restart_port(existing_port: u16, fallback_port: u16) -> u16 {
+    if existing_port > 0 {
+        existing_port
+    } else if fallback_port > 0 {
+        fallback_port
+    } else {
+        DEFAULT_PORT
+    }
+}
+
 /// ผลลัพธ์จากการรันตัวช่วยรีเซ็ตรหัสผ่านออฟไลน์ (`dist/reset-password-cli.js`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetCliOutcome {
@@ -1328,6 +1339,99 @@ mod tests {
         assert!(!second.ok);
         assert_eq!(second.code.as_deref(), Some("RESET_RATE_LIMITED"));
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restart_port_preserves_existing_listen_port_over_staged_settings_port() {
+        assert_eq!(restart_port(3000, 4567), 3000);
+        assert_eq!(restart_port(4123, 3000), 4123);
+        assert_eq!(restart_port(0, 4567), 4567);
+        assert_eq!(restart_port(0, 0), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn tray_reset_recovers_stranded_settings_lock_and_restarts_on_existing_port() {
+        let Ok(node) = find_node() else {
+            eprintln!("skip: Node 22+ not available in the standard installation directory");
+            return;
+        };
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let server_js = repo_root.join("dist").join("server.js");
+        if reset_cli_entry(&server_js).is_none() {
+            eprintln!("skip: dist/reset-password-cli.js not built yet");
+            return;
+        }
+        let dir = temp_dir("tray-stale-lock-restart");
+        // จองพอร์ต loopback ชั่วคราวแล้วปล่อยเพื่อจำลองพอร์ตที่เซิร์ฟเวอร์เดิมฟังอยู่จริง
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+        let existing_port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        // settings.json มี staged port ต่างจาก existing_port
+        let staged_port = if existing_port == 54321 { 54322 } else { 54321 };
+        let settings = serde_json::json!({
+            "schemaVersion": 2,
+            "optionsPath": dir.join("options.json"),
+            "sundayThresholdsPath": dir.join("thresholds.json"),
+            "sundayLatestReadingPath": dir.join("latest.json"),
+            "coordinatorProvider": "claude",
+            "passwordHash": "a".repeat(128),
+            "passwordSalt": "b".repeat(32),
+            "auth": { "requirePasswordOnPc": true },
+            "server": { "port": staged_port, "bindHost": "127.0.0.1" },
+            "remoteAccess": {
+                "mode": "off",
+                "preferredMode": "tailscale-funnel",
+                "tailscaleFunnel": { "url": "" },
+                "tailscaleServe": { "url": "" },
+                "cloudflareTunnel": { "configured": false, "hostname": "", "tunnelName": "", "accessConfigured": false }
+            },
+            "desktop": { "autoStart": true, "minimizeToTray": true, "autoCheckUpdates": true },
+            "globalBlocked": []
+        });
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+
+        // จำลอง child process ที่กำลังถือ settings.lock แล้วถูก Tray เรียก stop_child ทันที
+        let mut child = node_command(&node.program)
+            .args(["-e", "setInterval(()=>{}, 1000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lock holder");
+        let holder_pid = child.id();
+        fs::write(
+            dir.join("settings.lock"),
+            serde_json::json!({ "pid": holder_pid, "token": "dead-holder", "createdAt": 1000 }).to_string(),
+        )
+        .unwrap();
+
+        let mut slot = Some(child);
+        stop_child(&mut slot);
+        assert!(dir.join("settings.lock").exists(), "stranded lockfile remains after forced kill");
+
+        // CLI ต้องกู้คืน stale settings.lock ของ child ที่ตายแล้วได้และรีเซ็ตสำเร็จ (exit 0)
+        let outcome = run_reset_password_cli(&node, &server_js, &dir).expect("reset after stop_child");
+        assert_eq!(outcome.exit_code, 0);
+        assert!(outcome.ok);
+        assert!(!dir.join("settings.lock").exists(), "settings.lock cleaned up after reset");
+
+        // รีสตาร์ทต้องใช้พอร์ตเดิม existing_port ไม่ใช่ staged_port ใน settings.json
+        let snapshot = read_remote_access_snapshot(&dir);
+        assert_eq!(snapshot.port, staged_port);
+        let chosen_port = restart_port(existing_port, snapshot.port);
+        assert_eq!(chosen_port, existing_port);
+
+        let restarted = spawn_server(&node, &server_js, chosen_port, &dir).expect("restart on existing port");
+        let restart_slot = Mutex::new(Some(restarted));
+        assert_eq!(
+            wait_for_backend(&restart_slot, chosen_port, Duration::from_secs(5)),
+            HealthWait::Ready
+        );
+        let mut guard = restart_slot.lock().unwrap_or_else(|p| p.into_inner());
+        stop_child(&mut guard);
+        drop(guard);
         fs::remove_dir_all(&dir).ok();
     }
 }
