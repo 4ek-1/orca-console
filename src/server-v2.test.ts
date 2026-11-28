@@ -490,7 +490,7 @@ test('แก้ remoteAccess ผ่าน POST /api/settings จากมือ�
   assert.equal(response.status, 403);
 });
 
-test('เปลี่ยนรหัสผ่านจากมือถือที่จับคู่: ติ๊กแล้วผู้เรียกยังล็อกอิน แต่อุปกรณ์อื่นถูกเพิกถอน', async () => {
+test('เปลี่ยนรหัสผ่านจากมือถือ: ไม่ติ๊กสำเร็จ แต่ signOutAllDevices เป็นคำสั่ง PC-only (403)', async () => {
   const store = await tempStore();
   const base = await start(store);
   const desktopCookie = await setupPassword(base);
@@ -505,7 +505,7 @@ test('เปลี่ยนรหัสผ่านจากมือถือ�
   const initiatingToken = await pair('เบราว์เซอร์มือถือ');
   const secondPhoneToken = await pair('มือถือเครื่องที่สอง');
 
-  // Unchecked: the change-time checkbox is off, so both phones keep working.
+  // Unchecked from a paired phone: allowed, and both pairings keep working.
   const unchecked = await post(base, '/api/change-password', {
     currentPassword: PASSWORD,
     newPassword: 'phone-change-123',
@@ -516,30 +516,44 @@ test('เปลี่ยนรหัสผ่านจากมือถือ�
   assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 200);
   assert.equal((await fetch(`${base}/api/state`, { headers: bearer(secondPhoneToken) })).status, 200);
 
-  // Checked: every pairing credential is revoked, including the caller's own
-  // old one. The initiating browser is handed a fresh password session so the
-  // owner stays signed in on the device they used.
-  const checked = await post(base, '/api/change-password', {
+  // A password session for the remaining remote checks (the phone change
+  // revoked every old password session).
+  const desktopLogin = await login(base, 'phone-change-123');
+  assert.equal(desktopLogin.status, 200);
+  const desktop2 = (desktopLogin.headers.get('set-cookie') || '').split(';')[0];
+
+  // Checked from a paired phone through the proxy: refused, nothing revoked.
+  const checkedPhone = await post(base, '/api/change-password', {
     currentPassword: 'phone-change-123',
     newPassword: 'phone-change-456',
     revokePairedDevices: true,
-  }, { ...proxyHeaders, cookie: `orca_session=${initiatingToken}` });
-  assert.equal(checked.status, 200);
-  const setCookie = checked.headers.get('set-cookie') || '';
-  assert.match(setCookie, /orca_session=/);
-  assert.match(setCookie, /HttpOnly/);
-  assert.match(setCookie, /SameSite=Strict/);
-  assert.match(setCookie, /Secure/);
-  const issued = await checked.json();
-  assert.equal(issued.ok, true);
-  assert.equal(typeof issued.token, 'string');
-  const freshCookie = setCookie.split(';')[0];
-  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: freshCookie } })).status, 200);
-  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(issued.token) })).status, 200);
-  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: `orca_session=${initiatingToken}` } })).status, 401);
+  }, { ...proxyHeaders, ...bearer(initiatingToken) });
+  assert.equal(checkedPhone.status, 403);
+  assert.match((await checkedPhone.json()).error, /คอมหลัก|direct loopback/);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(secondPhoneToken) })).status, 200);
+
+  // Checked through the proxy with a password session (alias `allDevices`): 403.
+  const checkedProxy = await post(base, '/api/change-password', {
+    currentPassword: 'phone-change-123',
+    newPassword: 'phone-change-456',
+    allDevices: true,
+  }, { ...proxyHeaders, cookie: desktop2 });
+  assert.equal(checkedProxy.status, 403);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 200);
+  assert.equal((await login(base, 'phone-change-123')).status, 200);
+
+  // Checked on direct loopback: allowed, revokes every paired device.
+  const checkedDesktop = await post(base, '/api/change-password', {
+    currentPassword: 'phone-change-123',
+    newPassword: 'phone-change-456',
+    signOutAllDevices: true,
+  }, { cookie: desktop2 });
+  assert.equal(checkedDesktop.status, 200);
+  assert.equal((await checkedDesktop.json()).revokedDeviceCount, 2);
   assert.equal((await fetch(`${base}/api/state`, { headers: bearer(initiatingToken) })).status, 401);
-  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: `orca_session=${secondPhoneToken}` } })).status, 401);
-  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktopCookie } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: bearer(secondPhoneToken) })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktop2 } })).status, 200);
   assert.equal((await login(base, 'phone-change-456')).status, 200);
   assert.equal((await login(base, 'phone-change-123')).status, 401);
 });

@@ -591,6 +591,14 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
     || body?.allDevices === true;
   const callerIsPairedDevice = ctx.auth.method === 'device';
 
+  // Owner decision (28 Nov): signing out all paired devices is a PC-only action,
+  // exactly like POST /api/devices/revoke-all. A phone or proxied caller may
+  // still change the password, but only without this checkbox.
+  if (revokeDevices && !ctx.loopbackDirect) {
+    sendJson(ctx.res, 403, { error: 'คำสั่งนี้ทำได้เฉพาะบนเครื่องคอมหลัก (direct loopback) เท่านั้น' });
+    return;
+  }
+
   // The store performs the all-or-nothing transaction and returns the exact
   // failure code (§3.4.1). W3 maps that code directly — it must never re-check
   // the password to guess why the operation failed (a concurrent successful

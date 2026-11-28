@@ -298,6 +298,8 @@
   }
 
   function openChangePassword(app) {
+    // Owner decision: signing out every paired device is a PC-only action.
+    var canSignOutAllDevices = !!app.isLoopbackDirect;
     var body = '<form data-change-password-form novalidate>' +
       '<label class="field"><span>รหัสผ่านปัจจุบัน</span>' +
       '<input type="password" data-current-password autocomplete="current-password" required></label>' +
@@ -305,8 +307,11 @@
       '<input type="password" data-new-password autocomplete="new-password" minlength="8" maxlength="128" required></label>' +
       '<label class="field"><span>ยืนยันรหัสผ่านใหม่</span>' +
       '<input type="password" data-confirm-password autocomplete="new-password" minlength="8" maxlength="128" required></label>' +
-      '<label class="check"><input type="checkbox" data-revoke-paired>' +
-      '<span>ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย<br><span class="hint">ถ้าไม่ติ๊ก มือถือที่จับคู่ไว้จะใช้งานต่อได้ตามเดิม</span></span></label>' +
+      (canSignOutAllDevices
+        ? '<label class="check"><input type="checkbox" data-revoke-paired>' +
+          '<span>ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย<br><span class="hint">ถ้าไม่ติ๊ก มือถือที่จับคู่ไว้จะใช้งานต่อได้ตามเดิม</span></span></label>'
+        : '<p class="hint">การออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วยทำได้เฉพาะบนเครื่องคอมหลักเท่านั้น ' +
+          'จากมือถือคุณยังเปลี่ยนรหัสผ่านได้ แต่ต้องไม่เลือกตัวเลือกนี้</p>') +
       '<p class="form-error hidden" data-password-error></p>' +
       '</form>';
 
@@ -324,6 +329,7 @@
         var newPassword = form.querySelector('[data-new-password]').value;
         var confirmPassword = form.querySelector('[data-confirm-password]').value;
         var error = root.querySelector('[data-password-error]');
+        var revokePaired = form.querySelector('[data-revoke-paired]');
         function fail(message) { error.textContent = message; error.classList.remove('hidden'); return false; }
         if (!currentPassword) return fail('กรุณากรอกรหัสผ่านปัจจุบัน');
         if (newPassword.length < 8 || newPassword.length > 128) return fail('รหัสผ่านใหม่ต้องมี 8–128 ตัวอักษร');
@@ -331,7 +337,7 @@
         return {
           currentPassword: currentPassword,
           newPassword: newPassword,
-          signOutAllDevices: form.querySelector('[data-revoke-paired]').checked
+          signOutAllDevices: !!revokePaired && revokePaired.checked
         };
       }
     }).then(function (payload) {

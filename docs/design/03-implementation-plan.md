@@ -462,6 +462,8 @@ export interface AuthRateLimiter {
 | `GET /api/quota`, `POST /api/autopick/preview` | Authenticated | ตามเดิม | `QuotaSnapshot` / `AutoPickResult` | ใช้เกณฑ์ไดนามิกจากซันเดย์ |
 | `GET /api/backup/export`, `POST /api/backup/import` | Authenticated | ตามเดิม | ตามเดิม | ไม่รวม `sessions.json` และ `devices.json`; ตรวจ allowed paths ตอน import |
 
+**คำตัดสินเจ้าของ 28 พ.ย. — `signOutAllDevices` เป็นคำสั่ง PC-only:** ตัวเลือกนี้ (และ alias `revokePairedDevices` / `allDevices`) ใช้ได้เฉพาะ direct loopback เท่านั้น ถ้าส่งจากมือถือหรือผ่าน proxy ให้ตอบ **`403`** เหมือน `POST /api/devices/revoke-all`; การเปลี่ยนรหัสผ่านโดยไม่ส่งตัวเลือกนี้ยังทำได้จากมือถือ
+
 ### 3.4.4 สัญญาของ W5 (Tauri v2 Shell) ↔ Node Backend
 - ตรวจ `node.exe` >= 22 ก่อน spawn (ไม่พบ/เก่าเกินแสดง Native Windows Dialog ภาษาไทยพร้อม `https://nodejs.org/` **ห้ามปิดเงียบ**)
 - ส่ง env `HOST=127.0.0.1`, `PORT`, `DATA_DIR=%USERPROFILE%\.orca\console-data`, `ORCA_CONSOLE_MODE=desktop`
