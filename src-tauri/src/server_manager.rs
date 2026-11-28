@@ -9,7 +9,7 @@
 
 use std::env;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -247,6 +247,21 @@ pub fn simplify_path(path: &Path) -> PathBuf {
     dunce::simplified(path).to_path_buf()
 }
 
+/// ตรวจว่าพอร์ต loopback ว่างจริงก่อน spawn node.exe
+///
+/// ถ้ามีโปรเซสอื่น (เช่น `npm start` ที่ค้างอยู่ หรือ Backend ที่ไม่ได้ปิดสะอาด)
+/// ฟังพอร์ตนี้อยู่ ให้ล้มเหลวทันทีด้วย `AddrInUse` แล้วแสดง Dialog
+/// "เริ่มเซิร์ฟเวอร์ไม่สำเร็จ" — ห้ามเปิดหน้าต่างไปเกาะเซิร์ฟเวอร์ของคนอื่น
+pub fn ensure_port_available(port: u16) -> std::io::Result<()> {
+    // PORT=0 คือให้ OS เลือกพอร์ตเอง (ใช้ในเทสต์) จึงไม่มีอะไรต้องตรวจ
+    if port == 0 {
+        return Ok(());
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    drop(listener);
+    Ok(())
+}
+
 /// สั่งรัน Node Backend (ไม่เปิดหน้าต่างคอนโซล, ผูกกับ loopback เท่านั้น)
 pub fn spawn_server(
     node: &NodeInfo,
@@ -254,6 +269,8 @@ pub fn spawn_server(
     port: u16,
     data_dir: &Path,
 ) -> std::io::Result<Child> {
+    ensure_port_available(port)?;
+
     let entry = simplify_path(entry);
     let data_dir = simplify_path(data_dir);
     let work_dir = simplify_path(
@@ -413,31 +430,140 @@ pub enum HealthWait {
     Timeout,
 }
 
+/// เจ้าของพอร์ต loopback ที่กำลังฟังอยู่ (ใช้ยืนยันว่าเป็น child ของเรา ไม่ใช่เซิร์ฟเวอร์อื่น)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortOwner {
+    /// มี process PID นี้กำลัง LISTEN อยู่บน 127.0.0.1:<port>
+    Owned(u32),
+    /// ไม่มีใคร LISTEN อยู่ (ยังไม่ bind)
+    Missing,
+    /// ตรวจไม่ได้บนแพลตฟอร์มนี้ หรือระบบเรียก API ไม่สำเร็จ
+    Unknown,
+}
+
+/// หา PID ของโปรเซสที่กำลัง LISTEN บน 127.0.0.1:<port> (Windows: `GetExtendedTcpTable`)
+#[cfg(windows)]
+pub fn listening_port_owner(port: u16) -> PortOwner {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut size = 0_u32;
+    // เรียกครั้งแรกเพื่อขอขนาดตาราง (คาดหวัง ERROR_INSUFFICIENT_BUFFER)
+    let probe = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if probe != ERROR_INSUFFICIENT_BUFFER && probe != NO_ERROR {
+        return PortOwner::Unknown;
+    }
+    if size == 0 {
+        return PortOwner::Missing;
+    }
+
+    // ใช้ Vec<u32> เพื่อให้ buffer มี alignment เพียงพอสำหรับ MIB_TCPTABLE_OWNER_PID
+    let mut buffer = vec![0_u32; size.div_ceil(4) as usize];
+    let result = unsafe {
+        GetExtendedTcpTable(
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if result != NO_ERROR {
+        return PortOwner::Unknown;
+    }
+
+    let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+    let rows =
+        unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+    for row in rows {
+        // dwLocalPort เก็บแบบ network byte order ใน 16 บิตล่าง
+        let local_port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+        if local_port == port {
+            return PortOwner::Owned(row.dwOwningPid);
+        }
+    }
+    PortOwner::Missing
+}
+
+#[cfg(not(windows))]
+pub fn listening_port_owner(_port: u16) -> PortOwner {
+    PortOwner::Unknown
+}
+
+/// สถานะของ child process ของเรา ณ ขณะหนึ่ง
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Alive(u32),
+    Exited(Option<i32>),
+    Missing,
+}
+
+fn child_state(child: &Mutex<Option<Child>>) -> ChildState {
+    let mut guard = child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(Some(status)) => ChildState::Exited(status.code()),
+            Ok(None) => ChildState::Alive(child.id()),
+            Err(_) => ChildState::Exited(None),
+        },
+        None => ChildState::Missing,
+    }
+}
+
+/// จำนวน probe ที่ต้องผ่านติดกันเมื่อตรวจ PID เจ้าของพอร์ตไม่ได้
+const HEALTH_CONFIRMING_PROBES: u8 = 2;
+
 /// รอจนกว่า Backend ของเราจะตอบ Healthcheck, ออกก่อนกำหนดถ้า child ตาย หรือครบเวลา
+///
+/// กันการเปิดหน้าต่างไปเกาะเซิร์ฟเวอร์ของโปรเซสอื่น:
+/// - child ของเราต้องยังมีชีวิตอยู่ทั้งก่อนและหลังการยิง health check
+/// - ถ้าอ่านตาราง socket ได้ PID ที่ LISTEN บนพอร์ตนี้ต้องเป็น PID ของ child เท่านั้น
+///   (`PortOwner::Owned`) ไม่ใช่ของ `npm start`/โปรเซสอื่นที่ยึดพอร์ตไว้ก่อน
 pub fn wait_for_backend(child: &Mutex<Option<Child>>, port: u16, timeout: Duration) -> HealthWait {
     let deadline = Instant::now() + timeout;
+    let mut confirming_probes = 0_u8;
 
     loop {
-        // ตรวจว่า child ของเรายังมีชีวิตอยู่ก่อนเสมอ (กันเปิดหน้าต่างไปที่เซิร์ฟเวอร์อื่น)
-        let exited_code = {
-            let mut guard = child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.as_mut() {
-                Some(child) => match child.try_wait() {
-                    Ok(Some(status)) => Some(status.code()),
-                    Ok(None) | Err(_) => None,
-                },
-                None => None,
-            }
+        let child_pid = match child_state(child) {
+            ChildState::Alive(pid) => pid,
+            ChildState::Exited(code) => return HealthWait::ChildExited(code),
+            ChildState::Missing => return HealthWait::ChildExited(None),
         };
-        if let Some(code) = exited_code {
-            return HealthWait::ChildExited(code);
-        }
 
         if health_check_once(port) {
-            return HealthWait::Ready;
+            let owned_by_child = match listening_port_owner(port) {
+                PortOwner::Owned(pid) => pid == child_pid,
+                PortOwner::Missing => false,
+                PortOwner::Unknown => {
+                    confirming_probes = confirming_probes.saturating_add(1);
+                    confirming_probes >= HEALTH_CONFIRMING_PROBES
+                }
+            };
+            // ยืนยันซ้ำว่า child ยังไม่ตายตอนที่รับ health (กัน race ตอน node กำลัง EADDRINUSE)
+            if owned_by_child {
+                if let ChildState::Alive(_) = child_state(child) {
+                    return HealthWait::Ready;
+                }
+            }
+        } else {
+            confirming_probes = 0;
         }
+
         if Instant::now() >= deadline {
             return HealthWait::Timeout;
         }
@@ -457,6 +583,7 @@ pub fn stop_child(child: &mut Option<Child>) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -691,6 +818,122 @@ mod tests {
         match result {
             HealthWait::ChildExited(code) => assert_eq!(code, Some(3)),
             other => panic!("expected ChildExited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn port_check_rejects_a_listening_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let error = ensure_port_available(port).expect_err("busy port must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+
+        drop(listener);
+        ensure_port_available(port).expect("port must be free after the listener closed");
+    }
+
+    #[test]
+    fn spawn_server_fails_fast_when_port_is_occupied() {
+        // listener แปลกปลอมยึดพอร์ตไว้ก่อน (จำลอง `npm start` ที่ค้างอยู่)
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let dir = temp_dir("busy-port");
+        let node = NodeInfo {
+            program: PathBuf::from("definitely-not-a-real-node-binary"),
+            version: "v22.0.0".to_string(),
+            major: 22,
+        };
+
+        // ต้องล้มเหลวก่อนสั่ง spawn (ถ้า spawn ก่อนจะได้ NotFound ไม่ใช่ AddrInUse)
+        let error = spawn_server(&node, &dir.join("server.js"), port, &dir)
+            .expect_err("spawn must fail on an occupied port");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+
+        drop(listener);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn listening_port_owner_matches_the_listener_process() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        assert_eq!(
+            listening_port_owner(port),
+            PortOwner::Owned(std::process::id())
+        );
+        drop(listener);
+    }
+
+    /// regression: เซิร์ฟเวอร์แปลกปลอมยึดพอร์ตและตอบ health ถูกต้อง
+    /// แต่ child ของเราตายด้วย EADDRINUSE -> ต้องไม่รายงาน Ready (ห้ามเปิดหน้าต่างไปเกาะ)
+    #[test]
+    #[cfg(windows)]
+    fn foreign_listener_on_port_is_never_accepted() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind foreign mock");
+        let port = listener.local_addr().expect("local addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking foreign mock");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _peer)) => {
+                        let mut buffer = [0_u8; 1024];
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.read(&mut buffer);
+                        let body = format!(
+                            "{{\"ok\":true,\"version\":\"2.0.0\",\"mode\":\"desktop\",\"port\":{port},\"bindHost\":\"127.0.0.1\"}}"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // เซิร์ฟเวอร์แปลกปลอมตอบ health ได้จริง (payload ถูกต้องครบทุกฟิลด์)
+        assert!(health_check_once(port), "foreign mock must answer health");
+        // แต่เจ้าของพอร์ตไม่ใช่ process ที่เราจะ spawn
+        match listening_port_owner(port) {
+            PortOwner::Owned(pid) => assert_eq!(pid, std::process::id()),
+            other => panic!("expected the foreign listener owner, got {other:?}"),
+        }
+
+        // child ที่ยังไม่ตายทันที แล้ว exit 1 (จำลอง node ที่ชน EADDRINUSE)
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 2 127.0.0.1 >nul & exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let slot = Mutex::new(Some(child));
+
+        let result = wait_for_backend(&slot, port, Duration::from_secs(8));
+        stop.store(true, Ordering::SeqCst);
+        server.join().ok();
+
+        match result {
+            HealthWait::ChildExited(code) => assert_eq!(code, Some(1)),
+            other => panic!("must not attach to a foreign listener, got {other:?}"),
         }
     }
 

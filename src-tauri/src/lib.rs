@@ -306,6 +306,8 @@ async fn desktop_install_update(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|error| format!("ติดตั้งอัปเดตไม่สำเร็จ: {error}"))?;
 
+    // ปิด node.exe ให้ปล่อยพอร์ต loopback ก่อน binary ใหม่เริ่มทำงาน
+    shutdown_backend(&app);
     app.restart();
 }
 
@@ -315,13 +317,19 @@ fn desktop_prompt_update_check(app: AppHandle) {
 }
 
 #[tauri::command]
-fn desktop_open_data_dir(app: AppHandle) -> Result<(), String> {
+async fn desktop_open_data_dir(app: AppHandle) -> Result<(), String> {
+    // ต้องไม่รันบน main/WebView2 STA thread: `open_path` เรียก COM/ShellExecuteW
+    // และถ้ารันบน UI thread จะ deadlock จน IPC ทั้งหมดค้าง (ดู review round 2 ข้อ 1)
     let data_dir = server_manager::resolve_data_dir();
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|error| format!("สร้างโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?;
-    app.opener()
-        .open_path(data_dir.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|error| format!("สร้างโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?;
+        app.opener()
+            .open_path(data_dir.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))
+    })
+    .await
+    .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?
 }
 
 /// ตรวจหาอัปเดตแบบมี Dialog ภาษาไทย (ใช้จากเมนู System Tray)
@@ -376,6 +384,8 @@ pub fn prompt_update_check(app: AppHandle) {
                     return;
                 }
 
+                // ปิด node.exe ให้ปล่อยพอร์ต loopback ก่อน binary ใหม่เริ่มทำงาน
+                shutdown_backend(&app);
                 app.restart();
             }
             Ok(None) => {

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 fn main() {
     ensure_placeholder_server_entry();
-    let attributes = tauri_build::Attributes::new().app_manifest(
-        tauri_build::AppManifest::new().commands(&[
+    let attributes =
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "desktop_version",
             "desktop_autostart_get",
             "desktop_autostart_set",
@@ -11,8 +11,7 @@ fn main() {
             "desktop_install_update",
             "desktop_prompt_update_check",
             "desktop_open_data_dir",
-        ]),
-    );
+        ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }
 
