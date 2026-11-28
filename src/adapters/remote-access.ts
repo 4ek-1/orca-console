@@ -150,12 +150,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function hasEntries(value: unknown): boolean {
-  const record = asRecord(value);
-  return record !== null && Object.keys(record).length > 0;
-}
-
-interface RunOutcome {
+export interface RunOutcome {
   ok: boolean;
   stdout: string;
   stderr: string;
@@ -178,31 +173,199 @@ async function tryRun(runner: CliRunner, file: string, args: string[]): Promise<
   }
 }
 
+/** The strict `ServeConfig` diagnostics that alone prove "nothing is configured". */
+const EMPTY_CONFIG_DIAGNOSTICS = [
+  /^\s*no (?:serve|funnel) config(?:uration)?\.?\s*$/i,
+  /^\s*(?:nothing|no (?:serve|funnel) handlers?) (?:is )?configured\.?\s*$/i,
+  /^\s*serve config is empty\.?\s*$/i,
+];
+
+/** Only the known `ServeConfig` fields may appear (§3.4.2 closed shape 2). */
+const SERVE_CONFIG_KEYS = new Set(['TCP', 'Web', 'AllowFunnel', 'Foreground', 'Services', 'ETag']);
+const TCP_PORT_KEY = /^[1-9]\d{0,4}$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Whole-line anchored diagnostic only; a generic error never proves closure. */
+function saysNothingConfigured(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed === '') return false;
+  return EMPTY_CONFIG_DIAGNOSTICS.some((pattern) => pattern.test(trimmed));
+}
+
+function validTcpHandler(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if ('HTTPS' in value && typeof value.HTTPS !== 'boolean') return false;
+  if ('HTTP' in value && typeof value.HTTP !== 'boolean') return false;
+  if ('TCPForward' in value && typeof value.TCPForward !== 'string') return false;
+  if ('TerminateTLS' in value && typeof value.TerminateTLS !== 'string') return false;
+  return true;
+}
+
+function validWebHandler(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if ('Handlers' in value && value.Handlers !== null) {
+    if (!isPlainObject(value.Handlers)) return false;
+    for (const handler of Object.values(value.Handlers)) {
+      if (!isPlainObject(handler)) return false;
+    }
+  }
+  return true;
+}
+
+interface ServeConfigClassification {
+  funnel: DoorObservation;
+  serve: DoorObservation;
+}
+
+function portOfHostPort(hostPort: string): string {
+  const index = hostPort.lastIndexOf(':');
+  return index >= 0 ? hostPort.slice(index + 1) : hostPort;
+}
+
+function allowFunnelEnabledForPort(
+  allowFunnel: Record<string, boolean>,
+  port: string,
+): boolean {
+  return Object.entries(allowFunnel).some(
+    ([hostPort, enabled]) => enabled === true && portOfHostPort(hostPort) === port,
+  );
+}
+
 /**
- * Tailscale exits non-zero when there is nothing to serve. That phrase is
- * evidence of a closed door; any other failed or unparsable answer is
- * `unknown` and must not be treated as proof of closure.
+ * Classifies one parsed `ServeConfig` at the endpoint level (§3.4.2 item 4).
+ * Returns `null` when a known field is malformed — the caller must then treat
+ * the whole probe as `unknown`, never as closed.
  */
-const NO_CONFIG_PATTERN = /\bno (?:serve|funnel)[^\n]{0,40}config|nothing (?:is )?configured|not configured/i;
+function classifyServeConfig(payload: Record<string, unknown>): ServeConfigClassification | null {
+  const keys = Object.keys(payload);
+  if (keys.length === 0) return { funnel: 'closed', serve: 'closed' };
+  // An object with no known field, or with a field the schema does not know,
+  // is not a ServeConfig we can trust.
+  if (keys.some((key) => !SERVE_CONFIG_KEYS.has(key))) return null;
 
-function probeSaysNothingConfigured(outcome: RunOutcome): boolean {
-  return NO_CONFIG_PATTERN.test(`${outcome.stderr}\n${outcome.stdout}`);
+  if (payload.ETag !== undefined && payload.ETag !== null && typeof payload.ETag !== 'string') return null;
+
+  const tcp = payload.TCP;
+  if (tcp !== undefined && tcp !== null) {
+    if (!isPlainObject(tcp)) return null;
+    for (const [port, handler] of Object.entries(tcp)) {
+      const numeric = Number(port);
+      if (!TCP_PORT_KEY.test(port) || !Number.isInteger(numeric) || numeric < 1 || numeric > 65535) return null;
+      if (!validTcpHandler(handler)) return null;
+    }
+  }
+
+  const web = payload.Web;
+  if (web !== undefined && web !== null) {
+    if (!isPlainObject(web)) return null;
+    for (const handler of Object.values(web)) {
+      if (!validWebHandler(handler)) return null;
+    }
+  }
+
+  const allowFunnelRaw = payload.AllowFunnel;
+  let allowFunnel: Record<string, boolean> = {};
+  if (allowFunnelRaw !== undefined && allowFunnelRaw !== null) {
+    if (!isPlainObject(allowFunnelRaw)) return null;
+    for (const [hostPort, enabled] of Object.entries(allowFunnelRaw)) {
+      if (hostPort === '' || typeof enabled !== 'boolean') return null;
+      allowFunnel[hostPort] = enabled;
+    }
+  }
+
+  const foreground = payload.Foreground;
+  const foregroundConfigs: Record<string, unknown>[] = [];
+  if (foreground !== undefined && foreground !== null) {
+    if (!isPlainObject(foreground)) return null;
+    for (const value of Object.values(foreground)) {
+      if (!isPlainObject(value) || classifyServeConfig(value) === null) return null;
+      foregroundConfigs.push(value);
+    }
+  }
+
+  const services = payload.Services;
+  const serviceConfigs: Record<string, unknown>[] = [];
+  let serviceIsOpen = false;
+  if (services !== undefined && services !== null) {
+    if (!isPlainObject(services)) return null;
+    for (const value of Object.values(services)) {
+      if (!isPlainObject(value)) return null;
+      if (['Web', 'TCP', 'AllowFunnel'].some((key) => key in value)) {
+        if (classifyServeConfig(value) === null) return null;
+        serviceConfigs.push(value);
+      } else {
+        serviceIsOpen = true;
+      }
+    }
+  }
+
+  let funnelOpen = false;
+  let serveOpen = serviceIsOpen;
+  const webPorts = new Set<string>();
+
+  const webEntries = isPlainObject(web) ? Object.entries(web) : [];
+  for (const [hostPort] of webEntries) {
+    const port = portOfHostPort(hostPort);
+    if (port !== '') webPorts.add(port);
+    if (allowFunnel[hostPort] === true) funnelOpen = true;
+    else serveOpen = true;
+  }
+
+  const tcpEntries = isPlainObject(tcp) ? Object.entries(tcp) : [];
+  for (const [port, rawHandler] of tcpEntries) {
+    const handler = rawHandler as Record<string, unknown>;
+    const isWebTransport =
+      (handler.HTTPS === true || handler.HTTP === true)
+      && handler.TCPForward === undefined
+      && handler.TerminateTLS === undefined
+      && webPorts.has(port);
+    if (isWebTransport) continue;
+    if (allowFunnelEnabledForPort(allowFunnel, port)) funnelOpen = true;
+    else serveOpen = true;
+  }
+
+  // Dangling AllowFunnel: true after an incomplete reset still means Funnel is open.
+  for (const enabled of Object.values(allowFunnel)) {
+    if (enabled === true) funnelOpen = true;
+  }
+
+  for (const config of [...foregroundConfigs, ...serviceConfigs]) {
+    const inner = classifyServeConfig(config);
+    if (inner === null) return null;
+    if (inner.funnel === 'open') funnelOpen = true;
+    if (inner.serve === 'open') serveOpen = true;
+  }
+
+  return { funnel: funnelOpen ? 'open' : 'closed', serve: serveOpen ? 'open' : 'closed' };
 }
 
-function serveObservation(outcome: RunOutcome): DoorObservation {
-  if (!outcome.ok) return probeSaysNothingConfigured(outcome) ? 'closed' : 'unknown';
-  const payload = asRecord(parseCliJson(outcome.stdout));
-  if (payload === null) return probeSaysNothingConfigured(outcome) ? 'closed' : 'unknown';
-  return hasEntries(payload.Web) || hasEntries(payload.TCP) ? 'open' : 'closed';
-}
-
-function funnelObservation(outcome: RunOutcome): DoorObservation {
-  if (!outcome.ok) return probeSaysNothingConfigured(outcome) ? 'closed' : 'unknown';
-  const payload = asRecord(parseCliJson(outcome.stdout));
-  if (payload === null) return probeSaysNothingConfigured(outcome) ? 'closed' : 'unknown';
-  const allowFunnel = asRecord(payload.AllowFunnel);
-  const allowed = allowFunnel !== null && Object.values(allowFunnel).some((value) => value === true);
-  return allowed && (hasEntries(payload.Web) || hasEntries(payload.TCP)) ? 'open' : 'closed';
+/**
+ * Strict parser for `tailscale serve/funnel status --json` (§3.4.2).
+ * Malformed, empty, non-JSON and generic-error answers all become `unknown`;
+ * only the whitelisted empty diagnostics prove a closed door.
+ */
+export function parseTailscaleServeConfig(outcome: RunOutcome): ServeConfigClassification {
+  const unknown: ServeConfigClassification = { funnel: 'unknown', serve: 'unknown' };
+  if (!outcome.ok) {
+    if (saysNothingConfigured(outcome.stderr) || saysNothingConfigured(outcome.stdout)) {
+      return { funnel: 'closed', serve: 'closed' };
+    }
+    return unknown;
+  }
+  const trimmed = outcome.stdout.trim();
+  if (trimmed === '') return unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    if (saysNothingConfigured(trimmed)) return { funnel: 'closed', serve: 'closed' };
+    return unknown;
+  }
+  if (!isPlainObject(parsed)) return unknown;
+  return classifyServeConfig(parsed) ?? unknown;
 }
 
 /**
@@ -269,8 +432,17 @@ async function observeDoors(settings: Settings, cliRunner: CliRunner): Promise<D
       const rawDns = typeof self?.DNSName === 'string' ? self.DNSName : '';
       dnsName = rawDns ? stripTrailingDot(rawDns) : null;
     }
-    serve = serveObservation(await tryRun(cliRunner, 'tailscale', ['serve', 'status', '--json']));
-    funnel = funnelObservation(await tryRun(cliRunner, 'tailscale', ['funnel', 'status', '--json']));
+    const serveProbe = parseTailscaleServeConfig(await tryRun(cliRunner, 'tailscale', ['serve', 'status', '--json']));
+    const funnelProbe = parseTailscaleServeConfig(await tryRun(cliRunner, 'tailscale', ['funnel', 'status', '--json']));
+    // Fail-safe combine: an open door from either probe wins; a door is closed
+    // only when both probes prove it (or the authoritative probe does and the
+    // other stays closed). An unknown probe keeps the door unverified.
+    serve = (serveProbe.serve === 'open' || funnelProbe.serve === 'open')
+      ? 'open'
+      : (serveProbe.serve === 'unknown' ? 'unknown' : 'closed');
+    funnel = (funnelProbe.funnel === 'open' || serveProbe.funnel === 'open')
+      ? 'open'
+      : (funnelProbe.funnel === 'unknown' ? 'unknown' : 'closed');
   }
 
   const cloudflaredVersion = await tryRun(cliRunner, 'cloudflared', ['--version']);

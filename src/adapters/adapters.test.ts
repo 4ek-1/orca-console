@@ -18,7 +18,10 @@ import {
   applyRemoteAccessMode,
   CLOUDFLARE_READY_PATTERN,
   getRemoteAccessStatus,
+  parseTailscaleServeConfig,
   resetRemoteAccessState,
+  type DoorObservation,
+  type RunOutcome,
 } from './remote-access';
 
 const dirs: string[] = [];
@@ -1486,4 +1489,273 @@ test('defaultCliRunner ตรวจสัญญาณพร้อมที่ถ
   const exited = started.waitExit!();
   started.stop!();
   await exited;
+});
+
+// --------------------------------------- H2-8 Tailscale status fixtures F1-F19
+
+function outcome(stdout: string, stderr = '', okFlag = true): RunOutcome {
+  return { ok: okFlag, stdout, stderr, notFound: false };
+}
+
+function runOutcomeAsResult(result: RunOutcome): CliRunResult {
+  if (result.ok) return { stdout: result.stdout, stderr: result.stderr };
+  throw Object.assign(new Error(result.stderr || 'failed'), {
+    stdout: result.stdout,
+    stderr: result.stderr,
+    ...(result.notFound ? { code: 'ENOENT' } : {}),
+  });
+}
+
+/** Both status commands answer the given ServeConfig shape (upstream Tailscale shares it). */
+function fixtureRunner(serve: RunOutcome, funnel: RunOutcome = serve) {
+  return mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') return runOutcomeAsResult(serve);
+    if (key === 'tailscale funnel status --json') return runOutcomeAsResult(funnel);
+    if (key === 'tailscale serve reset' || key === 'tailscale funnel reset') return ok();
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+}
+
+interface TailscaleFixtureRow {
+  id: string;
+  serve: RunOutcome;
+  funnel?: RunOutcome;
+  funnelState: DoorObservation;
+  serveState: DoorObservation;
+  offOK: boolean;
+}
+
+const loopback = 'http://127.0.0.1:3000';
+const publicWeb = JSON.stringify({
+  TCP: { '443': { HTTPS: true } },
+  Web: { 'pc-home.tailnet.ts.net:443': { Handlers: { '/': { Proxy: loopback } } } },
+});
+const publicWebFunnel = JSON.stringify({
+  TCP: { '443': { HTTPS: true } },
+  Web: { 'pc-home.tailnet.ts.net:443': { Handlers: { '/': { Proxy: loopback } } } },
+  AllowFunnel: { 'pc-home.tailnet.ts.net:443': true },
+});
+
+const TAILSCALE_FIXTURES: TailscaleFixtureRow[] = [
+  { id: 'F2', serve: outcome('{}'), funnelState: 'closed', serveState: 'closed', offOK: true },
+  { id: 'F3', serve: outcome('{"TCP":{},"Web":{},"AllowFunnel":{}}'), funnelState: 'closed', serveState: 'closed', offOK: true },
+  { id: 'F4', serve: outcome('{"TCP":null,"Web":null,"AllowFunnel":null}'), funnelState: 'closed', serveState: 'closed', offOK: true },
+  { id: 'F5', serve: outcome('{"AllowFunnel":{"pc-home.tailnet.ts.net:443":false}}'), funnelState: 'closed', serveState: 'closed', offOK: true },
+  { id: 'F6', serve: outcome('', 'No serve config.', false), funnelState: 'closed', serveState: 'closed', offOK: true },
+  { id: 'F7', serve: outcome(publicWebFunnel), funnelState: 'open', serveState: 'closed', offOK: false },
+  { id: 'F8', serve: outcome(publicWeb), funnelState: 'closed', serveState: 'open', offOK: false },
+  {
+    id: 'F9',
+    serve: outcome(JSON.stringify({
+      TCP: { '443': { HTTPS: true }, '8443': { HTTPS: true } },
+      Web: {
+        'pc-home.tailnet.ts.net:443': { Handlers: { '/': { Proxy: loopback } } },
+        'pc-home.tailnet.ts.net:8443': { Handlers: { '/': { Proxy: loopback } } },
+      },
+      AllowFunnel: { 'pc-home.tailnet.ts.net:443': true, 'pc-home.tailnet.ts.net:8443': false },
+    })),
+    funnelState: 'open',
+    serveState: 'open',
+    offOK: false,
+  },
+  {
+    id: 'F10',
+    serve: outcome('{"TCP":{"8443":{"TCPForward":"127.0.0.1:3000"}},"AllowFunnel":{"pc-home.tailnet.ts.net:8443":true}}'),
+    funnelState: 'open',
+    serveState: 'closed',
+    offOK: false,
+  },
+  {
+    id: 'F11',
+    serve: outcome('{"TCP":{"8443":{"TCPForward":"127.0.0.1:3000"}}}'),
+    funnelState: 'closed',
+    serveState: 'open',
+    offOK: false,
+  },
+  {
+    id: 'F12',
+    serve: outcome('{"AllowFunnel":{"pc-home.tailnet.ts.net:443":true}}'),
+    funnelState: 'open',
+    serveState: 'closed',
+    offOK: false,
+  },
+  { id: 'F13', serve: outcome('{"Web":[],"TCP":"none","AllowFunnel":0}'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  {
+    id: 'F14',
+    serve: outcome('{"Web":{},"TCP":{},"AllowFunnel":{"pc-home.tailnet.ts.net:443":"true"}}'),
+    funnelState: 'unknown',
+    serveState: 'unknown',
+    offOK: false,
+  },
+  { id: 'F15a', serve: outcome('{"TCP":{"not-a-port":{}}}'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  {
+    id: 'F15b',
+    serve: outcome('{"Web":{"pc-home.tailnet.ts.net:443":null}}'),
+    funnelState: 'unknown',
+    serveState: 'unknown',
+    offOK: false,
+  },
+  { id: 'F16a', serve: outcome('{"error":"daemon unavailable"}'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F16b', serve: outcome('{"status":"ok"}'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F17a', serve: outcome(''), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F17b', serve: outcome('null'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F17c', serve: outcome('[]'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F17d', serve: outcome('"No serve config"'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F17e', serve: outcome('{"Web":'), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  { id: 'F18', serve: outcome('', 'Logged out.', false), funnelState: 'unknown', serveState: 'unknown', offOK: false },
+  {
+    id: 'F19',
+    serve: outcome('{}'),
+    funnel: outcome('{"Web":[]}'),
+    funnelState: 'unknown',
+    serveState: 'closed',
+    offOK: false,
+  },
+];
+
+for (const row of TAILSCALE_FIXTURES) {
+  test(`H2-8 fixture ${row.id}: funnel=${row.funnelState} serve=${row.serveState} offOK=${row.offOK}`, async () => {
+    const dir = await tempDir();
+    const { runner } = fixtureRunner(row.serve, row.funnel);
+    const status = await getRemoteAccessStatus(settingsFor(dir), runner);
+    assert.equal(status.tailscale.funnelState, row.funnelState, `${row.id} funnelState`);
+    assert.equal(status.tailscale.serveState, row.serveState, `${row.id} serveState`);
+    assert.equal(status.tailscale.funnelEnabled, row.funnelState === 'open', `${row.id} funnelEnabled`);
+    assert.equal(status.tailscale.serveEnabled, row.serveState === 'open', `${row.id} serveEnabled`);
+
+    const unverified = status.unverifiedDoors ?? [];
+    assert.equal(unverified.includes('tailscale-funnel'), row.funnelState === 'unknown', `${row.id} unverified funnel`);
+    assert.equal(unverified.includes('tailscale-serve'), row.serveState === 'unknown', `${row.id} unverified serve`);
+    if (row.funnelState === 'unknown' || row.serveState === 'unknown') {
+      assert.match(status.mismatch ?? '', /ยืนยันไม่ได้ว่าประตูปิดอยู่/, `${row.id} mismatch`);
+      assert.equal(status.options.find((option) => option.mode === 'off')?.active, false, `${row.id} off active`);
+    }
+
+    const off = await applyRemoteAccessMode('off', settingsFor(dir), runner);
+    assert.equal(off.ok, row.offOK, `${row.id} offOK`);
+    if (!row.offOK) {
+      assert.ok((off.status.unverifiedDoors ?? []).length > 0 || off.status.tailscale.funnelEnabled || off.status.tailscale.serveEnabled);
+      if (row.funnelState === 'open') assert.equal(off.updatedRemoteAccess.mode, 'tailscale-funnel');
+      if (row.serveState === 'open' && row.funnelState !== 'open') assert.equal(off.updatedRemoteAccess.mode, 'tailscale-serve');
+      if (row.funnelState === 'unknown' && row.serveState === 'closed') {
+        assert.notEqual(off.updatedRemoteAccess.mode, 'tailscale-funnel');
+      }
+    }
+  });
+}
+
+test('H2-8 fixture F1: version ENOENT = not-installed and both doors provably closed', async () => {
+  const dir = await tempDir();
+  const { runner } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') {
+      throw Object.assign(new Error('not found'), { code: 'ENOENT', stdout: '', stderr: '' });
+    }
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const status = await getRemoteAccessStatus(settingsFor(dir), runner);
+  assert.equal(status.tailscale.installation, 'not-installed');
+  assert.equal(status.tailscale.installed, false);
+  assert.equal(status.tailscale.funnelState, 'closed');
+  assert.equal(status.tailscale.serveState, 'closed');
+  assert.deepEqual(status.unverifiedDoors, []);
+  assert.equal(status.options.find((option) => option.mode === 'off')?.active, true);
+
+  const off = await applyRemoteAccessMode('off', settingsFor(dir), runner);
+  assert.equal(off.ok, true);
+  assert.equal(off.updatedRemoteAccess.mode, 'off');
+});
+
+test('H2-7 shared ServeConfig: 1 public listener = Funnel only, never counted as Serve', async () => {
+  const dir = await tempDir();
+  let state: 'off' | 'funnel' | 'serve' = 'off';
+  const config = () => {
+    if (state === 'off') return '{}';
+    if (state === 'funnel') return publicWebFunnel;
+    return publicWeb;
+  };
+  const { runner, calls } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    // Upstream Tailscale returns the same ServeConfig for both commands.
+    if (key === 'tailscale serve status --json' || key === 'tailscale funnel status --json') return ok(config());
+    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') {
+      state = 'off';
+      return ok();
+    }
+    if (key === 'tailscale funnel --bg http://127.0.0.1:3000') {
+      state = 'funnel';
+      return ok();
+    }
+    if (key === 'tailscale serve --bg http://127.0.0.1:3000') {
+      state = 'serve';
+      return ok();
+    }
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+
+  const settings = settingsFor(dir);
+  const funnel = await applyRemoteAccessMode('tailscale-funnel', settings, runner);
+  assert.equal(funnel.ok, true, funnel.error);
+  assert.equal(funnel.status.tailscale.funnelState, 'open');
+  assert.equal(funnel.status.tailscale.serveState, 'closed', 'ห้ามนับ 1 public listener เป็น Serve');
+  assert.equal(funnel.status.mismatch, undefined);
+  assert.equal(funnel.status.options.find((option) => option.mode === 'tailscale-funnel')?.active, true);
+  assert.equal(funnel.status.options.find((option) => option.mode === 'tailscale-serve')?.active, false);
+
+  const settingsWithFunnel: Settings = { ...settings, remoteAccess: funnel.updatedRemoteAccess };
+  const serve = await applyRemoteAccessMode('tailscale-serve', settingsWithFunnel, runner);
+  assert.equal(serve.ok, true, serve.error);
+  assert.equal(serve.status.tailscale.serveState, 'open');
+  assert.equal(serve.status.tailscale.funnelState, 'closed');
+  assert.equal(serve.status.mismatch, undefined);
+  const serveStart = calls.findIndex((call) => call.args[0] === 'serve' && call.args.includes('--bg'));
+  const resetBefore = calls.findIndex((call) => call.args.join(' ') === 'funnel reset');
+  assert.ok(resetBefore >= 0 && resetBefore < serveStart, 'ต้อง reset ก่อนเปิด Serve');
+
+  const settingsWithServe: Settings = { ...settings, remoteAccess: serve.updatedRemoteAccess };
+  const off = await applyRemoteAccessMode('off', settingsWithServe, runner);
+  assert.equal(off.ok, true, off.error);
+  assert.equal(off.updatedRemoteAccess.mode, 'off');
+  assert.equal(off.status.tailscale.funnelState, 'closed');
+  assert.equal(off.status.tailscale.serveState, 'closed');
+  assert.equal(off.status.options.find((option) => option.mode === 'off')?.active, true);
+});
+
+test('H2-8 parseTailscaleServeConfig ปฏิเสธข้อมูลผิดรูปเสมอ (ไม่ถือว่าปิด)', () => {
+  const malformed = [
+    '',
+    'null',
+    '[]',
+    '"No serve config"',
+    '{"Web":',
+    '{"Web":[],"TCP":"none","AllowFunnel":0}',
+    '{"error":"daemon unavailable"}',
+    '{"Web":{"pc-home.tailnet.ts.net:443":null}}',
+    '{"TCP":{"not-a-port":{}}}',
+    '{"AllowFunnel":{"pc-home.tailnet.ts.net:443":"true"}}',
+  ];
+  for (const stdout of malformed) {
+    assert.deepEqual(
+      parseTailscaleServeConfig(outcome(stdout)),
+      { funnel: 'unknown', serve: 'unknown' },
+      `stdout=${stdout}`,
+    );
+  }
+  // Generic error text is not one of the anchored empty diagnostics.
+  assert.deepEqual(
+    parseTailscaleServeConfig(outcome('', 'Logged out.', false)),
+    { funnel: 'unknown', serve: 'unknown' },
+  );
 });
