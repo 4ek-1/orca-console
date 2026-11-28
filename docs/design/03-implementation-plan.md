@@ -6,7 +6,7 @@
 
 ## 3.1 ลำดับงานหลังแบบผ่าน (Execution Sequence & Model Policy)
 
-1. **คำตัดสินของเจ้าของครบทั้ง 12 ข้อ** ใน [07-owner-decisions.md](./07-owner-decisions.md) — เหลือยืนยันค่าเริ่มต้นย่อย 2 ข้อในส่วนที่ 2
+1. **คำตัดสินของเจ้าของครบทั้ง 12 ข้อ + ยืนยันค่าเริ่มต้นย่อยข้อ 4.1–4.2 ครบแล้ว** ใน [07-owner-decisions.md](./07-owner-decisions.md)
 2. **เฟส 1 — งานติดตั้งเครื่องมือบน Windows (แผนกระบบ: มันเดย์ / Monday)** — ส่วนใหญ่ติดตั้งแล้ว (VS2022 17.14, Rust 1.100, tauri-cli 2.12.6, Tailscale 1.104.7) เหลือยืนยัน ExecutionPolicy ทั้ง PS 5.1/PS 7, สร้าง Minisign keypair, โฟลเดอร์ `console-data` (และ `cloudflared` เฉพาะเมื่อเจ้าของเลือกใช้ Cloudflare)
    - **คนทำ:** OpenCode `deepseek-v4.1-flash-low` (ยกระดับสูงสุด `high`, Swarm ≤ 5) — ทำตาม [05-monday-setup.md](./05-monday-setup.md)
    - **คนตรวจ:** Codex `gpt-6.2-sol` (`medium`) — รันสคริปต์ 5.4 ที่แก้แล้ว
@@ -191,7 +191,7 @@ export interface Settings {
 - `revokePairedDevice(deviceId: string): boolean` — ลบออกจาก `devices.json` แบบ atomic ทันที (และหากมีธุรกรรม `changePassword` กำลังทำงานอยู่ ต้องบันทึก `deviceId` ลงชุด tombstone เพื่อไม่ให้ rollback คืนชีพอุปกรณ์นั้น)
 - `revokeAllPairedDevices(): number` — ลบอุปกรณ์ทั้งหมดออกจาก `devices.json` (และบันทึกทุก `id` ในธุรกรรม `changePassword` ที่ค้างอยู่ลง tombstone ด้วย)
 - `changePassword(currentPassword: string, newPassword: string, options?: ChangePasswordOptions): Promise<ChangePasswordResult>` — เปลี่ยนรหัสผ่านแบบ all-or-nothing ตามข้อกำหนดด้านล่าง
-- `exportBackup()` — **ไม่รวม `sessions.json` และไม่รวม `devices.json`**
+- `exportBackup()` — **ไม่รวม `sessions.json`, `devices.json` และไม่รวม `passwordHash`/`passwordSalt`**
 
 #### สัญญา `changePassword` แบบ All-or-Nothing (เมื่อติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
 - **นิยาม All-or-Nothing:**
@@ -331,8 +331,8 @@ export interface AutoPickResult {
 - `loadSundayThresholds(settings: Settings, pathValidator: (p: string) => string): SundayThresholds | null` — อ่านจาก `settings.sundayThresholdsPath` (ผ่าน allowed-root guard, **ห้าม hardcode ค่า fallback**)
 - `getQuotaSnapshot(settings: Settings, options?: { forceRefresh?: boolean; cliRunner?; pathValidator?: (p: string) => string }): Promise<QuotaSnapshot>`
 - `reorderByQuota(choices: Choice[], quota: QuotaSnapshot, opts: { coordinatorProvider?: string; blockedRules: BlockedRule[] }): AutoPickResult` — ใช้ `quota.thresholds` ที่อ่านจากซันเดย์เท่านั้น (**ไม่มีตัวเลขเกณฑ์ hardcode ในฟังก์ชัน!**)
-- `getRemoteAccessStatus(settings: Settings, cliRunner?): Promise<RemoteAccessStatus>` — ใช้ `execFile` เท่านั้น
-- `applyRemoteAccessMode(targetMode: RemoteAccessMode, settings: Settings, cliRunner?): Promise<ApplyRemoteAccessResult>` — ปิดประตูเก่า (`tailscale funnel reset` / `tailscale serve reset` / หยุด `cloudflared`) **และยืนยันว่าทุกประตูปิดจริง** ก่อนเปิดประตูใหม่หรือยืนยัน `off`, ปฏิเสธ `cloudflare-tunnel` ที่ยังไม่ตั้งค่าด้วย error ภาษาไทยชัดเจน, ไม่ใช้ Quick Tunnel
+- `getRemoteAccessStatus(settings: Settings, cliRunner?, listenPort?: number): Promise<RemoteAccessStatus>` — ใช้ `execFile` เท่านั้น; เมื่อส่ง `listenPort` มาให้ใช้เป็นพอร์ตจริงที่เซิร์ฟเวอร์กำลังฟัง (ค่าสำรองเมื่อไม่ส่งคือ `settings.server.port`)
+- `applyRemoteAccessMode(targetMode: RemoteAccessMode, settings: Settings, cliRunner?, listenPort?: number): Promise<ApplyRemoteAccessResult>` — ปิดประตูเก่า (`tailscale funnel reset` / `tailscale serve reset` / หยุด `cloudflared`) **และยืนยันว่าทุกประตูปิดจริง** ก่อนเปิดประตูใหม่หรือยืนยัน `off`, ปฏิเสธ `cloudflare-tunnel` ที่ยังไม่ตั้งค่าด้วย error ภาษาไทยชัดเจน, ไม่ใช้ Quick Tunnel; **คำสั่งเปิดประตู `tailscale funnel/serve --bg http://127.0.0.1:<port>` ต้องใช้ `listenPort` จริงของโปรเซสที่กำลังรันอยู่ (ไม่ดึง `settings.server.port` ไปชี้บริการอื่นบนเครื่อง)**
 
 #### กฎการอ่าน `tailscale status` เมื่อสลับหรือปิดประตู (Strict Validation & Funnel vs Serve Separation)
 
@@ -420,7 +420,7 @@ export interface AutoPickResult {
 | F18 | exit `1` | stderr: `Logged out.` หรือ `failed to connect to local tailscaled` หรือ timeout | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | Error ทั่วไปไม่ใช่หลักฐานว่าปิดแล้ว |
 | F19 | split probes | `serve status --json` คืน `{}` (exit 0), `funnel status --json` คืน `{"Web":[]}` หรือ timeout | **`unknown`** | **`closed`** | **ไม่ (`false`)** | `unverifiedDoors: ['tailscale-funnel']` → ปฏิเสธ Off/เปิดประตูใหม่ |
 
-### 3.4.3 สัญญาของ W3 (`src/rate-limit.ts` & REST API)
+### 3.4.3 สัญญาของ W3 (`src/rate-limit.ts`, `src/server-v2.ts` & REST API)
 ```ts
 export interface RateLimitCheck {
   allowed: boolean;
@@ -434,33 +434,66 @@ export interface AuthRateLimiter {
   recordFailure(clientKey: string, isRemote: boolean, nowMs?: number): RateLimitCheck;
   recordSuccess(clientKey: string): void;
 }
+
+// ค่าคงที่ Rate Limit ตามคำตัดสินเจ้าของ (28 พ.ย.)
+export const RATE_LIMIT_FAILURE_WINDOW_MS = 10 * 60 * 1000; // 10 นาที
+export const RATE_LIMIT_MAX_FAILURES = 5;                    // ผิดครบ 5 ครั้ง
+export const RATE_LIMIT_LOCKOUT_MS = 15 * 60 * 1000;         // ล็อก 15 นาที (900s)
+export const PROGRESSIVE_DELAY_MS = [0, 0, 0, 1000, 3000] as const;
+export const GLOBAL_REMOTE_WINDOW_MS = 10 * 60 * 1000;
+export const GLOBAL_REMOTE_MAX_FAILURES = 15;
+export const GLOBAL_REMOTE_LOCKOUT_MS = 10 * 60 * 1000;
+
+// Helpers ตรวจขอบเขตความปลอดภัย (src/server-v2.ts & src/routes.ts)
+export class UnsupportedMediaTypeError extends Error {} // แปลงเป็น 415 Unsupported Media Type
+
+export function isAllowedLoopbackHost(hostHeader: string | string[] | undefined, listenPort: number): boolean;
+export function hasProxyHeaders(req: IncomingMessage): boolean;
+export function expectedRequestOrigin(req: IncomingMessage, listenPort: number): string | null;
+export function isLoopbackDirect(req: IncomingMessage, listenPort: number): boolean;
+export function isJsonContentType(req: IncomingMessage): boolean;
+export function normalizeClientIp(raw: string | undefined): string | null;
+export function getClientKey(
+  req: IncomingMessage,
+  activeMode: RemoteAccessMode,
+  listenPort: number,
+): { key: string; isRemote: boolean };
 ```
+- **ลำดับ Middleware ใน `createServerV2` (บังคับตาม Section 1.1.1 ข้อ 4):**
+  1. **Gate 0 (Host & DNS Rebinding — ทุกคำขอรวม static และ `/api/*`):** `Host` หาย/ผิดรูป → `400`; `isLoopbackAddress && !hasProxyHeaders && !isAllowedLoopbackHost(host, listenPort)` → **`403`** ทันที (ก่อน static, routing, rate limit, state, หรือ `scrypt`)
+  2. **Static Shell (`!pathname.startsWith('/api/')`):** เฉพาะ `GET`/`HEAD`
+  3. **Gate 1 (Cross-Origin / CSRF — ทุก `/api/*`):** `Origin` present & mismatch (รวม `'null'`) → **`403`**; `Sec-Fetch-Site` present & `∉ {'same-origin', 'none'}` → **`403`**
+  4. **Gate 2 (Route Match, `loopbackOnly`, Default-Deny Auth):** ไม่พบ route (`401`/`404`) → `route.loopbackOnly && !loopbackDirect` (`403`) → `health` remote unauth (`401`) → `auth` unauth (`401`)
+  5. **Gate 3 (`Content-Type` — ทุก mutating `/api/*`):** JSON-body route ต้องเป็น `application/json` (มิฉะนั้น **`415`**); bodyless/optional-body route หากมี `Content-Type` หรือ body ไม่ว่างต้องเป็น `application/json` (มิฉะนั้น **`415`**)
+  6. **Gate 4 (Handler):** Body limit `16 KB`/`1 MB` (`413`) → JSON parse (`400`) → Rate limit (`429`) → Scrypt semaphore (`429`) → Business logic; ส่ง `ctx.listenPort` (พอร์ต TCP ที่ bind จริงจาก `server.address().port`) เข้า `ApiRouteContext` เสมอ
 
 #### ตาราง REST API ทั้งหมด (W3 ↔ W4)
-**กฎเหล็ก Public Funnel:** ไม่มี endpoint ใดใช้งานได้โดยไม่ล็อกอิน ยกเว้นหน้าล็อกอิน, `GET /api/auth-state` (ข้อมูลขั้นต่ำ), `POST /api/login`, และ `POST /api/pairing/redeem` (ส่วน `GET /api/health` และ `POST /api/setup` เปิดเฉพาะ **direct loopback** บนคอมหลักเท่านั้น)
+**กฎเหล็ก Public Funnel:** ไม่มี endpoint ใดใช้งานได้โดยไม่ล็อกอิน ยกเว้นหน้าล็อกอิน, `GET /api/auth-state` (ข้อมูลขั้นต่ำ), `POST /api/login`, และ `POST /api/pairing/redeem` (ส่วน `GET /api/health` และ `POST /api/setup` เปิดเฉพาะ **เครื่องคอมหลัก (`isLoopbackDirect(req, listenPort)`)** เท่านั้น)
 
 | Method & Path | การเข้าถึง (Auth & Scope) | Request Body / Query | Response JSON (200) | หมายเหตุ & ความปลอดภัย |
 |---|---|---|---|---|
-| `GET /api/health` | **Loopback-direct เท่านั้น** (ถ้าผ่าน proxy และไม่ล็อกอิน → **`401`**) | - | `{ ok: true, version, mode, port, bindHost }` | สำหรับ Tauri บน PC; **ห้ามเปิดรับแบบไม่ล็อกอินผ่าน Funnel/Tunnel** |
-| `GET /api/auth-state` | ไม่ต้องล็อกอิน (ข้อมูลขั้นต่ำเท่านั้น) | - | `{ authenticated, needsSetup, settingsError, isLoopbackDirect, setupRequiredOnPc?, authMethod?, expiresAt?, deviceId? }` | เมื่อไม่ล็อกอินจากภายนอก: ห้ามคืน version/host/profile; เมื่อ settings เสีย → `needsSetup: false, settingsError: true` |
-| `POST /api/setup` | **Loopback-direct เท่านั้น** (`403` ถ้าผ่าน proxy) | `{ password }` (≤ 16 KB) | `{ ok: true, token?, expiresAt }` | Atomic (`409` ซ้ำ), settings เสีย `503` |
-| `POST /api/login` | ไม่ต้องล็อกอิน (**Rate limit + delay + lockout**) | `{ password, rememberMe?, clientType? }` (≤ 16 KB) | `{ ok: true, token?, expiresAt }` | รหัสผ่านสำรอง (7d / 30d), ตรวจ rate limit + scrypt semaphore (max 2) ก่อน hash (`429` + `Retry-After`) |
-| `POST /api/pairing/redeem` | ไม่ต้องล็อกอิน (**Rate limit + delay + lockout**) | `{ code, deviceName? }` (≤ 16 KB) | `{ ok: true, token, device }` | Single-use atomic + หมดอายุ 10 นาที; ตั้ง cookie `HttpOnly; SameSite=Strict` (+ `Secure` เมื่อ HTTPS); ผิด/ซ้ำ/หมดอายุตอบ `401` ข้อความรวม |
-| `POST /api/pairing/create` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy) | - | `{ code, pairPath, pairUrl, expiresAt }` | สร้างรหัสจับคู่ 10 นาที (เก็บเฉพาะ hash ใน RAM); `pairUrl` ใช้ `#pair=<code>` |
+| `GET /api/health` | **Loopback-direct เท่านั้น** (ถ้าผ่าน proxy และไม่ล็อกอิน → **`401`**) | - | `{ ok: true, version, mode, port, bindHost }` | สำหรับ Tauri บน PC; **ห้ามเปิดรับแบบไม่ล็อกอินผ่าน Funnel/Tunnel**; `Host` แปลกปลอม (DNS rebinding) → `403` |
+| `GET /api/auth-state` | ไม่ต้องล็อกอิน (ข้อมูลขั้นต่ำเท่านั้น) | - | `{ authenticated, needsSetup, settingsError, isLoopbackDirect, setupRequiredOnPc?, authMethod?, expiresAt?, deviceId? }` | เมื่อไม่ล็อกอินจากภายนอก: ห้ามคืน version/host/profile; `Host` แปลกปลอมโดยไม่มี proxy header → `403`; เมื่อ settings เสีย → `needsSetup: false, settingsError: true` |
+| `POST /api/setup` | **Loopback-direct เท่านั้น** (`403` ถ้าผ่าน proxy/ข้ามต้นทาง/DNS rebinding) | `{ password }` (`application/json`, ≤ 16 KB) | `{ ok: true, token?, expiresAt }` | Atomic (`409` ซ้ำ), `text/plain` → `415`, settings เสีย `503`, ใช้ shared scrypt semaphore |
+| `POST /api/login` | ไม่ต้องล็อกอิน (**Rate limit 5/10m→15m + delay + lockout**) | `{ password, rememberMe?, clientType? }` (`application/json`, ≤ 16 KB) | `{ ok: true, token?, expiresAt }` | รหัสผ่านสำรอง (7d / 30d); Gate 0–3 (`403`/`415`) ก่อน rate limit; mode-aware `getClientKey`; shared scrypt semaphore max 2 (`429` + `Retry-After`) |
+| `POST /api/pairing/redeem` | ไม่ต้องล็อกอิน (**Rate limit 5/10m→15m + delay + lockout**) | `{ code, deviceName? }` (`application/json`, ≤ 16 KB) | `{ ok: true, token, device }` | Single-use atomic + หมดอายุ 10 นาที; Gate 0–3 (`403`/`415`) ก่อน rate limit; mode-aware `getClientKey`; cookie `HttpOnly; SameSite=Strict` (+ `Secure` เมื่อ HTTPS); ผิด/ซ้ำ/หมดอายุตอบ `401` ข้อความรวม |
+| `POST /api/pairing/create` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy/DNS rebinding) | *(bodyless หรือ `{}` `application/json`)* | `{ code, pairPath, pairUrl, expiresAt }` | สร้างรหัสจับคู่ 10 นาที (เก็บเฉพาะ hash ใน RAM); `pairUrl` ใช้ `#pair=<code>` |
 | `DELETE /api/pairing/pending` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy) | - | `{ ok: true }` | ยกเลิกรหัสจับคู่ที่รออยู่ |
 | `GET /api/devices` | Authenticated | - | `{ devices: PairedDevicePublic[] }` | ชื่อ, เวลาใช้งานล่าสุด, `isCurrent` — **ห้ามคืน `tokenHash`** |
 | `DELETE /api/devices/:id` | Authenticated | - | `{ ok: true }` | เพิกถอนสิทธิ์อุปกรณ์นั้นทันที (ลบ hash ออกจาก `devices.json`) |
-| `POST /api/devices/revoke-all` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าผ่าน proxy) | - | `{ ok: true, revokedCount }` | เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด |
-| `GET /api/remote-access` | Authenticated | - | `{ status: RemoteAccessStatus, canManageRemoteAccess }` | สถานะทั้ง 4 โหมด, URL ที่ใช้งาน, คำแนะนำเมื่อ Tailscale ยังไม่ล็อกอินหรือ Cloudflare ยังไม่ตั้งค่า |
-| `POST /api/remote-access/mode` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy) | `{ mode, cloudflareTunnel? }` | `{ ok: true, status: RemoteAccessStatus }` | สลับประตู `off` / `tailscale-funnel` / `tailscale-serve` / `cloudflare-tunnel` โดยไม่แก้โปรแกรม |
-| `POST /api/logout` | Authenticated | `{ allDevices?: boolean }` | `{ ok: true }` | ลบ session ปัจจุบัน (หรือถ้าเป็น per-device pass ให้ลบ cookie/หรือเพิกถอนตามตัวเลือก) |
-| `POST /api/change-password` | Authenticated | `{ currentPassword, newPassword, signOutAllDevices? }` *(รองรับ alias `revokePairedDevices` / `allDevices` เพื่อความเข้ากันได้)* | `{ ok: true, revokedDeviceCount }` | async `scrypt` + all-or-nothing ตามสัญญา §3.4.1; W3 แปลง `ChangePasswordResult.code` โดยตรง (ห้ามเดาสาเหตุด้วยการตรวจรหัสซ้ำ): `INVALID_CURRENT_PASSWORD` / `INVALID_NEW_PASSWORD` / `PASSWORD_NOT_SET` / `SETTINGS_INVALID_PATH` → **`400`** `{ error, code }`; `DEVICES_READ_FAILED` / `SETTINGS_WRITE_FAILED` / `DEVICES_REVOKE_FAILED` / `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` / `ROLLBACK_FAILED` → **`500`** `{ error, code, rollback? }`; `SettingsCorruptError` → **`503`** |
+| `POST /api/devices/revoke-all` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าผ่าน proxy) | *(bodyless หรือ `{}` `application/json`)* | `{ ok: true, revokedCount }` | เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด |
+| `GET /api/remote-access` | Authenticated | - | `{ status: RemoteAccessStatus, canManageRemoteAccess }` | ส่ง `ctx.listenPort` เข้า `getRemoteAccessStatus`; สถานะทั้ง 4 โหมด, URL ที่ใช้งาน, คำแนะนำเมื่อ Tailscale ยังไม่ล็อกอินหรือ Cloudflare ยังไม่ตั้งค่า |
+| `POST /api/remote-access/mode` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy) | `{ mode, cloudflareTunnel? }` (`application/json`) | `{ ok: true, status: RemoteAccessStatus }` | ส่ง `ctx.listenPort` เข้า `applyRemoteAccessMode`; สลับประตู `off` / `tailscale-funnel` / `tailscale-serve` / `cloudflare-tunnel` โดยไม่แก้โปรแกรม |
+| `POST /api/logout` | Authenticated | `{ allDevices? }` (optional `application/json`) | `{ ok: true }` | ลบ session ปัจจุบัน (หรือถ้าเป็น per-device pass ให้ลบ cookie/หรือเพิกถอนตามตัวเลือก) |
+| `POST /api/change-password` | Authenticated (**Rate limit 5/10m→15m + shared scrypt semaphore max 2**; `signOutAllDevices` = **Loopback-direct เท่านั้น**) | `{ currentPassword, newPassword, signOutAllDevices? }` (`application/json`, ≤ 16 KB; รองรับ alias `revokePairedDevices` / `allDevices`) | `{ ok: true, revokedDeviceCount }` | ตรวจ `signOutAllDevices` off-PC → **`403`** ก่อน rate limit/scrypt; จากนั้นตรวจ `rateLimiter.check` + shared scrypt semaphore (`429`); รหัสเดิมผิด (`INVALID_CURRENT_PASSWORD`) เรียก `rateLimiter.recordFailure` (ครบ 5/10m → `429` `Retry-After: 900`, ครั้ง 3–4 หน่วง 1s/3s แล้วตอบ `400`); สำเร็จเรียก `recordSuccess`; แปลง `ChangePasswordResult.code` โดยตรง: `INVALID_CURRENT_PASSWORD` / `INVALID_NEW_PASSWORD` / `PASSWORD_NOT_SET` / `SETTINGS_INVALID_PATH` → **`400`** `{ error, code }`; `DEVICES_READ_FAILED` / `SETTINGS_WRITE_FAILED` / `DEVICES_REVOKE_FAILED` / `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` / `ROLLBACK_FAILED` → **`500`** `{ error, code, rollback? }`; `SettingsCorruptError` → **`503`** |
 | `GET /api/state` | Authenticated | - | `{ settings, profiles, active, options, optionsError, departments, warnings, quota, remoteAccess, devices, canManageRemoteAccess }` | โหลดสถานะเริ่มต้นทั้งหมดในครั้งเดียว |
-| `POST /api/profiles/new`, `POST /api/profiles`, `DELETE /api/profiles/:id`, `POST /api/active`, `POST /api/warnings` | Authenticated | ตามเดิม | ตามเดิม | ซิงก์ `active-profile.json` แบบ atomic |
-| `POST /api/settings` | Authenticated | `Partial<Settings>` (ห้ามแก้ `remoteAccess` จากระยะไกล → `403`) | `{ ok: true, settings }` | ตรวจ allowed read paths (`400` เมื่อ UNC/นอกขอบเขต) + ซิงก์ `active-profile.json` |
-| `GET /api/departments`, `POST /api/departments/config` | Authenticated | ตามเดิม | ตามเดิม | รายชื่อแผนกอัตโนมัติ + จัดการเอง |
-| `GET /api/quota`, `POST /api/autopick/preview` | Authenticated | ตามเดิม | `QuotaSnapshot` / `AutoPickResult` | ใช้เกณฑ์ไดนามิกจากซันเดย์ |
-| `GET /api/backup/export`, `POST /api/backup/import` | Authenticated | ตามเดิม | ตามเดิม | ไม่รวม `sessions.json` และ `devices.json`; ตรวจ allowed paths ตอน import |
+| `POST /api/profiles/new`, `POST /api/profiles`, `DELETE /api/profiles/:id`, `POST /api/active`, `POST /api/warnings` | Authenticated | ตามเดิม (`application/json` สำหรับ POST) | ตามเดิม | ซิงก์ `active-profile.json` แบบ atomic |
+| `POST /api/settings` | Authenticated (**`remoteAccess`, `server`, `desktop` = Loopback-direct เท่านั้น → `403`**) | `Partial<Settings>` (`application/json`) | `{ ok: true, settings }` | ปฏิเสธ `body.remoteAccess !== undefined`, `body.server !== undefined`, หรือ `body.desktop !== undefined` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect`; ฟิลด์อื่น (`coordinatorProvider`, `globalBlocked`, path ที่ผ่าน `validateAllowedReadPath`) ยังแก้จากมือถือได้; ตรวจ allowed read paths (`400` เมื่อ UNC/นอกขอบเขต) + ซิงก์ `active-profile.json` |
+| `GET /api/departments`, `POST /api/departments/config` | Authenticated | ตามเดิม (`application/json` สำหรับ POST) | ตามเดิม | รายชื่อแผนกอัตโนมัติ + จัดการเอง |
+| `GET /api/quota`, `POST /api/autopick/preview` | Authenticated | ตามเดิม (`application/json` สำหรับ POST) | `QuotaSnapshot` / `AutoPickResult` | ใช้เกณฑ์ไดนามิกจากซันเดย์ |
+| `GET /api/backup/export`, `POST /api/backup/import` | Authenticated (`import` ที่มี `settings` = **Loopback-direct เท่านั้น → `403`**) | ตามเดิม (`application/json` สำหรับ POST) | ตามเดิม | ไม่รวม `sessions.json`, `devices.json` และไม่รวม `passwordHash`/`passwordSalt`; ตรวจ allowed paths ตอน import |
+
+**คำตัดสินเจ้าของ 28 พ.ย. — `signOutAllDevices` เป็นคำสั่ง PC-only:** ตัวเลือกนี้ (และ alias `revokePairedDevices` / `allDevices`) ใช้ได้เฉพาะเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น ถ้าส่งจากมือถือหรือผ่าน proxy ให้ตอบ **`403`** เหมือน `POST /api/devices/revoke-all`; การเปลี่ยนรหัสผ่านโดยไม่ส่งตัวเลือกนี้ยังทำได้จากมือถือ (โดยยังคงอยู่ใต้ rate limit + scrypt semaphore)
 
 ### 3.4.4 สัญญาของ W5 (Tauri v2 Shell) ↔ Node Backend
 - ตรวจ `node.exe` >= 22 ก่อน spawn (ไม่พบ/เก่าเกินแสดง Native Windows Dialog ภาษาไทยพร้อม `https://nodejs.org/` **ห้ามปิดเงียบ**)
@@ -546,30 +579,40 @@ export interface AuthRateLimiter {
 
 ### ชิ้นงาน W3: HTTP Server v2, Rate Limit & Lockout, Security Middleware, Pairing & Remote Access Routes
 1. สร้าง `src/rate-limit.ts`:
-   - Implement `AuthRateLimiter` ตาม Section 1.1.1 ข้อ 5:
-     - ราย IP: ผิดครั้ง 1–2 delay `0ms`, ครั้ง 3 delay `1000ms`, ครั้ง 4 delay `3000ms`, ครั้ง 5 ล็อก `300s` (5 นาที), ล็อกซ้ำใน 30 นาที ล็อก `900s` (15 นาที)
+   - Implement `AuthRateLimiter` ตาม Section 1.1.1 ข้อ 5 (คำตัดสินเจ้าของ 28 พ.ย.):
+     - รายคีย์ต้นทาง (หน้าต่างเลื่อน 10 นาที / `600,000 ms`): ผิดครั้ง 1–2 delay `0ms`, ครั้ง 3 delay `1000ms`, ครั้ง 4 delay `3000ms`, **ผิดครบครั้งที่ 5 ใน 10 นาที ล็อกชั่วคราว `900s` (15 นาที)**
      - Global remote bucket (เฉพาะ `isRemote === true`, **ไม่กระทบ `loopback-direct`**): ผิดรวม `15` ครั้งใน 10 นาที → ล็อกฝั่ง remote `600s` (10 นาที)
+     - กวาดล้าง (prune) รายการที่หมดอายุใน `keys` Map เพื่อไม่ให้หน่วยความจำรั่ว
      - รองรับ inject `nowMs` / `delayFn` เพื่อเทสต์ได้เร็วและแม่นยำไม่ต้องรอเวลาจริง
-2. สร้าง `src/routes.ts`: implement route handlers ครบตามตาราง Section 3.4.3 (รวม `/api/pairing/*`, `/api/devices*`, `/api/remote-access*`) โดยใน `POST /api/change-password` ให้อ่านผล `ChangePasswordResult` จาก W1 แล้วแปลง `result.code` เป็น HTTP status (`400` / `500`, และ `503` สำหรับ `SettingsCorruptError`) โดยตรง **ห้ามเดาสาเหตุด้วยการตรวจรหัสผ่านซ้ำ**
+2. สร้าง `src/routes.ts`: implement route handlers ครบตามตาราง Section 3.4.3 (รวม `/api/pairing/*`, `/api/devices*`, `/api/remote-access*`):
+   - `POST /api/change-password`: ตรวจ `signOutAllDevices` (และ alias) off-PC → `403` ก่อน rate limit/scrypt; ใช้ shared `rateLimiter` + shared async `scrypt` semaphore (max 2) คุ้มกันการตรวจรหัสเดิม; รหัสเดิมผิดเรียก `recordFailure` (ครบ 5/10m → `429` `Retry-After: 900`), สำเร็จเรียก `recordSuccess`; แปลง `ChangePasswordResult.code` เป็น HTTP status (`400` / `500`, และ `503` สำหรับ `SettingsCorruptError`) โดยตรง **ห้ามเดาสาเหตุด้วยการตรวจรหัสผ่านซ้ำ**
+   - `POST /api/settings`: ปฏิเสธ `body.remoteAccess !== undefined`, `body.server !== undefined`, หรือ `body.desktop !== undefined` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect`
+   - `GET /api/remote-access` และ `POST /api/remote-access/mode`: ส่ง `ctx.listenPort` ให้ `getRemoteAccessStatus` / `applyRemoteAccessMode` เสมอ
 3. สร้าง `src/server-v2.ts`:
-   - Default `HOST = '127.0.0.1'`
-   - `hasProxyHeaders(req)` ตรวจ `x-forwarded-for`, `x-forwarded-proto`, `forwarded`, `tailscale-user-login`, `cf-connecting-ip`, `cf-ray`, `cf-access-jwt-assertion`
-   - `isLoopbackDirect(req)` = `isLoopbackAddress(remoteAddress) && !hasProxyHeaders(req)`
-   - **บังคับ Default-Deny:**
-     - Static UI shell (`public/` ตรวจ canonical `realpathSync`), `GET /api/auth-state` (minimal), `POST /api/login`, `POST /api/pairing/redeem` เท่านั้นที่เข้าถึงจากภายนอกโดยยังไม่ล็อกอินได้
-     - `GET /api/health` ตอบ `200` เฉพาะ `isLoopbackDirect` (หรือ authenticated); ถ้ามาจาก proxy/remote โดยไม่ล็อกอิน → **`401 Unauthorized`**
-     - `POST /api/setup`, `POST /api/pairing/create`, `DELETE /api/pairing/pending`, `POST /api/remote-access/mode`, `POST /api/devices/revoke-all` (และ `remoteAccess` ใน `POST /api/settings`) บังคับ `isLoopbackDirect(req)` → ถ้าไม่ผ่านตอบ **`403 Forbidden`** ทันที
+   - Default `HOST = '127.0.0.1'`; ดึง `listenPort` จริงจาก `server.address().port` (fallback `options.listenPort ?? settings.server.port`)
+   - `hasProxyHeaders(req)` ตรวจ `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host`, `forwarded`, `tailscale-user-login`, `cf-connecting-ip`, `cf-ray`, `cf-access-jwt-assertion`
+   - `isLoopbackDirect(req, listenPort)` ตรวจครบ 5 ข้อตาม Section 1.1.1 ข้อ 4 (`isLoopbackAddress`, `!hasProxyHeaders`, `isAllowedLoopbackHost(host, listenPort)`, `Origin` ตรงเมื่อมีส่งมา, `Sec-Fetch-Site ∈ {'same-origin','none'}` เมื่อมีส่งมา)
+   - `getClientKey(req, activeMode, listenPort)` ทำตามตาราง Mode × Header ใน Section 1.1.1 ข้อ 5.1 เป๊ะๆ (`CF-Connecting-IP` เฉพาะ `cloudflare-tunnel`, ค่าขวาสุดของ `X-Forwarded-For` ตัวเดียวใน `tailscale-funnel`/`tailscale-serve` ไม่ใช้ค่าแรกและไม่ไล่ซ้าย, เมินทั้งสอง header ใน `off`/non-loopback)
+   - **บังคับ Gate 0–3 + Default-Deny ตามลำดับเป๊ะ (ก่อน body read, rate limit, state change, หรือ `scrypt`):**
+     - Gate 0: `Host` หาย/ผิดรูป → `400`; `!hasProxyHeaders && !isAllowedLoopbackHost` → **`403`** (ทั้ง static และทุก `/api/*`)
+     - Gate 1 (ทุก `/api/*`): `Origin` present & mismatch (รวม `'null'`) → **`403`**; `Sec-Fetch-Site` present & `∉ {'same-origin', 'none'}` → **`403`**
+     - Gate 2: Route match, `loopbackOnly` → **`403`** (`/api/setup`, `/api/pairing/create`, `/api/pairing/pending`, `/api/remote-access/mode`, `/api/devices/revoke-all`), `health` remote unauth → **`401`**, `auth` unauth → **`401`**
+     - Gate 3 (mutating `/api/*`): บังคับ `Content-Type: application/json` (`415` เมื่อเป็น `text/plain` หรืออื่นที่ไม่ใช่ `application/json`)
    - Auth middleware ตรวจทั้ง `store.verifySession(token)` (รหัสผ่านสำรอง) **และ** `store.verifyDeviceToken(token)` (per-device pass) จาก Cookie `orca_session` หรือ Header `Authorization: Bearer <token>`
-   - ทั้ง `POST /api/login` และ `POST /api/pairing/redeem` ผ่าน `readJsonBody(req, 16 * 1024)` (`413`) + `rateLimiter` (`429` + `Retry-After` + progressive delay) ก่อนตรวจรหัส/hash; login ผ่าน async scrypt semaphore (max 2 → `429`)
+   - ทั้ง `POST /api/login`, `POST /api/pairing/redeem`, และ `POST /api/change-password` ผ่าน `readJsonBody(req, 16 * 1024)` (`413`) + `rateLimiter` (`429` + `Retry-After` + progressive delay); login/setup/change-password แชร์ async scrypt semaphore (max 2 → `429`)
    - Cookie `orca_session`: `HttpOnly; SameSite=Strict; Path=/` เสมอ + `Secure` เมื่อ `isRequestHttps(req)` เป็นจริง (เชื่อ `X-Forwarded-Proto: https` เฉพาะเมื่อ socket เป็น loopback)
 4. สร้าง `src/server-v2.test.ts`:
    - เทสต์เดิมทั้งหมด (bind `127.0.0.1`, 30d session, Bearer, trusted proxy `Secure` cookie, loopback-only atomic setup `403`/`409`, fail-closed `503`, body `413`, scrypt semaphore `429`, UNC `400`, path traversal `404`)
-   - **เทสต์ความปลอดภัยรอบ 28 พ.ย. (ใหม่):**
-     1. **Rate limiting + progressive delay + lockout บน `/api/login` และ `/api/pairing/redeem`:** ผิด 3/4 มี delay เพิ่มขึ้น, ผิดครั้งที่ 5 ได้ `429` + `Retry-After`, ทำผิดรวม 15 ครั้งจากหลาย `X-Forwarded-For` ได้ `429` ฝั่ง remote แต่คำขอ `loopback-direct` บนคอมยังล็อกอินผ่านได้
+   - **เทสต์ความปลอดภัยรอบ 28 พ.ย. + รอบทบทวน (ครบตาม H3-1 ถึง H3-11):**
+     1. **Rate limiting + progressive delay + lockout (5/10m → 15m) บน `/api/login` และ `/api/pairing/redeem`:** ผิด 3/4 หน่วง `1s`/`3s`, ผิดครั้งที่ 5 ใน 10 นาทีได้ `429` + `Retry-After: 900`, ทำผิดรวม 15 ครั้งจากหลาย IP ได้ `429` ฝั่ง remote แต่ `loopback-direct` บนคอมยังล็อกอินผ่านได้
      2. **Pairing E2E:** `POST /api/pairing/create` จาก proxy ได้ `403`; จาก loopback ได้รหัส + `expiresAt`; `POST /api/pairing/redeem` ผ่าน proxy ได้ `200` + cookie `Secure; HttpOnly; SameSite=Strict`; ยิง redeem รหัสเดิมซ้ำได้ `401`; ใช้ token ใหม่เรียก `GET /api/state` ได้ `200`; `GET /api/devices` เห็นชื่อและ `lastUsedAt` (ไม่มี `tokenHash`); `DELETE /api/devices/:id` แล้วเรียก `GET /api/state` ด้วย token เดิมได้ `401` ทันที
      3. **Zero unauthenticated endpoints over proxy/Funnel:** จำลองคำขอมี `X-Forwarded-Proto: https` + `X-Forwarded-For: 198.51.100.10` ยิงทุก endpoint (`/api/health`, `/api/state`, `/api/devices`, `/api/quota`, `/api/departments`, `/api/remote-access`, `/api/backup/export`) โดยไม่ล็อกอิน → ต้องได้ **`401`** ทุกตัว; `GET /api/auth-state` คืนเฉพาะฟิลด์ขั้นต่ำไม่รั่วข้อมูล
      4. **Loopback-only Remote Access Mode Switching:** `POST /api/remote-access/mode` จาก proxy ได้ `403`; จาก loopback สลับ `off` ↔ `tailscale-funnel` ↔ `tailscale-serve` สำเร็จ; สลับไป `cloudflare-tunnel` ที่ยังไม่ตั้งค่าได้ `400` พร้อมข้อความไทย
-     5. **Change Password Error Propagation (`POST /api/change-password`):** รหัสเดิมผิดได้ `400` (`INVALID_CURRENT_PASSWORD`), `devices.json` เสียหายได้ `500` (`DEVICES_READ_FAILED` ไม่ตอบหลอกว่ารหัสผิด), `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` ได้ `500` พร้อม `code` และ `rollback`, `SettingsCorruptError` ได้ `503`
+     5. **Change Password Error Propagation & PC-only `signOutAllDevices` (`POST /api/change-password`):** รหัสเดิมผิดได้ `400` (`INVALID_CURRENT_PASSWORD`), `devices.json` เสียหายได้ `500` (`DEVICES_READ_FAILED`), `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` ได้ `500` พร้อม `code` และ `rollback`, `SettingsCorruptError` ได้ `503`, `signOutAllDevices: true` (และ alias) จากมือถือ/proxy ได้ `403` แต่ไม่ติ๊กยังเปลี่ยนรหัสผ่านได้
+     6. **Real-PC Host/Origin/Sec-Fetch-Site/Content-Type (H3-8):** DNS rebinding (`Host: attacker.example:<port>`) ได้ `403` บน `/api/auth-state`, `/api/health`, `/api/setup`, `/api/pairing/create`, `/api/login`, `/`; cross-origin `text/plain` POST ไป `/api/setup` และ `/api/login` ได้ `403` และไม่เปลี่ยน state / ไม่ล็อก `loopback-direct`; `Origin: null` และ `Sec-Fetch-Site: cross-site`/`same-site` ได้ `403`; local `text/plain` POST ไป JSON route ได้ `415` ก่อน rate limit/scrypt; legitimate PC (WebView2 และ Rust healthcheck ที่ไม่มี `Origin`) ผ่าน `200`
+     7. **Mode-Aware Forged-Header Matrix (H3-9):** ปลอม `CF-Connecting-IP` และเติม prefix ใน `X-Forwarded-For` ในครบทั้ง 4 โหมด (`tailscale-funnel`, `tailscale-serve`, `cloudflare-tunnel`, `off`) + non-loopback/LAN + XFF ขวาสุดผิดรูป → ทุกกรณีต้องถูกล็อก `429` (`Retry-After: 900`) ที่ครั้งที่ 5 และ `loopback-direct` บนคอมยังไม่ถูกล็อก
+     8. **`POST /api/change-password` Rate Limit & Scrypt Semaphore (H3-10):** มือถือที่จับคู่แล้วส่ง `currentPassword` ผิด 5 ครั้งใน 10 นาที → หน่วงครั้งที่ 3–4 แล้วล็อก `429` (`Retry-After: 900`); ยิงพร้อมกัน 3 งานข้าม login/change-password → งานที่ 3 ได้ `429`
+     9. **`POST /api/settings` Loopback-Only `server` & `desktop` (H3-11):** มือถือที่จับคู่แล้วส่ง `{ server: { port: 9999 } }`, `{ desktop: { autoStart: false } }`, หรือ `{ remoteAccess: ... }` → ได้ **`403`** ทุกกรณี; ส่ง `{ coordinatorProvider }` / `{ globalBlocked }` ยังได้ `200`; direct loopback แก้ได้ทั้งหมด
 
 ### ชิ้นงาน W4: Frontend UI/UX v2 (Desktop + Mobile, ภาษาไทย), 4 Remote Modes, Pairing Modal & Offline QR
 ทำตาม wireframe และข้อความไทยใน [06-ux-ui.md](./06-ux-ui.md) ทุกประการ:
@@ -617,3 +660,34 @@ export interface AuthRateLimiter {
    git check-ignore -v .env .env.local .npmrc test.key test.jks data/settings.json data/devices.json
    ```
 4. รัน secret scan + grep ตรวจข้อมูลส่วนตัว/path เครื่องจริง/IP จริง/อีเมลจริง (ต้องได้ 0 รายการ) แล้วส่งให้ **คนตรวจพิจารณา** (Claude Opus 5.5 `high`)
+
+---
+
+## 3.7 แผนแก้งานความปลอดภัยรอบทบทวน (Security Hardening Delta — 2 ชิ้นงานแยกไฟล์ขาดจากกัน)
+
+สำหรับรอบแก้ช่องโหว่จากการตรวจพิจารณา (`partB-review-r1`) แบ่งงานฝั่งออกแบบออกเป็น **2 ชิ้นงานที่แยกไฟล์ขาดจากกัน 100% (`S1 ∩ S2 = ∅`)** และสามารถทำขนานกันหรือ merge ลำดับใดก็ได้ (`S1 → S2` หรือ `S2 → S1`) โดย **ไม่รวม** 3 รายการที่คนทำแก้ไขเองโดยตรงอยู่แล้ว (ไม่ส่ง `passwordHash`/`passwordSalt` ใน backup export, H2-7 residual, เวอร์ชัน `2.0.0`):
+
+| ชิ้นงาน | ขอบเขตงาน | ไฟล์ที่เป็นเจ้าของ (ห้ามแตะไฟล์อื่น) | เกณฑ์ตรวจรับที่ต้องผ่าน |
+|---|---|---|---|
+| **S1** *(W2 scope)* | รับ `listenPort?: number` จริงใน `getRemoteAccessStatus` / `applyRemoteAccessMode` และใช้ `http://127.0.0.1:<listenPort>` แทนการพึ่ง `settings.server.port` ตรงๆ | `src/adapters/remote-access.ts`, `src/adapters/adapters.test.ts` | `H2-9` (และคงผ่าน `H2-1`..`H2-8`) |
+| **S2** *(W3 scope)* | (1) `isLoopbackDirect(req, listenPort)` + Gate 0–3 (`Host` allowlist, `Origin`, `Sec-Fetch-Site`, `Content-Type: application/json`) (2) `getClientKey(req, activeMode, listenPort)` ตามตารางโหมด × header + prune expired keys (3) Rate limit 5/10m→15m + shared `scrypt` semaphore บน `POST /api/change-password` (4) บังคับ `server` และ `desktop` เป็น PC-only (`403`) ใน `POST /api/settings` + ส่ง `ctx.listenPort` เข้า remote-access adapter | `src/rate-limit.ts`, `src/server-v2.ts`, `src/routes.ts`, `src/server-v2.test.ts` | `H3-3`, `H3-7`, `H3-8`, `H3-9`, `H3-10`, `H3-11` (และคงผ่าน `H3-1`..`H3-6`) |
+
+### ขั้นตอนทำตามทีละข้อ (สำหรับโมเดลเล็ก/กลาง)
+- **ชิ้นงาน S1:**
+  1. ใน `src/adapters/remote-access.ts`: เพิ่มพารามิเตอร์ optional `listenPort?: number` ต่อท้าย `getRemoteAccessStatus(settings, cliRunner?, listenPort?)` และ `applyRemoteAccessMode(targetMode, settings, cliRunner?, listenPort?)`; ใช้ `const targetPort = (typeof listenPort === 'number' && Number.isInteger(listenPort) && listenPort >= 1 && listenPort <= 65535) ? listenPort : settings.server.port` ในทั้ง `status.port` และอาร์กิวเมนต์ `http://127.0.0.1:${targetPort}` ของ `tailscale funnel/serve --bg`
+  2. ใน `src/adapters/adapters.test.ts`: เพิ่มเทสต์ `H2-9` (ตั้ง `settings.server.port = 9999`, ส่ง `listenPort = 3000` → ยืนยันว่าคำสั่ง CLI ชี้ไป `http://127.0.0.1:3000` และ `status.port === 3000`)
+  3. ตรวจรัน: `npm.cmd run build; node --test dist/adapters/adapters.test.js`
+- **ชิ้นงาน S2:**
+  1. ใน `src/rate-limit.ts`: คงค่าคงที่ตามคำตัดสินเจ้าของ (`5` fails / `10` min → `15` min `900s`, delay `0/0/0/1000/3000`, global remote `15` / `10` min → `10` min) และเพิ่มการกวาดลบ (prune) คีย์ที่หมดอายุ (`lockedUntil <= nowMs` และ `failures.length === 0`) ใน `check` / `recordFailure`
+  2. ใน `src/server-v2.ts`:
+     - เพิ่ม `x-forwarded-host` ใน `PROXY_HEADERS`
+     - Implement `isAllowedLoopbackHost(hostHeader, listenPort)`, `expectedRequestOrigin(req, listenPort)`, `isLoopbackDirect(req, listenPort)`, `isJsonContentType(req)`, `normalizeClientIp(raw)`, และ `getClientKey(req, activeMode, listenPort)` ตาม Section 1.1.1 ข้อ 4 และ ข้อ 5.1 เป๊ะๆ
+     - ดึง `listenPort` จริงจาก `(server.address() as AddressInfo)?.port` (fallback `options.listenPort ?? storePort`) และอ่าน `activeMode` แบบ fail-closed (`try { mode = store.getSettings().remoteAccess.mode } catch { mode = 'off' }`)
+     - บังคับ Gate 0 (Host/DNS rebinding → `400`/`403`) → Static → Gate 1 (Origin/Sec-Fetch-Site → `403`) → Gate 2 (route match, `loopbackOnly` `403`, default-deny `401`) → Gate 3 (`Content-Type` → `415`) ก่อนเรียก handler / rate limiter / `scrypt`; แปลง `UnsupportedMediaTypeError` → `415` ใน `handleError`
+  3. ใน `src/routes.ts`:
+     - เพิ่ม `listenPort: number` ใน `ApiRouteContext` และส่ง `ctx.listenPort` เข้า `getRemoteAccessStatus` / `applyRemoteAccessMode`
+     - `readJsonBody`: ตรวจ `isJsonContentType(req)` (โยน `UnsupportedMediaTypeError` → `415` หากไม่ใช่ `application/json`)
+     - `POST /api/change-password`: หลังตรวจ PC-only `signOutAllDevices` (`403`), ให้ตรวจ `rateLimiter.check` → จอง shared `scrypt` semaphore (max 2, คืนใน `finally`) → เรียก `store.changePassword`; เมื่อ `INVALID_CURRENT_PASSWORD` เรียก `rateLimiter.recordFailure` (ล็อก → `429` + `Retry-After`, มิฉะนั้นหน่วง `delayMs` แล้ว `400`), เมื่อสำเร็จเรียก `rateLimiter.recordSuccess`
+     - `POST /api/settings`: เมื่อ `!ctx.loopbackDirect` และ `body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined` → ตอบ **`403`** ทันที
+  4. ใน `src/server-v2.test.ts`: เพิ่มเทสต์ครบตาม `H3-8`, `H3-9`, `H3-10`, `H3-11` และยืนยันว่า `H3-3` ตรวจ lockout `900s` (15 นาที)
+  5. ตรวจรัน: `npm.cmd run build; node --test dist/server-v2.test.js`

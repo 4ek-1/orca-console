@@ -91,13 +91,16 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
   2. `GET /api/auth-state` — คืนเฉพาะสถานะขั้นต่ำ `{ authenticated: false, needsSetup: false, settingsError, isLoopbackDirect: false }` (**ห้าม** คืนเวอร์ชันแอป, ชื่อเครื่อง, พอร์ต, ข้อมูลโปรไฟล์, โควตา, แผนก หรือรายชื่ออุปกรณ์เมื่อยังไม่ล็อกอิน)
   3. `POST /api/login` — อยู่ใต้ **Rate Limiting + หน่วงเวลา + Lockout** + streaming body limit `16 KB` + async `scrypt` semaphore
   4. `POST /api/pairing/redeem` — อยู่ใต้ **Rate Limiting + หน่วงเวลา + Lockout** + streaming body limit `16 KB`
-- **เส้นทางที่อนุญาตเฉพาะ Direct Loopback บนเครื่องคอมหลักเท่านั้น (`isLoopbackDirect`):**
-  - `GET /api/health` — ถ้ามาจาก **direct loopback** (`127.0.0.1` / `::1` และไม่มี proxy headers) ตอบ `200 { ok: true, ... }` สำหรับ Tauri healthcheck; **ถ้ามาจากภายนอก/ผ่าน proxy (Funnel/Serve/Cloudflare) โดยยังไม่ล็อกอิน ตอบ `401 Unauthorized`** (ไม่รั่วข้อมูลใดๆ ออกสู่สาธารณะ)
-  - `POST /api/setup` — ตั้งรหัสผ่านครั้งแรกได้เฉพาะ direct loopback แบบ Atomic (`403` ถ้าผ่าน proxy, `409` ถ้ามีรหัสแล้ว, `503` ถ้า settings เสีย)
-  - `POST /api/pairing/create` & `DELETE /api/pairing/pending` — สร้าง/ยกเลิก QR และรหัสจับคู่มือถือได้เฉพาะ direct loopback (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
-  - `POST /api/remote-access/mode` (รวมถึงการแก้ค่า `remoteAccess` ใดๆ) — เปิด/ปิด/สลับ Funnel, Serve, Cloudflare Tunnel, Off ได้เฉพาะ direct loopback (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
-  - `POST /api/devices/revoke-all` — เพิกถอนทุกอุปกรณ์พร้อมกันได้เฉพาะ direct loopback (`403` ถ้าผ่าน proxy)
-- **ทุก `/api/*` อื่นทั้งหมด** (`/api/state`, `/api/profiles*`, `/api/active`, `/api/warnings`, `/api/settings`, `/api/departments*`, `/api/quota`, `/api/autopick/preview`, `/api/devices`, `/api/remote-access`, `/api/backup/*`, `/api/change-password`, `/api/logout`) ต้องยืนยันตัวตนด้วย Cookie `orca_session` หรือ `Authorization: Bearer <token>` ที่ตรงกับ `sessions.json` หรือ `devices.json` มิฉะนั้นตอบ **`401 Unauthorized`** ทันที
+- **เส้นทางและฟิลด์ที่อนุญาตเฉพาะเครื่องคอมหลัก (`isLoopbackDirect(req, listenPort) === true` ตามเกณฑ์ข้อ 4):**
+  - `GET /api/health` — ถ้ามาจาก **เครื่องคอมหลัก (`isLoopbackDirect`)** ตอบ `200 { ok: true, ... }` สำหรับ Tauri healthcheck; **ถ้ามาจากภายนอก/ผ่าน proxy (Funnel/Serve/Cloudflare) โดยยังไม่ล็อกอิน ตอบ `401 Unauthorized`** (ไม่รั่วข้อมูลใดๆ ออกสู่สาธารณะ)
+  - `POST /api/setup` — ตั้งรหัสผ่านครั้งแรกได้เฉพาะเครื่องคอมหลักแบบ Atomic (`403` ถ้าผ่าน proxy หรือข้ามต้นทาง, `409` ถ้ามีรหัสแล้ว, `503` ถ้า settings เสีย)
+  - `POST /api/pairing/create` & `DELETE /api/pairing/pending` — สร้าง/ยกเลิก QR และรหัสจับคู่มือถือได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
+  - `POST /api/remote-access/mode` — เปิด/ปิด/สลับ Funnel, Serve, Cloudflare Tunnel, Off ได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
+  - `POST /api/devices/revoke-all` — เพิกถอนทุกอุปกรณ์พร้อมกันได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
+  - `POST /api/change-password` **เฉพาะเมื่อส่งตัวเลือก `signOutAllDevices: true`** (รวม alias `revokePairedDevices` / `allDevices`) — เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดพร้อมเปลี่ยนรหัสทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy; การเปลี่ยนรหัสผ่านโดยไม่ติ๊กตัวเลือกนี้ยังทำได้จากมือถือ)
+  - `POST /api/settings` **เฉพาะฟิลด์ที่คุมประตูเครือข่ายและโปรแกรมเดสก์ท็อป:** ห้ามส่ง/แก้ไข `remoteAccess`, **`server`** (รวม `server.port`, `server.bindHost`), หรือ **`desktop`** (รวม `desktop.autoStart`, `desktop.minimizeToTray`, `desktop.autoCheckUpdates`) จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (นอกจากนี้คำสั่งเปิดประตู Funnel/Serve ต้องใช้ **พอร์ตที่เซิร์ฟเวอร์ฟังอยู่จริง `listenPort`** เสมอ ไม่ดึง `settings.server.port` ไปชี้บริการอื่นบนเครื่อง)
+  - `POST /api/backup/import` **เมื่อไฟล์สำรองมีส่วน `settings`** — ทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
+- **ทุก `/api/*` อื่นทั้งหมด** (`/api/state`, `/api/profiles*`, `/api/active`, `/api/warnings`, `/api/settings` เฉพาะฟิลด์ที่ไม่ใช่ PC-only, `/api/departments*`, `/api/quota`, `/api/autopick/preview`, `/api/devices`, `/api/remote-access`, `/api/backup/*`, `/api/change-password`, `/api/logout`) ต้องยืนยันตัวตนด้วย Cookie `orca_session` หรือ `Authorization: Bearer <token>` ที่ตรงกับ `sessions.json` หรือ `devices.json` มิฉะนั้นตอบ **`401 Unauthorized`** ทันที
 
 ### 3. ระบบจับคู่มือถือสไตล์ Orca (Orca-style Phone Pairing)
 1. **สร้างรหัสจับคู่ (PC Loopback-only):**
@@ -118,32 +121,115 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    - หน้าตั้งค่าแสดงรายการอุปกรณ์ที่จับคู่ (ชื่อ, เวลาใช้งานล่าสุด) พร้อมปุ่ม **"เพิกถอนสิทธิ์"** ทีละเครื่อง (`DELETE /api/devices/:id`) ซึ่งลบ hash ออกจาก `devices.json` แบบ atomic ทันที → คำขอถัดไปจากอุปกรณ์นั้นได้ **`401 Unauthorized`** ทันที
    - ระบบรหัสผ่านเดิม (คำตัดสินข้อ 8, อายุ 7 วัน / จำ 30 วันใน `sessions.json`) คงอยู่ครบถ้วนเป็นทางสำรอง
 
-### 4. การตรวจ Trusted Proxy, Loopback-Direct และ Cookie Policy
-- `isLoopbackAddress(addr)` = `addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'`
-- `hasProxyHeaders(req)` = ตรวจพบ header ใดๆ ในชุด: `x-forwarded-for`, `x-forwarded-proto`, `forwarded`, `tailscale-user-login`, `cf-connecting-ip`, `cf-ray`, `cf-access-jwt-assertion`
-- `isLoopbackDirect(req)` = `isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req)`
-- `isRequestHttps(req)` = `Boolean(req.socket.encrypted) || (isLoopbackAddress(req.socket.remoteAddress) && firstProto(req.headers['x-forwarded-proto']) === 'https')` — **ห้ามเชื่อ `X-Forwarded-Proto` หาก TCP socket ไม่ใช่ loopback**
-- Cookie `orca_session` ตั้ง **`HttpOnly; SameSite=Strict; Path=/`** เสมอ และเพิ่ม **`Secure`** ทุกครั้งที่ `isRequestHttps(req) === true`
+### 4. การตัดสินว่าคำขอมาจากเครื่องคอมหลักจริง (`isLoopbackDirect`), กฎ Host/Origin/Content-Type (กัน Cross-Origin & DNS Rebinding) และ Cookie Policy
+
+ห้ามตัดสินว่าคำขอมาจากเครื่องคอมหลักด้วย TCP socket + ไม่มี proxy header เพียงอย่างเดียว เพราะหน้าเว็บภายนอกที่เปิดบนเบราว์เซอร์ของเครื่องคอมเดียวกันสามารถยิง no-preflight `POST` (`Content-Type: text/plain`) หรือใช้ **DNS Rebinding** (`http://attacker.example:<port>` ชี้มา `127.0.0.1`) เพื่อสวมรอยเป็น PC ได้ ระบบจึงบังคับกฎต่อไปนี้ครบทุกข้อ:
+
+1. **นิยามพื้นฐาน:**
+   - `isLoopbackAddress(addr)` = `addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'`
+   - `PROXY_HEADERS` = `['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'forwarded', 'tailscale-user-login', 'cf-connecting-ip', 'cf-ray', 'cf-access-jwt-assertion']`
+   - `hasProxyHeaders(req)` = ตรวจพบ header ใดๆ ใน `PROXY_HEADERS` (`req.headers[name] !== undefined`)
+   - **รายการ `Host` ที่อนุญาตสำหรับเครื่องคอมหลัก (`allowedLoopbackHosts(listenPort)`):** โดย `listenPort` คือพอร์ต TCP จริงที่เซิร์ฟเวอร์ bind อยู่ (`server.address().port` ไม่ hardcode `3000`):
+     - กรณี `listenPort !== 80` (กรณีปกติ เช่น `3000` หรือพอร์ตทดสอบ): **อนุญาตเฉพาะ 3 ค่านี้เท่านั้น** (เทียบแบบ lowercase หลัง trim):
+       1. `127.0.0.1:<listenPort>`
+       2. `localhost:<listenPort>`
+       3. `[::1]:<listenPort>`
+     - กรณี `listenPort === 80`: อนุญาตเพิ่มเติมเฉพาะรูปแบบไม่ระบุพอร์ต `127.0.0.1`, `localhost`, `[::1]`
+     - **ปฏิเสธทุกค่าอื่นทั้งหมด** (เช่น `attacker.example:3000`, `127.0.0.1.nip.io:3000`, `sub.localhost:3000`, พอร์ตไม่ตรง, หรือไม่มี `:3000` เมื่อฟังที่พอร์ต `3000`)
+   - **`expectedRequestOrigin(req, listenPort)`:**
+     - คำขอตรง (ไม่มี proxy header): `new URL('http://' + normalizedHost).origin` (เมื่อ `normalizedHost` อยู่ใน `allowedLoopbackHosts(listenPort)`)
+     - คำขอผ่าน trusted loopback proxy (`isLoopbackAddress && hasProxyHeaders`): `scheme = isRequestHttps(req) ? 'https' : 'http'`, `externalHost = firstHeaderValue(req.headers['x-forwarded-host']) || normalizedHost` → `new URL(scheme + '://' + externalHost).origin`
+   - **เงื่อนไขครบ 5 ข้อของ `isLoopbackDirect(req, listenPort) === true` (ต้องผ่านครบทุกข้อ):**
+     1. `isLoopbackAddress(req.socket.remoteAddress) === true`
+     2. `hasProxyHeaders(req) === false`
+     3. `isAllowedLoopbackHost(req.headers.host, listenPort) === true`
+     4. **`Origin` (เมื่อมีส่งมา):** ถ้าไม่มี header `Origin` (เช่น Tauri Rust healthcheck, CLI, Node tests) ถือว่าผ่าน; ถ้ามีส่งมา ต้องเป็น single string ที่ parse ด้วย `new URL(origin)` ได้, ไม่ใช่ `"null"`, และ `parsed.origin === expectedRequestOrigin(req, listenPort)` เป๊ะ (เช่น `Host: 127.0.0.1:3000` ต้องคู่กับ `Origin: http://127.0.0.1:3000` เท่านั้น — `Origin: http://localhost:3000` ถือว่าข้ามต้นทางและไม่ผ่าน)
+     5. **`Sec-Fetch-Site` (เมื่อมีส่งมา):** ถ้าไม่มี header `Sec-Fetch-Site` (ไคลเอนต์ไม่ใช่เบราว์เซอร์) ถือว่าผ่าน; ถ้ามีส่งมา ค่าหลัง trim+lowercase ต้องอยู่ใน `{'same-origin', 'none'}` เท่านั้น (ปฏิเสธ `'cross-site'`, `'same-site'`, ค่าว่าง, และค่าอื่นทั้งหมด)
+
+2. **กฎ `Content-Type` สำหรับ `/api/*` ที่เปลี่ยนสถานะ (`POST` / `PUT` / `PATCH` / `DELETE`):**
+   - `isJsonContentType(req)`: ตัดพารามิเตอร์หลัง `;` แล้ว trim+lowercase → ต้องเท่ากับ **`'application/json'`** เท่านั้น (รองรับเช่น `application/json` หรือ `application/json; charset=utf-8`)
+   - **กลุ่ม JSON-body routes** (`/api/setup`, `/api/login`, `/api/pairing/redeem`, `/api/remote-access/mode`, `/api/change-password`, `/api/profiles/new`, `/api/profiles`, `/api/active`, `/api/warnings`, `/api/settings`, `/api/departments/config`, `/api/autopick/preview`, `/api/backup/import`): **บังคับ `isJsonContentType(req) === true`** — หากไม่มี `Content-Type` หรือส่ง `text/plain` / `application/x-www-form-urlencoded` / `multipart/form-data` → ปฏิเสธทันทีด้วย **`415 Unsupported Media Type`**
+   - **กลุ่ม Bodyless / Optional-body mutating routes** (`POST /api/pairing/create`, `DELETE /api/pairing/pending`, `POST /api/devices/revoke-all`, `DELETE /api/devices/:id`, `DELETE /api/profiles/:id`, `POST /api/logout`): หากมีการส่ง `Content-Type` หรือมี body ไม่ว่าง (`content-length > 0` หรือมี `transfer-encoding`) → บังคับ `isJsonContentType(req) === true` มิฉะนั้น **`415 Unsupported Media Type`**; หากไม่มีทั้ง `Content-Type` และไม่มี body อนุญาตเมื่อผ่านด่าน `Host` + `Origin` + `Sec-Fetch-Site` แล้วเท่านั้น
+
+3. **ตำแหน่งและลำดับการตรวจ (Exact Middleware Gate Order — ทำงานก่อน state change, rate-limit counter, หรือ `scrypt` เสมอ):**
+   1. **Gate 0 — Host & Anti-DNS-Rebinding (ทุกคำขอ ทั้ง static `/` และ `/api/*`):**
+      - `Host` หาย / ว่าง / รูปแบบผิด (มีช่องว่าง, `@`, `/`, `\`, `?`, `#`, control char หรือหลายค่าไม่ตรงกัน) → **`400 Bad Request`**
+      - `isLoopbackAddress(remoteAddress) && !hasProxyHeaders(req) && !isAllowedLoopbackHost(req.headers.host, listenPort)` → **`403 Forbidden`** ทันที (**หยุดทั้ง static และทุก `/api/*` รวมถึง `/api/auth-state`, `/api/health`, `/api/setup`, `/api/login`, `/api/pairing/create`**)
+   2. **Static Shell (`!pathname.startsWith('/api/')`):** เฉพาะ `GET`/`HEAD` (อื่น `404`) — ไม่บังคับ `Sec-Fetch-Site` กับการเปิดหน้าแรก `GET /` เพื่อให้มือถือเปิดลิงก์ QR จากกล้อง/แอปภายนอกได้
+   3. **Gate 1 — Cross-Origin / CSRF Gate (ทุก `/api/*` ทั้ง `GET` และ mutating):**
+      - ถ้ามี `Origin` และไม่ตรง `expectedRequestOrigin(req, listenPort)` (รวม `Origin: null`) → **`403 Forbidden`** ทันที
+      - ถ้ามี `Sec-Fetch-Site` และไม่อยู่ใน `{'same-origin', 'none'}` (เช่น `cross-site`, `same-site`) → **`403 Forbidden`** ทันที
+   4. **Gate 2 — Route Match, `loopbackOnly` & Default-Deny Auth:**
+      - ไม่พบ route: ไม่ล็อกอิน → **`401`**, ล็อกอินแล้ว → **`404`**
+      - `route.loopbackOnly && !isLoopbackDirect(req, listenPort)` → **`403 Forbidden`**
+      - `route.access === 'health'` และ `!auth.authenticated && !isLoopbackDirect(req, listenPort)` → **`401 Unauthorized`**
+      - `route.access === 'auth'` และ `!auth.authenticated` → **`401 Unauthorized`**
+   5. **Gate 3 — `Content-Type` Gate (ทุก mutating `/api/*`):** ไม่ผ่านกฎข้อ 2 → **`415 Unsupported Media Type`** ทันที
+   6. **Gate 4 — Streaming Body Limit (`16 KB` / `1 MB` → `413`) → JSON Parse (`400`) → Rate Limit (`429`) → Scrypt Semaphore (`429`) → Handler**
+   - *ผลลัพธ์ด้านความปลอดภัย:* หน้าเว็บภายนอกบนเบราว์เซอร์ PC ที่ยิง `POST /api/setup` หรือ `POST /api/login` (`text/plain` หรือ DNS rebinding) จะถูกตัดออกที่ Gate 0 / Gate 1 / Gate 3 ด้วย **`403`** หรือ **`415`** **ก่อนแตะ `rateLimiter`, `settings.json`, หรือ `scrypt`** จึงตั้งรหัสแทนเจ้าของไม่ได้และทำให้คีย์ `loopback-direct` บน PC ถูกล็อกไม่ได้
+
+4. **ตารางตัดสินใจ (Real-PC & Anti-CSRF / Anti-DNS-Rebinding Decision Table):**
+
+| กรณีคำขอ | Socket | Proxy Headers | `Host` | `Origin` | `Sec-Fetch-Site` | `Content-Type` (POST) | `isLoopbackDirect` | ผลลัพธ์ที่ด่าน Middleware |
+|---|---|---|---|---|---|---|---|---|
+| Tauri WebView2 / เบราว์เซอร์บน PC | Loopback | ไม่มี | `127.0.0.1:<port>` (หรือ `localhost:<port>`, `[::1]:<port>`) | `http://127.0.0.1:<port>` (ตรง `Host`) | `same-origin` หรือ `none` | `application/json` (หรือว่างบน bodyless route) | **`true`** | **ผ่าน** (เข้า PC-only routes ได้) |
+| Tauri Rust healthcheck / CLI / Node test บน PC | Loopback | ไม่มี | `127.0.0.1:<port>` (ใน allowlist) | *(ไม่มี)* | *(ไม่มี)* | `application/json` (หรือว่างบน bodyless/GET) | **`true`** | **ผ่าน** (เข้า `/api/health`, `/api/setup`, ฯลฯ ได้) |
+| **DNS Rebinding** (`http://attacker.example:<port>`) | Loopback | ไม่มี | `attacker.example:<port>` *(นอก allowlist)* | `http://attacker.example:<port>` | `same-origin` | `application/json` | **`false`** | **`403 Forbidden`** ที่ Gate 0 (ทุก route รวมถึง `/api/auth-state`, `/api/setup`, `/api/pairing/create`, `/api/login`, `/`) |
+| `Host` หาย / ว่าง / ผิดรูปแบบ | ใดๆ | ใดๆ | *(หาย/ว่าง/ผิดรูป)* | ใดๆ | ใดๆ | ใดๆ | **`false`** | **`400 Bad Request`** ที่ Gate 0 |
+| **Cross-origin `text/plain` POST** จากเว็บอื่นบน PC | Loopback | ไม่มี | `127.0.0.1:<port>` | `https://attacker.example` | `cross-site` | `text/plain` | **`false`** | **`403 Forbidden`** ที่ Gate 1 (ก่อน rate limit / state / scrypt) |
+| **Cross-origin `Origin: null`** (sandboxed iframe / `file://`) | Loopback | ไม่มี | `127.0.0.1:<port>` | `null` | `cross-site` | `application/json` | **`false`** | **`403 Forbidden`** ที่ Gate 1 |
+| ข้ามชื่อ host บน loopback (`localhost` → `127.0.0.1`) | Loopback | ไม่มี | `127.0.0.1:<port>` | `http://localhost:<port>` | `cross-site` | `application/json` | **`false`** | **`403 Forbidden`** ที่ Gate 1 |
+| ไคลเอนต์ไม่มี `Origin`/`Sec-Fetch-Site` แต่ส่ง `text/plain` มา JSON route | Loopback | ไม่มี | `127.0.0.1:<port>` | *(ไม่มี)* | *(ไม่มี)* | `text/plain` | `true` | **`415 Unsupported Media Type`** ที่ Gate 3 (ก่อน rate limit / state / scrypt) |
+| เบราว์เซอร์มือถือผ่าน Funnel/Serve/Cloudflare (same-origin) | Loopback (proxy) | มี | `pc-home.tailnet.ts.net` (หรือ `X-Forwarded-Host`) | `https://pc-home.tailnet.ts.net` | `same-origin` | `application/json` | **`false`** | **ผ่าน Gate 0–3** → ปฏิเสธ PC-only routes ด้วย **`403`**, route ปกติต้อง auth (`401`) |
+| เบราว์เซอร์ข้ามไซต์ยิงใส่ Funnel/Cloudflare (`POST /api/*`) | Loopback (proxy) | มี | `pc-home.tailnet.ts.net` | `https://attacker.example` | `cross-site` / `same-site` | ใดๆ | **`false`** | **`403 Forbidden`** ที่ Gate 1 |
+| แอป Android native ผ่าน Funnel/Serve/Cloudflare (`Bearer`) | Loopback (proxy) | มี | `pc-home.tailnet.ts.net` | *(ไม่มี)* | *(ไม่มี)* | `application/json` | **`false`** | **ผ่าน Gate 0–3** → ปฏิเสธ PC-only routes ด้วย **`403`**, route ปกติผ่านด้วย Bearer token |
+
+5. **HTTPS Detection & Cookie Policy:**
+   - `isRequestHttps(req)` = `Boolean(req.socket.encrypted) || (isLoopbackAddress(req.socket.remoteAddress) && firstProto(req.headers['x-forwarded-proto']) === 'https')` — **ห้ามเชื่อ `X-Forwarded-Proto` หาก TCP socket ไม่ใช่ loopback**
+   - Cookie `orca_session` ตั้ง **`HttpOnly; SameSite=Strict; Path=/`** เสมอ และเพิ่ม **`Secure`** ทุกครั้งที่ `isRequestHttps(req) === true`
 
 ### 5. Rate Limiting, Progressive Delay, Temporary Lockout & Anti-DoS (สำหรับ Public Funnel)
-ครอบคลุม **ทั้ง `POST /api/login` และ `POST /api/pairing/redeem`** และทำงาน **ก่อน** เรียก `scrypt` หรือตรวจ hash:
-1. **การแยกคีย์ต้นทาง (Trusted Client Key):**
-   - ถ้า `isLoopbackDirect(req)` → คีย์คือ `"loopback-direct"` (เครื่องคอมหลัก)
-   - ถ้าผ่าน trusted loopback proxy (`isLoopbackAddress && hasProxyHeaders`) → ดึง IP จริงจาก `cf-connecting-ip` (Cloudflare) หรือ IP ต้นทางจาก `x-forwarded-for` (Tailscale Funnel/Serve) เป็นคีย์ราย IP
-2. **กฎ Rate Limit + หน่วงเวลา + ล็อกชั่วคราวราย IP:**
-   - ผิดครั้งที่ 1–2: ตอบทันที (หน่วง `0 ms`)
-   - ผิดครั้งที่ 3: หน่วงเวลา `1,000 ms` (progressive delay)
-   - ผิดครั้งที่ 4: หน่วงเวลา `3,000 ms`
-   - ผิดครั้งที่ 5: **ล็อกชั่วคราว 5 นาที (`300s`)** → ตอบ **`429 Too Many Requests`** พร้อม header `Retry-After` และ JSON `{ error, retryAfterSec }`
-   - หากถูกปลดล็อกแล้วทำผิดครบจนโดนล็อกซ้ำภายใน 30 นาที: **ยกระดับเป็นล็อก 15 นาที (`900s`)**
-   - เมื่อยืนยันตัวตนสำเร็จ: รีเซ็ตตัวนับผิดของคีย์นั้นเป็น 0
+ครอบคลุม **ทั้ง `POST /api/login`, `POST /api/pairing/redeem`, และ `POST /api/change-password` (ส่วนตรวจรหัสผ่านเดิม)** และทำงาน **หลัง Gate 0–3 และก่อนเรียก `scrypt` หรือตรวจ hash เสมอ**:
+
+1. **การเชื่อ Header ที่อยู่ต้นทางตามโหมดการเข้าถึง (Trusted Client-Address Headers Per Access Mode — กันปลอม Header หลบ Lockout):**
+   ห้ามเชื่อ `CF-Connecting-IP` นอกโหมด `cloudflare-tunnel` และห้ามใช้ค่า **ตัวแรก** ของ `X-Forwarded-For` เพราะ Tailscale ส่งต่อ header จากไคลเอนต์ตรงๆ ทำให้ผู้โจมตีปลอม `CF-Connecting-IP` หรือเติมค่าต้นทางใน `X-Forwarded-For` เพื่อเปลี่ยนคีย์ทุกครั้งได้
+   - **การอ่านโหมดปัจจุบัน (`activeMode`):** อ่าน `settings.remoteAccess.mode` แบบ **fail-closed** (หาก `settings.json` อ่านไม่ได้หรือเสียหายให้ถือเป็น `'off'`)
+   - **การตรวจและจัดรูปแบบ IP (`normalizeClientIp(raw)`):** trim + lowercase → ถ้าขึ้นต้น `::ffff:` ตัด prefix ให้เหลือ IPv4 มาตรฐาน → ตรวจด้วย `net.isIP(candidate) !== 0` (หากไม่ผ่านคืน `null`)
+   - **กฎอ่าน `X-Forwarded-For` (`rightmostXffIp`):** รวมค่า header `x-forwarded-for` (กรณีมีหลายบรรทัด Node รวมด้วย `,`) → แยกด้วย `,` แล้วตรวจ **เฉพาะ token สุดท้าย (ขวาสุด) ตัวเดียวเท่านั้น** ซึ่งเป็น hop ที่ local proxy (`tailscaled` / `cloudflared`) ต่อท้ายให้ — **ห้ามใช้ token แรก และห้ามไล่ย้อนไปทางซ้ายหาก token ขวาสุดไม่ใช่ IP ที่ถูกต้อง** (ถ้าขวาสุดว่างหรือผิดรูปแบบให้คืน `null` → ตกลงคีย์สำรอง `"proxy-unknown"` เพื่อไม่ให้ผู้โจมตีเลือกคีย์เองได้)
+
+   **ตารางโหมด × Header ที่เชื่อถือ (`getClientKey(req, activeMode, listenPort)`):**
+
+   | โหมด (`settings.remoteAccess.mode`) | TCP `remoteAddress` | `hasProxyHeaders` | `CF-Connecting-IP` | `X-Forwarded-For` | คีย์ Lockout (`clientKey`) | `isRemote` (นับใน Global Remote Bucket?) |
+   |---|---|---|---|---|---|---|
+   | ทุกโหมด | Loopback (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`) | `false` (+ ผ่าน `isLoopbackDirect` ครบ 5 ข้อ) | *(ไม่มี)* | *(ไม่มี)* | `"loopback-direct"` | `false` *(ผู้โจมตีภายนอกไม่มีวันล็อก PC ได้)* |
+   | `tailscale-funnel` | Loopback (`tailscaled`) | `true` | **ไม่เชื่อ / เมินเฉย** *(ผู้โจมตีปลอมผ่าน Funnel ได้)* | **เชื่อเฉพาะค่าขวาสุด (Last Entry)** *(ห้ามใช้ค่าแรก, ห้ามไล่ซ้าย)* | `"ip:" + lastXffIp` (ถ้าไม่มี/ผิดรูป → `"proxy-unknown"`) | `true` |
+   | `tailscale-serve` | Loopback (`tailscaled`) | `true` | **ไม่เชื่อ / เมินเฉย** | **เชื่อเฉพาะค่าขวาสุด (Last Entry)** | `"ip:" + lastXffIp` (ถ้าไม่มี/ผิดรูป → `"proxy-unknown"`) | `true` |
+   | `cloudflare-tunnel` | Loopback (`cloudflared`) | `true` | **เชื่อถือ** *(Cloudflare Edge เขียนทับให้; ต้องเป็น single IP ที่ผ่าน `net.isIP`)* | **สำรองเฉพาะค่าขวาสุดเมื่อไม่มี/ผิดรูปใน `CF-Connecting-IP`** *(เมินเฉยทันทีเมื่อ `CF-Connecting-IP` ถูกต้อง)* | `"ip:" + cfIp` → มิฉะนั้น `"ip:" + lastXffIp` → มิฉะนั้น `"proxy-unknown"` | `true` |
+   | `off` *(ปิดประตู / เฉพาะ PC)* | Loopback | `true` *(proxy header แปลกปลอมขณะปิดประตู)* | **ไม่เชื่อ / เมินเฉย** | **ไม่เชื่อ / เมินเฉย** | `"untrusted-proxy:" + normalizedSocketIp` *(คีย์เดียวตายตัว ปลอม header เปลี่ยนคีย์ไม่ได้)* | `true` |
+   | ทุกโหมด *(ป้องกันเชิงลึก / LAN)* | Non-loopback | `true` หรือ `false` | **ไม่เชื่อ / เมินเฉย** | **ไม่เชื่อ / เมินเฉย** | `"ip:" + normalizedSocketIp` | `true` |
+
+2. **กฎ Rate Limit + หน่วงเวลา + ล็อกชั่วคราวรายคีย์ (ตรงตามคำตัดสินเจ้าของ 28 พ.ย.):**
+   ใช้หน้าต่างเลื่อน (sliding window) **`10 นาที` (`600,000 ms`)** ต่อ `clientKey` (ใช้ตัวนับชุดเดียวกันร่วมระหว่าง `/api/login`, `/api/pairing/redeem`, และ `/api/change-password`):
+   - ผิดครั้งที่ 1–2 ภายใน 10 นาที: ตอบทันที (หน่วง `0 ms`)
+   - ผิดครั้งที่ 3 ภายใน 10 นาที: หน่วงเวลา `1,000 ms` (progressive delay)
+   - ผิดครั้งที่ 4 ภายใน 10 นาที: หน่วงเวลา `3,000 ms` (progressive delay)
+   - **ผิดครั้งที่ 5 ภายใน 10 นาที:** **ล็อกชั่วคราว 15 นาที (`900s`)** → ตอบ **`429 Too Many Requests`** พร้อม header `Retry-After` (วินาทีที่เหลือ สูงสุด `900`) และ JSON `{ error, retryAfterSec }`
+   - เมื่อยืนยันตัวตนสำเร็จ (ล็อกอินสำเร็จ / แลกรหัสจับคู่สำเร็จ / เปลี่ยนรหัสผ่านสำเร็จ): รีเซ็ตตัวนับผิดของ `clientKey` นั้นเป็น 0
+   - **การกวาดล้างหน่วยความจำ (Pruning):** กวาดรายการใน `keys` Map ที่หมดอายุแล้ว (`lockedUntil <= now` และไม่มี failure ในหน้าต่าง 10 นาที) เพื่อไม่ให้หน่วยความจำรั่วเมื่อมี IP ยิงเข้ามาหลากหลาย
 3. **เพดานรวมฝั่งภายนอก (Global Remote Bucket — กัน Distributed Brute-force บน Funnel):**
-   - นับเฉพาะคำขอที่ไม่ใช่ `loopback-direct` (ดังนั้น **ผู้โจมตีภายนอกไม่สามารถทำให้เครื่องคอมหลักถูกล็อกได้**)
-   - หากคำขอจากภายนอกรวมทุก IP ผิดถึง **15 ครั้งภายใน 10 นาที** → ล็อกการล็อกอิน/แลกรหัสจับคู่ฝั่งภายนอกทั้งหมดชั่วคราว **10 นาที (`600s`)** (ตอบ `429` + `Retry-After`) ขณะที่เครื่องคอมหลัก (`loopback-direct`) และอุปกรณ์ที่จับคู่ไว้แล้วยังใช้งานได้ตามปกติ
-4. **Anti-DoS เพิ่มเติม:**
-   - อ่าน request body แบบ streaming ตัดทันทีเมื่อเกิน `16 KB` (auth/pairing/setup) หรือ `1 MB` (data/backup) → **`413 Payload Too Large`**
-   - รหัสผ่านจำกัดความยาว `8..128` ตัวอักษร (ตรวจก่อน hash), รหัสจับคู่จำกัดความยาวไม่เกิน `64` ตัวอักษร
-   - ใช้ `crypto.scrypt` แบบ **async** พร้อม concurrency semaphore สูงสุด **2 งานพร้อมกัน** (เกินตอบ **`429`** ทันที)
+   - นับเฉพาะคำขอที่ `isRemote === true` (ดังนั้น **ผู้โจมตีภายนอกไม่สามารถทำให้เครื่องคอมหลัก `loopback-direct` ถูกล็อกได้** และด้วย Gate 0–3 ในข้อ 4 หน้าเว็บภายนอกบนเบราว์เซอร์ PC ก็ไม่สามารถยิงมานับใน `loopback-direct` ได้เช่นกัน)
+   - หากคำขอจากภายนอกรวมทุก IP ผิดถึง **15 ครั้งภายใน 10 นาที** → ล็อกฝั่งภายนอกทั้งหมดชั่วคราว **10 นาที (`600s`)** (ตอบ `429` + `Retry-After`) ขณะที่เครื่องคอมหลัก (`loopback-direct`) และอุปกรณ์ที่จับคู่ไว้แล้วยังใช้งานหน้าปกติได้
+4. **กฎเฉพาะของ `POST /api/change-password` (กันมือถือที่จับคู่แล้วเดารหัสผ่านเดิมหรือเผา CPU):**
+   - หลังผ่าน Gate 0–3, Auth (`401`), Body limit `16 KB` (`413`), และตรวจ PC-only ของ `signOutAllDevices` (`403` — ไม่นับเป็นความผิดและไม่แตะ `scrypt`):
+     1. ตรวจ `rateLimiter.check(clientKey, isRemote, now())` ก่อน → ถ้าถูกล็อกตอบ **`429`** + `Retry-After` ทันทีโดยไม่เรียก `scrypt`
+     2. จอง slot จาก **async `scrypt` semaphore ตัวเดียวกัน (สูงสุด 2 งานพร้อมกันรวมทั้ง `/api/login`, `/api/setup`, `/api/change-password`)** → ถ้าเต็มตอบ **`429`** ทันที และคืน slot ใน `finally`
+     3. เมื่อ `store.changePassword(...)` คืน `code === 'INVALID_CURRENT_PASSWORD'` → เรียก `rateLimiter.recordFailure(clientKey, isRemote, now())`: ถ้าครบเกณฑ์ล็อก (ครั้งที่ 5 ใน 10 นาที หรือ global remote bucket เต็ม) ตอบ **`429`** + `Retry-After`; มิฉะนั้นหน่วงตาม `delayMs` (`0` / `1000` / `3000 ms`) แล้วตอบ **`400`** `{ error, code: 'INVALID_CURRENT_PASSWORD' }`
+     4. เมื่อเปลี่ยนรหัสผ่านสำเร็จ (`ok: true`) → เรียก `rateLimiter.recordSuccess(clientKey)`
+     5. ข้อผิดพลาดอื่นที่ไม่ใช่รหัสผ่านเดิมผิด (เช่น `DEVICES_READ_FAILED`, `SESSIONS_REVOKE_FAILED`, `ROLLBACK_PARTIAL`, `SettingsCorruptError`) **ไม่**เรียก `recordFailure`
+5. **Anti-DoS เพิ่มเติม:**
+   - อ่าน request body แบบ streaming ตัดทันทีเมื่อเกิน `16 KB` (auth/pairing/setup/change-password) หรือ `1 MB` (data/backup) → **`413 Payload Too Large`**
+   - รหัสผ่านจำกัดความยาว `8..128` ตัวอักษร (และ `currentPassword` ≤ `128` ตรวจก่อน `scrypt`), รหัสจับคู่จำกัดความยาวไม่เกิน `64` ตัวอักษร
+   - ใช้ `crypto.scrypt` แบบ **async** พร้อม concurrency semaphore สูงสุด **2 งานพร้อมกัน** แชร์ร่วมระหว่าง `/api/login`, `/api/setup`, และ `/api/change-password` (เกินตอบ **`429`** ทันที)
 
 ### 6. Fail-closed Settings, Path Guard (ห้าม UNC) และ Public Repo Hygiene
 - **Fail-closed:** หากไฟล์ `settings.json` มีอยู่แล้วแต่เปิดอ่านไม่ได้หรือ JSON เสียหาย ห้ามถอยกลับเป็น `needsSetup: true` และห้ามเขียนทับไฟล์เดิม → คืน `settingsError: true` และตอบ **`503`** ที่ `/api/setup`, `/api/login`, `/api/pairing/redeem` พร้อมคำแนะนำกู้คืนจาก `backups/` บนคอมหลัก
@@ -234,7 +320,7 @@ orca-console/
     └── backup-YYYYMMDD-HHMMSS/
 ```
 
-**การสำรองแยก (Backup Policy):** ปุ่ม **"ส่งออกข้อมูลสำรอง (.json)"** และ **"นำเข้าข้อมูลสำรอง"** จะ **ไม่รวม `sessions.json` และ `devices.json`** เพื่อความปลอดภัย (ไม่ให้ token hash/สิทธิ์อุปกรณ์หลุดออกไปกับไฟล์สำรอง)
+**การสำรองแยก (Backup Policy):** ปุ่ม **"ส่งออกข้อมูลสำรอง (.json)"** และ **"นำเข้าข้อมูลสำรอง"** จะ **ไม่รวม `sessions.json`, `devices.json` และไม่รวม `passwordHash`/`passwordSalt`** เพื่อความปลอดภัย (ไม่ให้ token hash/สิทธิ์อุปกรณ์หรือแฮชรหัสผ่านหลุดออกไปกับไฟล์สำรอง)
 
 ---
 
