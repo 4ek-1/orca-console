@@ -1977,3 +1977,80 @@ test('H2-7 Funnel→Serve with closed Serve and malformed Funnel keeps the previ
   );
   assert.deepEqual(result.status.unverifiedDoors, ['tailscale-funnel']);
 });
+
+test('H2-7 residual: Serve เปิดแล้วแต่ตรวจสถานะสุดท้ายผิดรูป ต้องคงโหมดเดิม ไม่ใช่ Serve ที่ยืนยันไม่ได้', async () => {
+  const dir = await tempDir();
+  const funnelJson = JSON.stringify({
+    TCP: { '443': { HTTPS: true } },
+    Web: { 'node.tailnet.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } },
+    AllowFunnel: { 'node.tailnet.ts.net:443': true },
+  });
+  let serveStatusCalls = 0;
+  let funnelStatusCalls = 0;
+  const { runner } = mockRunner((file, args) => {
+    const key = `${file} ${args.join(' ')}`;
+    if (key === 'tailscale version') return ok('1.104.7');
+    if (key === 'tailscale status --json') {
+      return ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'node.tailnet.ts.net.' } }));
+    }
+    if (key === 'tailscale serve status --json') {
+      serveStatusCalls += 1;
+      // Serve ปิดอยู่ก่อนสลับ (2 ครั้งแรก) แล้วโพรบหลังเปิดประตูผิดรูป (timeout)
+      if (serveStatusCalls <= 2) return ok('{}');
+      throw Object.assign(new Error('timed out'), {
+        stdout: '{"Web":',
+        stderr: 'No serve config.',
+        killed: true,
+      });
+    }
+    if (key === 'tailscale funnel status --json') {
+      funnelStatusCalls += 1;
+      if (funnelStatusCalls === 1) return ok(funnelJson); // Funnel เปิดอยู่ก่อนสลับ
+      return ok('{}'); // ปิดแล้วหลัง teardown
+    }
+    if (key === 'tailscale funnel reset' || key === 'tailscale serve reset') return ok();
+    if (key === 'tailscale serve --bg http://127.0.0.1:3000') return ok(); // "เปิด" แต่ไม่สะท้อนสถานะจริง
+    if (key === 'cloudflared --version') return fail('not installed');
+    return fail(`ไม่คาดคิดคำสั่ง: ${key}`);
+  });
+  const settings = settingsFor(dir, { remoteAccess: remoteAccess({ mode: 'tailscale-funnel' }) });
+
+  const result = await applyRemoteAccessMode('tailscale-serve', settings, runner);
+  assert.equal(result.ok, false);
+  assert.equal(
+    result.updatedRemoteAccess.mode,
+    'tailscale-funnel',
+    'ห้ามบันทึก Serve ที่ยืนยันไม่ได้ — ต้องคงโหมดที่เปิดก่อน teardown (Funnel เดิม)',
+  );
+  assert.equal(result.status.mode, 'tailscale-funnel', 'status ที่คืนต้องสะท้อนโหมดเดิมที่คงไว้');
+  assert.deepEqual(result.status.unverifiedDoors, ['tailscale-serve']);
+  assert.match(result.error ?? '', /ยืนยันไม่ได้/);
+});
+
+test('H2-9 listenPort ใช้เปิดประตูที่พอร์ตจริง ไม่ใช่ settings.server.port', async () => {
+  const dir = await tempDir();
+  const settings = settingsFor(dir, { server: { port: 9999, bindHost: '127.0.0.1' } });
+
+  const status = await getRemoteAccessStatus(settings, remoteAccessRunner({ funnelOn: false }).runner, 3000);
+  assert.equal(status.port, 3000, 'status.port ต้องเป็น listenPort จริง ไม่ใช่ settings.server.port');
+
+  const { runner: funnelRunner, calls: funnelCalls } = remoteAccessRunner({ funnelOn: false });
+  const funnel = await applyRemoteAccessMode('tailscale-funnel', settings, funnelRunner, 3000);
+  assert.equal(funnel.ok, true);
+  assert.equal(funnel.status.port, 3000);
+  const funnelStart = funnelCalls.find((call) => call.args[0] === 'funnel' && call.args.includes('--bg'));
+  assert.deepEqual(funnelStart?.args, ['funnel', '--bg', 'http://127.0.0.1:3000']);
+
+  const { runner: serveRunner, calls: serveCalls } = remoteAccessRunner({ funnelOn: false });
+  const serve = await applyRemoteAccessMode('tailscale-serve', settings, serveRunner, 3000);
+  assert.equal(serve.ok, true);
+  assert.equal(serve.status.port, 3000);
+  const serveStart = serveCalls.find((call) => call.args[0] === 'serve' && call.args.includes('--bg'));
+  assert.deepEqual(serveStart?.args, ['serve', '--bg', 'http://127.0.0.1:3000']);
+
+  const allCalls = [...funnelCalls, ...serveCalls];
+  assert.ok(
+    !allCalls.some((call) => call.args.join(' ').includes('127.0.0.1:9999')),
+    'ห้ามใช้พอร์ตจาก settings.server.port ในการเปิดประตู',
+  );
+});
