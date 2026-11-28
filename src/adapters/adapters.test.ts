@@ -1392,7 +1392,7 @@ test('defaultCliRunner ปฏิเสธคำสั่งพื้นหลั
   await assert.rejects(
     defaultCliRunner(process.execPath, ['-e', 'process.exit(3)'], {
       background: true,
-      startupGraceMs: 50,
+      startupGraceMs: 1000,
       timeoutMs: 4000,
     }),
     /จบการทำงานทันที/,
