@@ -567,7 +567,14 @@ export class Store {
           message: 'ยังไม่ได้ตั้งรหัสผ่านสำหรับเครื่องนี้ กรุณาตั้งรหัสผ่านก่อน',
         };
       }
-      if (!requirePasswordOnPc && current.auth.requirePasswordOnPc && hasPassword) {
+      if (!requirePasswordOnPc && current.auth.requirePasswordOnPc) {
+        if (!hasPassword) {
+          return {
+            ok: false,
+            code: 'PASSWORD_NOT_SET',
+            message: 'ยังไม่ได้ตั้งรหัสผ่านสำหรับเครื่องนี้ กรุณาตั้งรหัสผ่านก่อนจึงจะปิดการถามรหัสผ่านบนคอมหลักได้',
+          };
+        }
         const valid = await verifyPasswordAsync(
           options.currentPassword ?? '',
           current.passwordHash!,

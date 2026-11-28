@@ -1389,10 +1389,14 @@ test('H1-13 default/migrated auth.requirePasswordOnPc is true, policy change che
   const migrated = migrateSettings({ schemaVersion: 2, coordinatorProvider: 'claude' });
   assert.equal(migrated.auth.requirePasswordOnPc, true);
 
-  // (ค) Turning ON without a password fails with PASSWORD_NOT_SET
+  // (ค) Turning ON or OFF without a password fails with PASSWORD_NOT_SET inside settings critical section
   const noPassOn = await store.setRequirePasswordOnPc(true);
   assert.equal(noPassOn.ok, false);
   assert.equal(noPassOn.ok ? '' : noPassOn.code, 'PASSWORD_NOT_SET');
+  const noPassOff = await store.setRequirePasswordOnPc(false, { currentPassword: 'any-password-1' });
+  assert.equal(noPassOff.ok, false);
+  assert.equal(noPassOff.ok ? '' : noPassOff.code, 'PASSWORD_NOT_SET');
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, true);
 
   await store.setupPasswordAtomic('my-secret-pass-1');
 

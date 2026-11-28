@@ -1889,6 +1889,31 @@ test('H3-14 POST /api/auth/pc-policy is PC-only, rate-limited on OFF, and ON fro
   assert.equal((await fetch(`${base}/api/state`, { headers: { ...proxyHeaders, cookie: remotePasswordCookie } })).status, 200);
 });
 
+test('Blocker 1: POST /api/auth/pc-policy rejects ON->OFF when no password exists (e.g. post-reset retained local device pass)', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const desktop = await setupPassword(base);
+  const localDeviceToken = await pairPhone(base, desktop, 'เครื่องนี้');
+
+  // Reset password: passwordHash removed, requirePasswordOnPc restored to true, paired device retained
+  const reset = await store.resetPassword({ trigger: 'tray-dialog', nowMs: 1_000_000 });
+  assert.equal(reset.ok, true);
+  assert.equal((await store.getSettings()).passwordHash, undefined);
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, true);
+
+  // Retained device token can still authenticate on loopback, but MUST NOT turn PC password OFF without a password
+  const attempt = await post(
+    base,
+    '/api/auth/pc-policy',
+    { requirePasswordOnPc: false },
+    { authorization: `Bearer ${localDeviceToken}` },
+  );
+  assert.equal(attempt.status, 400);
+  const body = await attempt.json();
+  assert.equal(body.code, 'PASSWORD_NOT_SET');
+  assert.equal((await store.getSettings()).auth.requirePasswordOnPc, true);
+});
+
 // ---------------------------------------------------------------------------
 // H3-15 · Zero HTTP Password Reset Surface
 // ---------------------------------------------------------------------------

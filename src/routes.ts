@@ -457,11 +457,8 @@ async function handleAuthPcPolicy(ctx: ApiRouteContext): Promise<void> {
     return;
   }
   const target = body.requirePasswordOnPc;
-  const current = await ctx.store.getSettings();
-  const hasPassword = Boolean(current.passwordHash && current.passwordSalt);
-  const turningOff = current.auth.requirePasswordOnPc && !target;
 
-  if (turningOff && hasPassword) {
+  if (!target) {
     const pre = ctx.rateLimiter.check(ctx.clientKey, ctx.isRemote, ctx.now());
     if (!pre.allowed) {
       sendRateLimited(ctx.res, pre.retryAfterSec, 'ลองรหัสผ่านผิดหลายครั้ง กรุณารอสักครู่แล้วลองใหม่');
@@ -495,7 +492,7 @@ async function handleAuthPcPolicy(ctx: ApiRouteContext): Promise<void> {
       sendJson(ctx.res, 400, { error: result.message, code: result.code });
       return;
     }
-    ctx.rateLimiter.recordSuccess(ctx.clientKey);
+    if (result.changed) ctx.rateLimiter.recordSuccess(ctx.clientKey);
     sendJson(ctx.res, 200, {
       ok: true,
       settings: sanitizeSettings(result.settings, ctx.loopbackDirect),
@@ -504,13 +501,13 @@ async function handleAuthPcPolicy(ctx: ApiRouteContext): Promise<void> {
     return;
   }
 
-  const result = await ctx.store.setRequirePasswordOnPc(target, { nowMs: ctx.now() });
+  const result = await ctx.store.setRequirePasswordOnPc(true, { nowMs: ctx.now() });
   if (!result.ok) {
     sendJson(ctx.res, 400, { error: result.message, code: result.code });
     return;
   }
   // เปิดกลับเป็น ON ขณะใช้ loopback-bypass: ห้ามออก session cookie แทน — ให้กลับหน้าล็อกอิน
-  const requiresLogin = target === true && ctx.auth.method === 'loopback-bypass';
+  const requiresLogin = ctx.auth.method === 'loopback-bypass';
   sendJson(ctx.res, 200, {
     ok: true,
     settings: sanitizeSettings(result.settings, ctx.loopbackDirect),
