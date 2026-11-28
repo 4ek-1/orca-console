@@ -6,7 +6,7 @@
 
 ## 3.1 ลำดับงานหลังแบบผ่าน (Execution Sequence & Model Policy)
 
-1. **คำตัดสินของเจ้าของครบทั้ง 12 ข้อ + ยืนยันค่าเริ่มต้นย่อยข้อ 4.1–4.3 ครบแล้ว** ใน [07-owner-decisions.md](./07-owner-decisions.md)
+1. **คำตัดสินครบทุกข้อแล้ว (14 ข้อ + ข้อย่อย 4.1–4.3 + ข้อย่อย D1–D5 — ไม่มีประเด็นรอเจ้าของตัดสินใจค้างอยู่)** ใน [07-owner-decisions.md](./07-owner-decisions.md)
 2. **เฟส 1 — งานติดตั้งเครื่องมือบน Windows (แผนกระบบ: มันเดย์ / Monday)** — ส่วนใหญ่ติดตั้งแล้ว (VS2022 17.14, Rust 1.100, tauri-cli 2.12.6, Tailscale 1.104.7) เหลือยืนยัน ExecutionPolicy ทั้ง PS 5.1/PS 7, สร้าง Minisign keypair, โฟลเดอร์ `console-data` (และ `cloudflared` เฉพาะเมื่อเจ้าของเลือกใช้ Cloudflare)
    - **คนทำ:** OpenCode `deepseek-v4.1-flash-low` (ยกระดับสูงสุด `high`, Swarm ≤ 5) — ทำตาม [05-monday-setup.md](./05-monday-setup.md)
    - **คนตรวจ:** Codex `gpt-6.2-sol` (`medium`) — รันสคริปต์ 5.4 ที่แก้แล้ว
@@ -82,7 +82,7 @@ export type ResetPasswordTrigger = 'tray-dialog' | 'local-cli';
 
 export interface ResetPasswordOptions {
   trigger: ResetPasswordTrigger;
-  nowMs?: number;               // คำตัดสินเจ้าของ: ไม่แตะ devices.json เสมอ (ล้างเฉพาะ sessions.json)
+  nowMs?: number;               // คำตัดสินเจ้าของ (D5): revokeDevices = false เสมอ (ไม่แตะ devices.json, ล้างเฉพาะ sessions.json)
 }
 
 export type ResetPasswordErrorCode =
