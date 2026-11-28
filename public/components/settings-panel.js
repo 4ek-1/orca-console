@@ -276,7 +276,7 @@
       '<button type="button" class="ghost" data-change-password>เปลี่ยนรหัสผ่าน</button>' +
       '<button type="button" class="ghost" data-logout-password-sessions>ออกจากระบบทุกเซสชันรหัสผ่าน</button>' +
       '</div>' +
-      '<p class="hint">ลืมรหัสผ่าน? รีเซ็ตได้เฉพาะที่เครื่องคอมหลักผ่านเมนู System Tray “รีเซ็ตรหัสผ่าน…” (หรือรัน <code>npm run reset-password</code> ใน Terminal)</p>' +
+      '<p class="hint">ลืมรหัสผ่าน? รีเซ็ตได้เฉพาะที่เครื่องคอมหลักผ่านเมนู System Tray “รีเซ็ตรหัสผ่าน…” (หรือหยุดเซิร์ฟเวอร์ก่อนแล้วรัน <code>npm run reset-password</code> ใน Terminal)</p>' +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-export-backup>ส่งออกข้อมูลสำรอง (.json)</button>' +
       '<button type="button" class="ghost" data-import-backup>นำเข้าข้อมูลสำรอง</button>' +

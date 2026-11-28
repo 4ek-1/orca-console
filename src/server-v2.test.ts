@@ -2040,7 +2040,8 @@ test('H4-6/H4-7 settings panel renders PC-only password policy toggle, S4 banner
   assert.match(pcHtml, /data-pc-password-policy/);
   assert.doesNotMatch(pcHtml, /data-pc-password-policy[^>]*disabled/);
   assert.match(pcHtml, /data-setup-backup-password/);
-  assert.match(pcHtml, /npm run reset-password/);
+  assert.match(pcHtml, /หยุดเซิร์ฟเวอร์ก่อน.*npm run reset-password/);
+  assert.match(fs.readFileSync(path.resolve('public/app.js'), 'utf8'), /หยุดเซิร์ฟเวอร์ Orca Console ก่อน.*npm run reset-password/);
 
   const mobileHtml = renderSettingsTabWith({
     isLoopbackDirect: false,

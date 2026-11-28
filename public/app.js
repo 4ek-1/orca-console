@@ -1848,7 +1848,7 @@
       bodyHtml: '<p>เพื่อความปลอดภัย หน้าเว็บไม่สามารถสั่งรีเซ็ตรหัสผ่านได้ ต้องทำที่หน้าเครื่องคอมหลักด้วยวิธีใดวิธีหนึ่ง:</p>' +
         '<ol>' +
         '<li><strong>โปรแกรม Windows (Tauri):</strong> คลิกขวาที่ไอคอน <strong>Orca Console</strong> ตรง System Tray (มุมขวาล่าง) แล้วเลือก <strong>“รีเซ็ตรหัสผ่าน…”</strong> จากนั้นกดยืนยันในหน้าต่างระบบ</li>' +
-        '<li><strong>รุ่นหน้าเว็บ (Terminal):</strong> เปิด Terminal ในโฟลเดอร์โปรเจกต์บนคอมหลักแล้วรันคำสั่ง <code>npm run reset-password</code> จากนั้นพิมพ์ <code>RESET</code> เพื่อยืนยัน</li>' +
+        '<li><strong>รุ่นหน้าเว็บ (Terminal):</strong> <strong>หยุดเซิร์ฟเวอร์ Orca Console ก่อน</strong> (ปิดหน้าต่าง <code>npm start</code>) แล้วเปิด Terminal ในโฟลเดอร์โปรเจกต์บนคอมหลักรันคำสั่ง <code>npm run reset-password</code> จากนั้นพิมพ์ <code>RESET</code> เพื่อยืนยัน</li>' +
         '</ol>' +
         '<p class="hint">หลังรีเซ็ตสำเร็จ ระบบจะออกจากระบบทุกเซสชันรหัสผ่านและพาไปตั้งรหัสผ่านใหม่ (อุปกรณ์มือถือที่จับคู่ไว้ยังคงใช้งานได้ตามเดิม)</p>',
       actions: [{ label: 'เข้าใจแล้ว', value: null, primary: true }]
