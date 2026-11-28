@@ -549,6 +549,17 @@ async function handleRemoteAccessMode(ctx: ApiRouteContext): Promise<void> {
 
 async function handleLogout(ctx: ApiRouteContext): Promise<void> {
   const body = asRecord(await readJsonBody(ctx.req, AUTH_BODY_LIMIT));
+  // W4's desktop action "ออกจากระบบทุกเซสชันรหัสผ่าน" (06-ux-ui line 245):
+  // clear every password session in sessions.json, the caller's included.
+  // Paired devices keep their per-device passes — bulk device revocation is the
+  // change-password checkbox / revoke-all action, not this one. Plan §3.4.3
+  // lists the UI action but gives the body field no REST name, so W4's
+  // `allPasswordSessions` is accepted as-is.
+  if (body?.allPasswordSessions === true) {
+    await ctx.store.revokeAllSessions();
+    sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
+    return;
+  }
   const allDevices = body?.allDevices === true;
   if (ctx.auth.token) {
     if (ctx.auth.method === 'password') await ctx.store.revokeSession(ctx.auth.token);
@@ -560,6 +571,14 @@ async function handleLogout(ctx: ApiRouteContext): Promise<void> {
     if (ctx.loopbackDirect) ctx.store.revokeAllPairedDevices();
   }
   sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
+}
+
+/** True only for a currently valid password; used to split change-password failures. */
+async function currentPasswordMatches(ctx: ApiRouteContext, candidate: string): Promise<boolean> {
+  if (candidate.length < PASSWORD_MIN_LEN || candidate.length > PASSWORD_MAX_LEN) return false;
+  const settings = await ctx.store.getSettings();
+  if (!settings.passwordHash || !settings.passwordSalt) return false;
+  return verifyPasswordAsync(candidate, settings.passwordHash, settings.passwordSalt);
 }
 
 async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
@@ -578,6 +597,16 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
     revokeDevices,
   });
   if (!changed) {
+    // The store answers false for a wrong current password *and* for a failed
+    // device revocation (unreadable devices.json, W1 a920e4a). With a correct
+    // password only the latter can fail, so the owner must not be told the
+    // password was wrong — and their password is still the old one.
+    if (revokeDevices && await currentPasswordMatches(ctx, currentPassword)) {
+      sendJson(ctx.res, 400, {
+        error: 'เพิกถอนอุปกรณ์ที่จับคู่ไม่สำเร็จ: ไฟล์ devices.json เสียหายหรืออ่านไม่ได้ กรุณากู้คืนจากโฟลเดอร์ backups แล้วลองใหม่ (รหัสผ่านยังไม่ถูกเปลี่ยน)',
+      });
+      return;
+    }
     sendJson(ctx.res, 400, { error: 'รหัสผ่านปัจจุบันไม่ถูกต้อง' });
     return;
   }

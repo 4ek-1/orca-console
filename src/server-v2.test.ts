@@ -511,6 +511,55 @@ test('เปลี่ยนรหัสผ่านจากมือถือ�
   assert.equal((await login(base, 'phone-change-123')).status, 401);
 });
 
+test('change-password ที่ติ๊กเพิกถอนอุปกรณ์แต่ devices.json เสีย: แจ้ง error คนละแบบและไม่เปลี่ยนรหัส', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+
+  const pairing = await (await post(base, '/api/pairing/create', {}, { cookie })).json();
+  const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือ' }, proxyHeaders);
+  assert.equal(redeemed.status, 200);
+  const deviceToken = (await redeemed.json()).token as string;
+  const deviceHeaders = { authorization: `Bearer ${deviceToken}` };
+
+  const settingsFile = path.join(store.root, 'settings.json');
+  const devicesFile = path.join(store.root, 'devices.json');
+  const devicesBefore = await readFile(devicesFile, 'utf8');
+  const settingsBefore = await readFile(settingsFile, 'utf8');
+
+  // Wrong current password with the checkbox still gets the credential error.
+  const wrongPassword = await post(base, '/api/change-password', {
+    currentPassword: 'not-the-password',
+    newPassword: 'replacement-123',
+    revokePairedDevices: true,
+  }, { cookie });
+  assert.equal(wrongPassword.status, 400);
+  assert.match((await wrongPassword.json()).error, /รหัสผ่านปัจจุบันไม่ถูกต้อง/);
+
+  await writeFile(devicesFile, '{ this is not json');
+
+  const corrupt = await post(base, '/api/change-password', {
+    currentPassword: PASSWORD,
+    newPassword: 'replacement-123',
+    revokePairedDevices: true,
+  }, { cookie });
+  assert.equal(corrupt.status, 400);
+  const corruptBody = await corrupt.json();
+  assert.match(corruptBody.error, /devices\.json/);
+  assert.doesNotMatch(corruptBody.error, /รหัสผ่านปัจจุบันไม่ถูกต้อง/);
+  assert.equal(corrupt.headers.get('set-cookie'), null);
+
+  // No partial change: settings stay byte-identical, the old password still
+  // works and the proposed one does not.
+  assert.equal(await readFile(settingsFile, 'utf8'), settingsBefore);
+  assert.equal((await login(base, PASSWORD)).status, 200);
+  assert.equal((await login(base, 'replacement-123')).status, 401);
+
+  // Restoring the device store proves nothing was revoked either.
+  await writeFile(devicesFile, devicesBefore);
+  assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 200);
+});
+
 // ---------------------------------------------------------------------------
 // H3-5 · backup import must not race a desktop remoteAccess change
 // ---------------------------------------------------------------------------
@@ -590,6 +639,49 @@ test('logout allDevices จากมือถือไม่เพิกถอ�
   const desktopLogout = await post(base, '/api/logout', { allDevices: true }, { cookie: freshCookie });
   assert.equal(desktopLogout.status, 200);
   assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 401);
+});
+
+test('logout allPasswordSessions ล้างทุกเซสชันรหัสผ่านและไม่แตะอุปกรณ์ที่จับคู่', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktopCookie = await setupPassword(base);
+
+  const pairing = await (await post(base, '/api/pairing/create', {}, { cookie: desktopCookie })).json();
+  const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือ' }, proxyHeaders);
+  assert.equal(redeemed.status, 200);
+  const deviceToken = (await redeemed.json()).token as string;
+  const deviceHeaders = { authorization: `Bearer ${deviceToken}` };
+
+  const second = await login(base, PASSWORD);
+  assert.equal(second.status, 200);
+  const secondCookie = (second.headers.get('set-cookie') || '').split(';')[0];
+
+  const logout = await post(base, '/api/logout', { allPasswordSessions: true }, { cookie: desktopCookie });
+  assert.equal(logout.status, 200);
+  assert.deepEqual(await logout.json(), { ok: true });
+  assert.match(logout.headers.get('set-cookie') || '', /Max-Age=0/);
+
+  // Every password session goes — the caller's included — and the cookie clears.
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktopCookie } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: secondCookie } })).status, 401);
+  assert.equal((await login(base, PASSWORD)).status, 200);
+
+  // Paired devices are untouched: the phone pass still authenticates and the
+  // device list still shows it.
+  assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 200);
+  const relogin = await login(base, PASSWORD);
+  const freshCookie = (relogin.headers.get('set-cookie') || '').split(';')[0];
+  const devices = await (await fetch(`${base}/api/devices`, { headers: { cookie: freshCookie } })).json();
+  assert.equal(devices.devices.length, 1);
+  assert.equal(devices.devices[0].name, 'มือถือ');
+
+  // A paired caller may run the same action: still only password sessions go.
+  const third = await login(base, PASSWORD);
+  const thirdCookie = (third.headers.get('set-cookie') || '').split(';')[0];
+  const fromPhone = await post(base, '/api/logout', { allPasswordSessions: true }, { ...proxyHeaders, ...deviceHeaders });
+  assert.equal(fromPhone.status, 200);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: thirdCookie } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: deviceHeaders })).status, 200);
 });
 
 test('delayFn ถูกฉีดเข้าทั้ง login และ pairing redeem โดยไม่ต้องรอเวลาจริง', async () => {
