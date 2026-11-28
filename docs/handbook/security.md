@@ -102,7 +102,9 @@ Routes ที่ประกาศ `loopbackOnly` ใน `API_ROUTES`:
 - export ตัด `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` ออกเสมอ
 - import **ห้ามเขียนทับ credential ของเครื่องนี้** ไม่ว่าไฟล์จะแนบมาแบบใด
 - import **ห้ามรับ `remoteAccess.mode` จากไฟล์สำรอง** — คงโหมดประตูจริงของเครื่องเสมอ
-  (ไม่ให้ backup เปลี่ยนโหมดที่ `getClientKey` ใช้ตัดสินว่า header ใดเชื่อถือได้)
+  (ไม่ให้ backup เปลี่ยนโหมดที่ `getClientKey` ใช้ตัดสินว่า header ใดเชื่อถือได้); การอ่านค่าปัจจุบัน
+  + เขียน `settings.json` ของ import ถูก **serialize กับ `saveSettings` ด้วยคิว settings.json ร่วมเดียวกัน**
+  จึงโหมดที่เขียนเป็นค่าจริง ณ ขณะเขียนเสมอ ไม่มี race กับการสลับโหมดระยะไกลระหว่างทาง
 - import จะตรวจทุกส่วนให้ผ่านก่อน แล้วจึงเขียน (ไม่เขียนบางส่วนถ้าตรวจไม่ผ่าน)
 - remote caller นำเข้า backup ที่มี `settings` ไม่ได้ (PC-only)
 
