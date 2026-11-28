@@ -1139,6 +1139,7 @@ export class Store {
   /** สำรองข้อมูล — ไม่รวม sessions.json และ devices.json เด็ดขาด */
   async exportBackup(): Promise<Record<string, any>> {
     const settings = await this.getSettings();
+    const { passwordHash: _hash, passwordSalt: _salt, ...safeSettings } = settings;
     const profiles = await this.listProfiles();
     const active = await this.activeProfile();
     let departmentsConfig: unknown = null;
@@ -1150,7 +1151,7 @@ export class Store {
     return {
       schemaVersion: 2,
       exportedAt: new Date().toISOString(),
-      settings,
+      settings: safeSettings,
       profiles,
       activeProfile: active,
       departmentsConfig,

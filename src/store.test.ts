@@ -451,6 +451,8 @@ test('devices.json เก็บเฉพาะ hash, revoke มีผลทั�
   const backupText = JSON.stringify(backup);
   assert.equal('devices' in backup, false);
   assert.equal('sessions' in backup, false);
+  assert.equal('passwordHash' in (backup.settings || {}), false, 'ห้ามส่ง passwordHash ใน backup');
+  assert.equal('passwordSalt' in (backup.settings || {}), false, 'ห้ามส่ง passwordSalt ใน backup');
   assert.equal(backupText.includes(normalizePairingCode(other.code)), false);
   if (otherRedeem.ok) assert.equal(backupText.includes(otherRedeem.token), false);
   assert.ok(Array.isArray(backup.profiles));
