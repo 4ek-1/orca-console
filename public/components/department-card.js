@@ -208,7 +208,8 @@
       '<label class="check" style="min-height:auto;padding:0"><input type="checkbox" data-autopick-enabled' +
       (auto.enabled ? ' checked' : '') + '> <span>' + (auto.enabled ? 'เปิด' : 'ปิด') + '</span></label></div>' +
       '<p class="hint">ใช้เกณฑ์จากไฟล์ซันเดย์โดยตรง (ค่ายผู้ประสานถึงเกณฑ์สำรองจะกันออกจากคนทำ/คนตรวจ และทุกค่ายหยุดที่เกณฑ์หยุด)</p>' +
-      '<div style="margin-top:8px"><button type="button" class="ghost small" data-autopick-preview>ดูตัวอย่างลำดับตอนนี้</button></div>' +
+      '<div style="margin-top:8px"><button type="button" class="ghost small" data-autopick-preview>ดูตัวอย่างลำดับคนทำตอนนี้</button></div>' +
+      '<p class="faint">ตัวอย่างนี้จัดลำดับเฉพาะรายการคนทำ (worker) ตามเกณฑ์โควตาปัจจุบัน</p>' +
       '<div data-autopick-result aria-live="polite"></div>' +
       '</div>' +
 

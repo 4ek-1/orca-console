@@ -1297,6 +1297,8 @@
     };
     App.config = makeDepartmentsConfig(next);
     try {
+      // สัญญา REST ที่ตกลงกับ W3: { config: { version, hidden, overrides, custom, discoveredBotsCache } }
+      // W3 ตอบกลับ { ok, departments, warnings, usedCache, syncedAt, config }
       var response = await App.api('/api/departments/config', { method: 'POST', body: { config: next } });
       normalizeDepartmentsPayload(response);
       App.ensureProfileDepartments(App.profile);
@@ -1456,6 +1458,7 @@
     try {
       await App.api('/api/change-password', {
         method: 'POST',
+        // signOutAllDevices = checkbox ของเจ้าของ (ค่าเริ่มต้นไม่เพิกถอนอุปกรณ์ที่จับคู่ไว้)
         body: {
           currentPassword: payload.currentPassword,
           newPassword: payload.newPassword,
@@ -1470,16 +1473,17 @@
     } catch (error) { App.toast(error.message, 'danger'); }
   };
 
-  App.logoutAllSessions = async function () {
+  // W3 ต้องรองรับ { allPasswordSessions: true } = ล้างเฉพาะ sessions.json ทั้งหมด
+  // โดยไม่แตะ devices.json (อุปกรณ์ที่จับคู่ไว้ยังใช้งานต่อ)
+  App.logoutPasswordSessions = async function () {
     var ok = await App.confirm({
-      title: 'ออกจากระบบทุกเซสชัน',
-      message: 'ล้างเซสชันรหัสผ่านทั้งหมดและเพิกถอนอุปกรณ์ที่จับคู่ไว้ทั้งหมดหรือไม่',
-      confirmLabel: 'ออกจากระบบทุกเซสชัน',
-      danger: true
+      title: 'ออกจากระบบทุกเซสชันรหัสผ่าน',
+      message: 'ล้างเซสชันที่ล็อกอินด้วยรหัสผ่านทั้งหมด (อุปกรณ์ที่จับคู่ไว้ไม่ถูกเพิกถอน)',
+      confirmLabel: 'ออกจากระบบทุกเซสชัน'
     });
     if (!ok) return;
     try {
-      await App.api('/api/logout', { method: 'POST', body: { allDevices: true } });
+      await App.api('/api/logout', { method: 'POST', body: { allPasswordSessions: true } });
       App.authenticated = false;
       global.location.reload();
     } catch (error) { App.toast(error.message, 'danger'); }
@@ -1531,6 +1535,21 @@
     App.toast('การตรวจหาอัปเดตทำได้ในแอป Windows เท่านั้น');
   };
 
+  // W5/Tauri ต้องฉีด window.__ORCA_OPEN_DATA_DIR__ เพื่อเปิดโฟลเดอร์
+  // %USERPROFILE%\.orca\console-data ใน File Explorer
+  App.openDataDir = function () {
+    if (typeof global.__ORCA_OPEN_DATA_DIR__ === 'function') {
+      try {
+        global.__ORCA_OPEN_DATA_DIR__();
+        return;
+      } catch (error) {
+        App.toast('เปิดโฟลเดอร์ data/ ไม่สำเร็จ', 'danger');
+        return;
+      }
+    }
+    App.toast('การเปิดโฟลเดอร์ data/ ยังไม่พร้อม — ต้องเชื่อมกับแอป Windows (W5)');
+  };
+
   App.previewAutoPick = async function (key, button) {
     var dept = App.profile.departments[key];
     if (!dept) return;
@@ -1539,10 +1558,10 @@
     try {
       var response = await App.api('/api/autopick/preview', {
         method: 'POST',
+        // สัญญา REST ที่ตกลงกับ W3: { choices, coordinatorProvider?, blockedRules? } → AutoPickResult
+        // เป็นตัวอย่างลำดับของ "คนทำ" เท่านั้น (ไม่รวมคนตรวจ/ escalation)
         body: {
-          departmentKey: key,
           choices: dept.workers,
-          reviewers: dept.reviewersEnabled ? dept.reviewers : [],
           coordinatorProvider: App.state.settings.coordinatorProvider,
           blockedRules: (App.state.settings.globalBlocked || []).concat(dept.blocked || [])
         }

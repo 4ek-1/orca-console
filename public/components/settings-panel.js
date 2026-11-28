@@ -214,7 +214,7 @@
       '<span>เปิดอัตโนมัติพร้อม Windows (พับลง System Tray)</span></label>' +
       '<div class="inline-fields">' +
       '<div class="field" style="flex:1"><span>ตำแหน่งโฟลเดอร์ data/</span><code>%USERPROFILE%\\.orca\\console-data</code></div>' +
-      '<button type="button" class="ghost small" data-copy-value="%USERPROFILE%\\.orca\\console-data">คัดลอกที่อยู่</button>' +
+      '<button type="button" class="ghost small" data-open-data-dir>เปิดโฟลเดอร์</button>' +
       '</div></div></section>';
   }
 
@@ -223,7 +223,7 @@
       '<div class="card-head"><h2 id="secTitle">5. ความปลอดภัย & การสำรองข้อมูล</h2></div>' +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-change-password>เปลี่ยนรหัสผ่าน</button>' +
-      '<button type="button" class="ghost" data-logout-all>ออกจากระบบทุกเซสชัน (รวมอุปกรณ์ที่จับคู่)</button>' +
+      '<button type="button" class="ghost" data-logout-password-sessions>ออกจากระบบทุกเซสชันรหัสผ่าน</button>' +
       '</div>' +
       '<div class="form-actions">' +
       '<button type="button" class="ghost" data-export-backup>ส่งออกข้อมูลสำรอง (.json)</button>' +
@@ -325,7 +325,7 @@
         if (button.hasAttribute('data-revoke-device')) { app.revokeDevice(button.getAttribute('data-revoke-device')); return; }
         if (button.hasAttribute('data-revoke-all')) { app.revokeAllDevices(); return; }
         if (button.hasAttribute('data-change-password')) { openChangePassword(app); return; }
-        if (button.hasAttribute('data-logout-all')) { app.logoutAllSessions(); return; }
+        if (button.hasAttribute('data-logout-password-sessions')) { app.logoutPasswordSessions(); return; }
         if (button.hasAttribute('data-export-backup')) { app.exportBackup(); return; }
         if (button.hasAttribute('data-import-backup')) {
           var input = root.querySelector('[data-backup-file]');
@@ -333,6 +333,7 @@
           return;
         }
         if (button.hasAttribute('data-check-updates')) { app.checkUpdates(); return; }
+        if (button.hasAttribute('data-open-data-dir')) { app.openDataDir(); return; }
       };
 
       root.onchange = function (event) {
