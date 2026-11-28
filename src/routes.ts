@@ -47,6 +47,7 @@ import {
   applyRemoteAccessMode,
   CLOUDFLARE_QUICK_TUNNEL_HOST,
   getRemoteAccessStatus,
+  type ApplyRemoteAccessResult,
   type RemoteAccessStatus,
 } from './adapters/remote-access';
 import { reorderByQuota } from './adapters/autopick';
@@ -54,6 +55,22 @@ import { reorderByQuota } from './adapters/autopick';
 export const AUTH_BODY_LIMIT = 16 * 1024;
 export const DATA_BODY_LIMIT = 1024 * 1024;
 const DEPARTMENTS_CONFIG_FILE = 'departments-config.json';
+
+// S1 will widen the adapter signatures with `listenPort`; keep the call site
+// ready so the real listener port is passed as soon as that branch merges.
+type RemoteAccessStatusWithPort = (
+  settings: Settings,
+  cliRunner?: CliRunner,
+  listenPort?: number,
+) => Promise<RemoteAccessStatus>;
+type ApplyRemoteAccessWithPort = (
+  mode: RemoteAccessMode,
+  settings: Settings,
+  cliRunner?: CliRunner,
+  listenPort?: number,
+) => Promise<ApplyRemoteAccessResult>;
+const getRemoteAccessStatusWithPort = getRemoteAccessStatus as RemoteAccessStatusWithPort;
+const applyRemoteAccessModeWithPort = applyRemoteAccessMode as ApplyRemoteAccessWithPort;
 
 export interface ApiAuth {
   authenticated: boolean;
@@ -106,6 +123,27 @@ export class InvalidJsonError extends Error {
   }
 }
 
+export class UnsupportedMediaTypeError extends Error {
+  readonly status = 415;
+  constructor() {
+    super('ต้องส่งข้อมูลเป็น application/json');
+    this.name = 'UnsupportedMediaTypeError';
+  }
+}
+
+/** `application/json` or `application/json; charset=...` only. */
+export function isJsonContentType(req: IncomingMessage): boolean {
+  const raw = req.headers['content-type'];
+  if (typeof raw !== 'string') return false;
+  return raw.split(';')[0].trim().toLowerCase() === 'application/json';
+}
+
+/** True when the request advertises a non-empty body. */
+export function hasRequestBody(req: IncomingMessage): boolean {
+  const length = Number(req.headers['content-length'] ?? 0);
+  return (Number.isFinite(length) && length > 0) || req.headers['transfer-encoding'] !== undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Small HTTP helpers
 // ---------------------------------------------------------------------------
@@ -147,6 +185,7 @@ export async function readJsonBody(req: IncomingMessage, limitBytes: number): Pr
   if (tooLarge) throw new PayloadTooLargeError(limitBytes);
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
+  if (!isJsonContentType(req)) throw new UnsupportedMediaTypeError();
   try {
     return JSON.parse(raw);
   } catch {
@@ -356,7 +395,16 @@ async function handleSetup(ctx: ApiRouteContext): Promise<void> {
     sendJson(ctx.res, 409, { error: 'ตั้งรหัสผ่านไปแล้ว' });
     return;
   }
-  await ctx.store.setupPasswordAtomic(password);
+  const release = semaphoreFor(ctx.store).tryAcquire();
+  if (!release) {
+    sendRateLimited(ctx.res, 5, 'ระบบกำลังตรวจสอบรหัสผ่าน กรุณาลองใหม่ในอีกสักครู่');
+    return;
+  }
+  try {
+    await ctx.store.setupPasswordAtomic(password);
+  } finally {
+    release();
+  }
   const session = await ctx.store.createSession(false, 'web', 'ตั้งรหัสผ่าน', ctx.now());
   sendJson(
     ctx.res,
@@ -495,7 +543,7 @@ async function handleDevicesRevokeAll(ctx: ApiRouteContext): Promise<void> {
 
 async function handleRemoteAccess(ctx: ApiRouteContext): Promise<void> {
   const settings = await ctx.store.getSettings();
-  const status = await getRemoteAccessStatus(settings, ctx.cliRunner);
+  const status = await getRemoteAccessStatusWithPort(settings, ctx.cliRunner, ctx.listenPort);
   sendJson(ctx.res, 200, { status, canManageRemoteAccess: ctx.loopbackDirect });
 }
 
@@ -534,7 +582,7 @@ async function handleRemoteAccessMode(ctx: ApiRouteContext): Promise<void> {
     };
   }
 
-  const result = await applyRemoteAccessMode(mode, candidate, ctx.cliRunner);
+  const result = await applyRemoteAccessModeWithPort(mode, candidate, ctx.cliRunner, ctx.listenPort);
   if (!result.ok) {
     const message = result.error || 'สลับโหมดการเข้าถึงระยะไกลไม่สำเร็จ';
     // Prerequisite failures (Tailscale logged out, Cloudflare not configured)
@@ -603,10 +651,35 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
   // failure code (§3.4.1). W3 maps that code directly — it must never re-check
   // the password to guess why the operation failed (a concurrent successful
   // change could otherwise turn a device-store failure into "wrong password").
-  const result = await ctx.store.changePassword(currentPassword, newPassword, {
-    keepSessionToken: ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined,
-    revokeDevices,
-  });
+  const pre = ctx.rateLimiter.check(ctx.clientKey, ctx.isRemote, ctx.now());
+  if (!pre.allowed) {
+    sendRateLimited(ctx.res, pre.retryAfterSec, 'ลองรหัสผ่านผิดหลายครั้ง กรุณารอสักครู่แล้วลองใหม่');
+    return;
+  }
+  const release = semaphoreFor(ctx.store).tryAcquire();
+  if (!release) {
+    sendRateLimited(ctx.res, 5, 'ระบบกำลังตรวจสอบรหัสผ่าน กรุณาลองใหม่ในอีกสักครู่');
+    return;
+  }
+  let result;
+  try {
+    result = await ctx.store.changePassword(currentPassword, newPassword, {
+      keepSessionToken: ctx.auth.method === 'password' ? (ctx.auth.token ?? undefined) : undefined,
+      revokeDevices,
+    });
+  } finally {
+    release();
+  }
+  if (!result.ok && result.code === 'INVALID_CURRENT_PASSWORD') {
+    const after = ctx.rateLimiter.recordFailure(ctx.clientKey, ctx.isRemote, ctx.now());
+    if (after.delayMs > 0) await ctx.delay(after.delayMs);
+    if (!after.allowed) {
+      sendRateLimited(ctx.res, after.retryAfterSec, 'ลองรหัสผิดหลายครั้งเกินกำหนด กรุณารอแล้วลองใหม่');
+      return;
+    }
+    sendJson(ctx.res, 400, { error: result.message, code: result.code });
+    return;
+  }
   if (!result.ok) {
     const status = CHANGE_PASSWORD_BAD_REQUEST.has(result.code) ? 400 : 500;
     sendJson(ctx.res, status, {
@@ -617,6 +690,7 @@ async function handleChangePassword(ctx: ApiRouteContext): Promise<void> {
     });
     return;
   }
+  ctx.rateLimiter.recordSuccess(ctx.clientKey);
   // The caller's own password session is kept by the store; the session
   // cookie on this browser therefore stays valid without a new one.
   if (callerIsPairedDevice && revokeDevices) {
@@ -653,7 +727,7 @@ async function handleState(ctx: ApiRouteContext): Promise<void> {
   const departments = await departmentsState(ctx).catch(() => null);
   const quota = await quotaSnapshot(ctx);
   const warnings = warningMessages(active as unknown as Profile | null, settings, options, departments?.sync.departments);
-  const remoteAccess = await getRemoteAccessStatus(settings, ctx.cliRunner);
+  const remoteAccess = await getRemoteAccessStatusWithPort(settings, ctx.cliRunner, ctx.listenPort);
 
   sendJson(ctx.res, 200, {
     settings: sanitizeSettings(settings),
@@ -669,6 +743,7 @@ async function handleState(ctx: ApiRouteContext): Promise<void> {
     remoteAccess,
     devices: ctx.store.listPairedDevices(ctx.auth.deviceId ?? undefined),
     canManageRemoteAccess: ctx.loopbackDirect,
+    ...(ctx.loopbackDirect ? { dataDir: ctx.store.root } : {}),
   });
 }
 
@@ -726,8 +801,11 @@ async function handleSettings(ctx: ApiRouteContext): Promise<void> {
     sendJson(ctx.res, 400, { error: 'การตั้งค่าไม่ถูกต้อง' });
     return;
   }
-  if (body.remoteAccess !== undefined && !ctx.loopbackDirect) {
-    sendJson(ctx.res, 403, { error: 'แก้ไขการเข้าถึงระยะไกลได้เฉพาะบนเครื่องคอมหลักเท่านั้น' });
+  if (!ctx.loopbackDirect
+    && (body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined)) {
+    sendJson(ctx.res, 403, {
+      error: 'แก้ไขช่องทางระยะไกล พอร์ตเซิร์ฟเวอร์ หรือการตั้งค่าโปรแกรมได้เฉพาะบนเครื่องคอมหลักเท่านั้น',
+    });
     return;
   }
 

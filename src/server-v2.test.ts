@@ -2,14 +2,26 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store';
-import { createServerV2, getClientKey, hasProxyHeaders, isLoopbackDirect, isRequestHttps, startServerV2 } from './server-v2';
+import {
+  createServerV2,
+  expectedRequestOrigin,
+  getClientKey,
+  hasProxyHeaders,
+  isAllowedLoopbackHost,
+  isLoopbackDirect,
+  isRequestHttps,
+  normalizeClientIp,
+  startServerV2,
+} from './server-v2';
 import { InMemoryAuthRateLimiter } from './rate-limit';
 import type { CliRunner } from './adapters/orca-cli';
+import type { Settings } from './types';
 
 const PASSWORD = 'correct-horse-battery';
 const dirs: string[] = [];
@@ -110,6 +122,38 @@ function post(base: string, route: string, body: unknown, headers: Record<string
   });
 }
 
+interface RawResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}
+
+/** Raw HTTP helper so tests can set Host / Origin / Sec-Fetch-Site. */
+function rawRequest(
+  port: number,
+  method: string,
+  pathname: string,
+  headers: Record<string, string> = {},
+  body?: string,
+): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path: pathname,
+      method,
+      headers,
+    }, (response) => {
+      let data = '';
+      response.on('data', (chunk) => { data += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: data }));
+    });
+    request.on('error', reject);
+    if (body !== undefined) request.write(body);
+    request.end();
+  });
+}
+
 async function setupPassword(base: string, password = PASSWORD): Promise<string> {
   const response = await post(base, '/api/setup', { password });
   assert.equal(response.status, 200);
@@ -120,6 +164,11 @@ async function setupPassword(base: string, password = PASSWORD): Promise<string>
 
 async function login(base: string, password: string, headers: Record<string, string> = {}, extra: Record<string, unknown> = {}): Promise<Response> {
   return post(base, '/api/login', { password, ...extra }, headers);
+}
+
+async function setRemoteMode(store: Store, mode: Settings['remoteAccess']['mode']): Promise<void> {
+  const settings = await store.getSettings();
+  await store.saveSettings({ remoteAccess: { ...settings.remoteAccess, mode } });
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +297,7 @@ test('การแลกรหัสจับคู่ก็ถูกล็อ�
   const store = await tempStore();
   const base = await start(store);
   await setupPassword(base);
+  await setRemoteMode(store, 'tailscale-funnel');
   const attacker = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.9' };
   for (let attempt = 1; attempt <= 4; attempt += 1) {
     const response = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, attacker);
@@ -848,12 +898,14 @@ test('logout allPasswordSessions ล้างทุกเซสชันรห�
 
 test('delayFn ถูกฉีดเข้าทั้ง login และ pairing redeem โดยไม่ต้องรอเวลาจริง', async () => {
   const delays: number[] = [];
-  const base = await start(await tempStore(), {
+  const store = await tempStore();
+  const base = await start(store, {
     delay: async (ms) => {
       delays.push(ms);
     },
   });
   await setupPassword(base);
+  await setRemoteMode(store, 'tailscale-funnel');
   const startedAt = Date.now();
 
   const loginHeaders = { 'x-forwarded-for': '203.0.113.71', 'x-forwarded-proto': 'https' };
@@ -876,10 +928,11 @@ test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto
   const server = createServerV2(store, { publicDir: path.resolve('public'), cliRunner: createFakeRunner() });
   const seen: Array<{ loopback: boolean; https: boolean; key: string; proxy: boolean }> = [];
   server.on('request', (req) => {
+    const listenPort = req.socket.localPort ?? 0;
     seen.push({
-      loopback: isLoopbackDirect(req),
+      loopback: isLoopbackDirect(req, listenPort),
       https: isRequestHttps(req),
-      key: getClientKey(req),
+      key: getClientKey(req, 'off', listenPort),
       proxy: hasProxyHeaders(req),
     });
   });
@@ -901,5 +954,313 @@ test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto
   assert.equal(seen[0].key, 'loopback-direct');
   assert.equal(seen[1].loopback, false);
   assert.equal(seen[1].https, true);
-  assert.equal(seen[1].key, '198.51.100.7');
+  assert.equal(seen[1].key, 'untrusted-proxy:127.0.0.1', 'โหมด off ห้ามเชื่อ proxy header');
+
+  assert.equal(isAllowedLoopbackHost(`127.0.0.1:${address.port}`, address.port), true);
+  assert.equal(isAllowedLoopbackHost(`localhost:${address.port}`, address.port), true);
+  assert.equal(isAllowedLoopbackHost(`[::1]:${address.port}`, address.port), true);
+  assert.equal(isAllowedLoopbackHost(`attacker.example:${address.port}`, address.port), false);
+  assert.equal(isAllowedLoopbackHost(`127.0.0.1.nip.io:${address.port}`, address.port), false);
+  assert.equal(normalizeClientIp('::ffff:198.51.100.9'), '198.51.100.9');
+  assert.equal(normalizeClientIp('not-an-ip'), null);
+  assert.equal(expectedRequestOrigin({ headers: { host: `localhost:${address.port}` }, socket: { remoteAddress: '127.0.0.1' } } as never, address.port), `http://localhost:${address.port}`);
+});
+
+// ---------------------------------------------------------------------------
+// H3-8 · real-PC detection (Host / Origin / Sec-Fetch-Site / Content-Type)
+// ---------------------------------------------------------------------------
+
+function portOf(base: string): number {
+  return Number(new URL(base).port);
+}
+
+test('H3-8 (ก) DNS rebinding Host is 403 on static and every PC route', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const port = portOf(base);
+  const host = `attacker.example:${port}`;
+  const json = { host, 'content-type': 'application/json' };
+
+  for (const [method, route, body] of [
+    ['GET', '/api/auth-state', undefined],
+    ['GET', '/api/health', undefined],
+    ['GET', '/', undefined],
+    ['POST', '/api/setup', JSON.stringify({ password: PASSWORD })],
+    ['POST', '/api/pairing/create', '{}'],
+    ['POST', '/api/login', JSON.stringify({ password: PASSWORD })],
+  ] as Array<[string, string, string | undefined]>) {
+    const response = await rawRequest(port, method, route, json, body);
+    assert.equal(response.status, 403, `${method} ${route}`);
+  }
+  assert.equal((await store.getSettings()).passwordHash, undefined, 'ห้ามตั้งรหัสผ่านจาก DNS rebinding');
+});
+
+test('H3-8 (ข) cross-origin text/plain POST is 403 before state/rate/scrypt', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const port = portOf(base);
+  const crossOrigin = {
+    origin: 'https://attacker.example',
+    'sec-fetch-site': 'cross-site',
+    'content-type': 'text/plain',
+  };
+
+  const setup = await rawRequest(port, 'POST', '/api/setup', crossOrigin, JSON.stringify({ password: PASSWORD }));
+  assert.equal(setup.status, 403);
+  assert.equal((await store.getSettings()).passwordHash, undefined);
+
+  await setupPassword(base);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const response = await rawRequest(port, 'POST', '/api/login', crossOrigin, JSON.stringify({ password: 'wrong-password' }));
+    assert.equal(response.status, 403, `cross-origin attempt ${attempt + 1}`);
+  }
+  assert.equal((await login(base, PASSWORD)).status, 200, 'คีย์ loopback-direct ต้องไม่ถูกล็อกจากคำขอข้ามต้นทาง');
+});
+
+test('H3-8 (ค) Origin null, Host/Origin mismatch and same-site are 403', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  await setupPassword(base);
+  const port = portOf(base);
+  const host = `127.0.0.1:${port}`;
+
+  const nullOrigin = await rawRequest(port, 'POST', '/api/login', {
+    host, origin: 'null', 'sec-fetch-site': 'cross-site', 'content-type': 'application/json',
+  }, JSON.stringify({ password: PASSWORD }));
+  assert.equal(nullOrigin.status, 403);
+
+  const mismatched = await rawRequest(port, 'POST', '/api/login', {
+    host, origin: `http://localhost:${port}`, 'sec-fetch-site': 'cross-site', 'content-type': 'application/json',
+  }, JSON.stringify({ password: PASSWORD }));
+  assert.equal(mismatched.status, 403);
+
+  const sameSite = await rawRequest(port, 'POST', '/api/login', {
+    host, origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-site', 'content-type': 'application/json',
+  }, JSON.stringify({ password: PASSWORD }));
+  assert.equal(sameSite.status, 403);
+});
+
+test('H3-8 (ง) local text/plain JSON routes get 415 before state/rate/scrypt', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const port = portOf(base);
+  const textPlain = { 'content-type': 'text/plain' };
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const response = await rawRequest(port, 'POST', '/api/setup', textPlain, JSON.stringify({ password: PASSWORD }));
+    assert.equal(response.status, 415, `setup attempt ${attempt + 1}`);
+  }
+  const state = await (await fetch(`${base}/api/auth-state`)).json();
+  assert.equal(state.needsSetup, true, 'ต้องยังไม่ตั้งรหัสผ่าน');
+
+  await setupPassword(base);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const response = await rawRequest(port, 'POST', '/api/login', textPlain, JSON.stringify({ password: 'wrong-password' }));
+    assert.equal(response.status, 415, `login attempt ${attempt + 1}`);
+  }
+  assert.equal((await login(base, PASSWORD)).status, 200, '415 ต้องไม่นับเป็นความผิดของ rate limiter');
+});
+
+test('H3-8 (จ) correct PC Host/Origin/Sec-Fetch-Site combinations are accepted', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const port = portOf(base);
+  const cases: Array<{ name: string; headers: Record<string, string> }> = [
+    { name: '127 + same-origin', headers: { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-origin' } },
+    { name: 'localhost no origin', headers: { host: `localhost:${port}` } },
+    { name: '[::1] no origin', headers: { host: `[::1]:${port}` } },
+    { name: 'CLI no origin', headers: { host: `127.0.0.1:${port}` } },
+  ];
+  for (const entry of cases) {
+    const response = await rawRequest(port, 'GET', '/api/auth-state', entry.headers);
+    assert.equal(response.status, 200, entry.name);
+    assert.equal(JSON.parse(response.body).isLoopbackDirect, true, entry.name);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// H3-9 · mode-aware trusted client-address headers
+// ---------------------------------------------------------------------------
+
+test('H3-9 forged client-IP headers cannot bypass lockout in any mode', async () => {
+  const cases: Array<{ mode: Settings['remoteAccess']['mode']; headers: (attempt: number) => Record<string, string> }> = [
+    {
+      mode: 'tailscale-funnel',
+      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10', 'cf-connecting-ip': `203.0.113.${attempt}` }),
+    },
+    {
+      mode: 'tailscale-serve',
+      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-for': `203.0.113.${attempt}, 198.51.100.11`, 'cf-connecting-ip': `203.0.113.${attempt}` }),
+    },
+    {
+      mode: 'cloudflare-tunnel',
+      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'cf-connecting-ip': '198.51.100.20', 'x-forwarded-for': `203.0.113.${attempt}` }),
+    },
+    {
+      mode: 'off',
+      headers: (attempt) => ({ 'content-type': 'application/json', 'cf-connecting-ip': `203.0.113.${attempt}`, 'x-forwarded-for': `203.0.113.${attempt}` }),
+    },
+    {
+      mode: 'tailscale-funnel',
+      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': `203.0.113.${attempt}, not-an-ip` }),
+    },
+  ];
+
+  for (const entry of cases) {
+    const store = await tempStore();
+    const base = await start(store, { delay: async () => undefined });
+    await setupPassword(base);
+    await setRemoteMode(store, entry.mode);
+    const port = portOf(base);
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const response = await rawRequest(port, 'POST', '/api/login', entry.headers(attempt), JSON.stringify({ password: 'wrong-password' }));
+      if (attempt < 5) {
+        assert.equal(response.status, 401, `${entry.mode} attempt ${attempt}`);
+      } else {
+        assert.equal(response.status, 429, `${entry.mode} attempt 5`);
+        assert.equal(Number(response.headers['retry-after']), 900);
+      }
+    }
+    assert.equal((await login(base, PASSWORD)).status, 200, `${entry.mode}: loopback-direct must stay usable`);
+  }
+
+  // Non-loopback socket: forged headers are ignored and the socket IP is the key.
+  const lanReq = {
+    headers: { 'cf-connecting-ip': '203.0.113.99', 'x-forwarded-for': '203.0.113.98' },
+    socket: { remoteAddress: '192.0.2.10' },
+  } as never;
+  assert.equal(getClientKey(lanReq, 'tailscale-funnel', 3000), 'ip:192.0.2.10');
+  const limiter = new InMemoryAuthRateLimiter();
+  let last = limiter.check('ip:192.0.2.10', true, 1_000);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    last = limiter.recordFailure('ip:192.0.2.10', true, 1_000 + attempt);
+  }
+  assert.equal(last.allowed, false);
+  assert.equal(last.retryAfterSec, 900);
+});
+
+// ---------------------------------------------------------------------------
+// H3-10 · change-password rate limit + shared scrypt semaphore
+// ---------------------------------------------------------------------------
+
+test('H3-10 (ก) paired phone current-password failures lock at 5 with Retry-After 900', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'มือถือ H3-10');
+  const headers = { ...proxyHeaders, authorization: `Bearer ${phone}` };
+
+  const statuses: number[] = [];
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const response = await post(base, '/api/change-password', {
+      currentPassword: 'wrong-password',
+      newPassword: 'replacement-123',
+    }, headers);
+    statuses.push(response.status);
+  }
+  assert.deepEqual(statuses.slice(0, 4), [400, 400, 400, 400]);
+  assert.equal(statuses[4], 429);
+  const locked = await post(base, '/api/change-password', {
+    currentPassword: 'wrong-password',
+    newPassword: 'replacement-123',
+  }, headers);
+  assert.equal(locked.status, 429);
+  assert.equal(Number(locked.headers.get('retry-after')), 900);
+});
+
+test('H3-10 (ข) change-password shares the two-slot scrypt semaphore with login', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const cookie = await setupPassword(base);
+
+  const responses = await Promise.all([
+    login(base, PASSWORD),
+    post(base, '/api/change-password', { currentPassword: 'wrong-password', newPassword: 'replacement-123' }, { cookie }),
+    login(base, PASSWORD),
+  ]);
+  const statuses = responses.map((response) => response.status).sort();
+  assert.deepEqual(statuses, [200, 400, 429]);
+  assert.equal(Number(responses.find((response) => response.status === 429)?.headers.get('retry-after')), 5);
+});
+
+test('H3-10 (ค) PC-only signOutAllDevices is 403 and does not count as a failure', async () => {
+  const store = await tempStore();
+  const base = await start(store, { delay: async () => undefined });
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'มือถือ H3-10c');
+  const headers = { ...proxyHeaders, authorization: `Bearer ${phone}` };
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const response = await post(base, '/api/change-password', {
+      currentPassword: 'wrong-password',
+      newPassword: 'replacement-123',
+      signOutAllDevices: true,
+    }, headers);
+    assert.equal(response.status, 403);
+  }
+  const unchecked = await post(base, '/api/change-password', {
+    currentPassword: 'wrong-password',
+    newPassword: 'replacement-123',
+  }, headers);
+  assert.equal(unchecked.status, 400, '403 PC-only ต้องไม่นับเพิ่มใน rate limiter');
+});
+
+// ---------------------------------------------------------------------------
+// H3-11 · server/desktop/remoteAccess are PC-only settings fields
+// ---------------------------------------------------------------------------
+
+test('H3-11 POST /api/settings: server/desktop/remoteAccess are 403 off the PC', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'มือถือ H3-11');
+  const headers = { ...proxyHeaders, authorization: `Bearer ${phone}` };
+  const settingsFile = path.join(store.root, 'settings.json');
+  const before = await readFile(settingsFile, 'utf8');
+
+  for (const body of [
+    { server: { port: 9999 } },
+    { desktop: { autoStart: false } },
+    { remoteAccess: { mode: 'tailscale-funnel' } },
+  ]) {
+    const response = await post(base, '/api/settings', body, headers);
+    assert.equal(response.status, 403, JSON.stringify(body));
+  }
+  assert.equal(await readFile(settingsFile, 'utf8'), before, 'ห้ามเขียน settings จากระยะไกล');
+
+  const allowed = await post(base, '/api/settings', {
+    coordinatorProvider: 'codex',
+    globalBlocked: [{ id: 'b1', provider: 'claude', model: '*', effort: '*', reason: 'test' }],
+  }, headers);
+  assert.equal(allowed.status, 200, 'ฟิลด์ที่ไม่ใช่ PC-only ยังแก้ได้จากมือถือ');
+
+  // Pending owner choice: Sunday-file paths stay remotely editable per current design.
+  const sundayPath = await post(base, '/api/settings', {
+    sundayThresholdsPath: path.join(store.root, 'sunday-thresholds.json'),
+  }, headers);
+  assert.equal(sundayPath.status, 200);
+
+  const loopback = await post(base, '/api/settings', {
+    server: { port: 4321 },
+    desktop: { autoStart: false, minimizeToTray: true, autoCheckUpdates: true },
+    remoteAccess: { ...(await store.getSettings()).remoteAccess, mode: 'off' },
+    coordinatorProvider: 'claude',
+  }, { cookie: desktop });
+  assert.equal(loopback.status, 200, 'direct loopback แก้ได้ครบ');
+  assert.equal((await store.getSettings()).server.port, 4321);
+});
+
+// ---------------------------------------------------------------------------
+// Reviewer fix · backup export never carries credential material
+// ---------------------------------------------------------------------------
+
+test('GET /api/backup/export ไม่ส่ง passwordHash/passwordSalt', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  const backup = await (await fetch(`${base}/api/backup/export`, { headers: { cookie } })).json();
+  assert.equal('passwordHash' in (backup.settings || {}), false);
+  assert.equal('passwordSalt' in (backup.settings || {}), false);
+  assert.equal('devices' in backup, false);
+  assert.equal('sessions' in backup, false);
 });

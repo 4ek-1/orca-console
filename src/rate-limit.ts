@@ -61,6 +61,7 @@ export class InMemoryAuthRateLimiter implements AuthRateLimiter {
   private globalRemoteLockedUntil = 0;
 
   check(clientKey: string, isRemote: boolean, nowMs: number = Date.now()): RateLimitCheck {
+    this.pruneKeys(nowMs);
     if (isRemote && this.globalRemoteLockedUntil > nowMs) {
       return {
         allowed: false,
@@ -81,7 +82,18 @@ export class InMemoryAuthRateLimiter implements AuthRateLimiter {
     return { ...ALLOWED };
   }
 
+  /** Drop keys whose lockout expired and whose failure window is empty. */
+  private pruneKeys(nowMs: number): void {
+    for (const [key, state] of this.keys) {
+      state.failures = prune(state.failures, nowMs, RATE_LIMIT_FAILURE_WINDOW_MS);
+      if (state.lockedUntil <= nowMs && state.failures.length === 0) {
+        this.keys.delete(key);
+      }
+    }
+  }
+
   recordFailure(clientKey: string, isRemote: boolean, nowMs: number = Date.now()): RateLimitCheck {
+    this.pruneKeys(nowMs);
     const state = this.keys.get(clientKey) ?? { failures: [], lockedUntil: 0 };
     state.failures = prune(state.failures, nowMs, RATE_LIMIT_FAILURE_WINDOW_MS);
     state.failures.push(nowMs);

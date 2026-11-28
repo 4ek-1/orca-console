@@ -7,6 +7,7 @@
 // and refuses every API call that is not listed in the route table.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import { promises as fs, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_BIND_HOST, SettingsCorruptError, SetupConflictError } from './types';
@@ -17,6 +18,9 @@ import {
   API_ROUTES,
   InvalidJsonError,
   PayloadTooLargeError,
+  UnsupportedMediaTypeError,
+  hasRequestBody,
+  isJsonContentType,
   matchApiRoute,
   sendJson,
   type ApiAuth,
@@ -36,6 +40,8 @@ export interface ServerV2Options {
   delayFn?: (ms: number) => Promise<void>;
   /** Backwards-compatible alias for `delayFn`. */
   delay?: (ms: number) => Promise<void>;
+  /** Fallback listener port when the socket has not bound one yet (tests). */
+  listenPort?: number;
 }
 
 const UNAUTHENTICATED: ApiAuth = { authenticated: false, token: null, method: null, deviceId: null };
@@ -47,6 +53,7 @@ export function isLoopbackAddress(address: string | undefined | null): boolean {
 const PROXY_HEADERS = [
   'x-forwarded-for',
   'x-forwarded-proto',
+  'x-forwarded-host',
   'forwarded',
   'tailscale-user-login',
   'cf-connecting-ip',
@@ -58,14 +65,144 @@ export function hasProxyHeaders(req: IncomingMessage): boolean {
   return PROXY_HEADERS.some((name) => req.headers[name] !== undefined);
 }
 
-/** The request reached the app directly from the main PC, with no proxy in front. */
-export function isLoopbackDirect(req: IncomingMessage): boolean {
-  return isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req);
-}
-
 function firstHeaderValue(value: string | string[] | undefined): string {
   const raw = Array.isArray(value) ? value[0] : value;
   return String(raw ?? '').split(',')[0].trim();
+}
+
+const BAD_HOST_CHARS = /[\s@/\\?#\u0000-\u001f\u007f]/;
+
+function isValidHostHeader(raw: string | string[] | undefined): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255) return false;
+  return !BAD_HOST_CHARS.test(trimmed) && !trimmed.includes(',');
+}
+
+/** Host values that denote the real PC for the port the server actually bound. */
+export function isAllowedLoopbackHost(host: string | string[] | undefined, listenPort: number): boolean {
+  if (typeof host !== 'string') return false;
+  const normalized = host.trim().toLowerCase();
+  if (!normalized) return false;
+  const allowed = [
+    `127.0.0.1:${listenPort}`,
+    `localhost:${listenPort}`,
+    `[::1]:${listenPort}`,
+  ];
+  if (listenPort === 80) allowed.push('127.0.0.1', 'localhost', '[::1]');
+  return allowed.includes(normalized);
+}
+
+/** IPv4 / IPv6 only; `::ffff:` mapped IPv4 is folded back to plain IPv4. */
+export function normalizeClientIp(raw: string): string | null {
+  const candidate = String(raw ?? '').trim().toLowerCase().replace(/^::ffff:/, '');
+  if (!candidate) return null;
+  return isIP(candidate) === 0 ? null : candidate;
+}
+
+/** Last X-Forwarded-For hop only — the one appended by the local proxy. */
+export function rightmostXffIp(req: IncomingMessage): string | null {
+  const raw = req.headers['x-forwarded-for'];
+  if (raw === undefined) return null;
+  const joined = Array.isArray(raw) ? raw.join(',') : String(raw);
+  const parts = joined.split(',');
+  return normalizeClientIp(parts[parts.length - 1] ?? '');
+}
+
+function cloudflareClientIp(req: IncomingMessage): string | null {
+  const raw = req.headers['cf-connecting-ip'];
+  if (typeof raw !== 'string') return null;
+  return normalizeClientIp(raw);
+}
+
+/** Origin the browser must have used, or null when it cannot be established. */
+export function expectedRequestOrigin(req: IncomingMessage, listenPort: number): string | null {
+  const host = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  if (!host) return null;
+  if (!isLoopbackAddress(req.socket.remoteAddress) || !hasProxyHeaders(req)) {
+    try {
+      return new URL(`http://${host}`).origin;
+    } catch {
+      return null;
+    }
+  }
+  const scheme = isRequestHttps(req) ? 'https' : 'http';
+  const externalHost = firstHeaderValue(req.headers['x-forwarded-host']) || host;
+  try {
+    return new URL(`${scheme}://${externalHost}`).origin;
+  } catch {
+    return null;
+  }
+}
+
+function originHeaderAllowed(req: IncomingMessage, listenPort: number): boolean {
+  const raw = req.headers.origin;
+  if (raw === undefined) return true;
+  if (Array.isArray(raw)) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  const expected = expectedRequestOrigin(req, listenPort);
+  return expected !== null && parsed.origin === expected;
+}
+
+function secFetchSiteAllowed(req: IncomingMessage): boolean {
+  const raw = req.headers['sec-fetch-site'];
+  if (raw === undefined) return true;
+  if (Array.isArray(raw)) return false;
+  const value = String(raw).trim().toLowerCase();
+  return value === 'same-origin' || value === 'none';
+}
+
+/**
+ * The request came from the real PC: loopback socket, no proxy headers, an
+ * allow-listed Host for the actual listener port, and (when a browser sends
+ * them) a same-origin `Origin` and a non-cross-site `Sec-Fetch-Site`.
+ */
+export function isLoopbackDirect(
+  req: IncomingMessage,
+  listenPort: number = req.socket.localPort ?? 0,
+): boolean {
+  return isLoopbackAddress(req.socket.remoteAddress)
+    && !hasProxyHeaders(req)
+    && isAllowedLoopbackHost(req.headers.host, listenPort)
+    && originHeaderAllowed(req, listenPort)
+    && secFetchSiteAllowed(req);
+}
+
+/**
+ * Client key per the mode × header table (§1.1.1 item 5.1). Forged
+ * CF-Connecting-IP / left-side X-Forwarded-For values cannot change the key.
+ */
+export function getClientKey(
+  req: IncomingMessage,
+  activeMode: string = 'off',
+  listenPort: number = req.socket.localPort ?? 0,
+): string {
+  const socketIp = normalizeClientIp(req.socket.remoteAddress ?? '') ?? 'unknown';
+  if (isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req)) {
+    return isLoopbackDirect(req, listenPort) ? 'loopback-direct' : `untrusted-loopback:${socketIp}`;
+  }
+  if (isLoopbackAddress(req.socket.remoteAddress) && hasProxyHeaders(req)) {
+    if (activeMode === 'cloudflare-tunnel') {
+      const cloudflare = cloudflareClientIp(req);
+      if (cloudflare) return `ip:${cloudflare}`;
+      const xff = rightmostXffIp(req);
+      return xff ? `ip:${xff}` : 'proxy-unknown';
+    }
+    if (activeMode === 'tailscale-funnel' || activeMode === 'tailscale-serve') {
+      const xff = rightmostXffIp(req);
+      return xff ? `ip:${xff}` : 'proxy-unknown';
+    }
+    // `off`: any proxy header at this point is forged, so the socket is the key.
+    return `untrusted-proxy:${socketIp}`;
+  }
+  return `ip:${socketIp}`;
 }
 
 export function isRequestHttps(req: IncomingMessage): boolean {
@@ -76,18 +213,8 @@ export function isRequestHttps(req: IncomingMessage): boolean {
 
 /**
  * Rate-limit key: the main PC is a single distinct bucket; proxied requests
- * use the real client IP from Cloudflare or the first X-Forwarded-For hop.
+ * use the mode-aware trusted header (see `getClientKey` above).
  */
-export function getClientKey(req: IncomingMessage): string {
-  if (isLoopbackDirect(req)) return 'loopback-direct';
-  if (isLoopbackAddress(req.socket.remoteAddress) && hasProxyHeaders(req)) {
-    return firstHeaderValue(req.headers['cf-connecting-ip'])
-      || firstHeaderValue(req.headers['x-forwarded-for'])
-      || req.socket.remoteAddress
-      || 'unknown';
-  }
-  return req.socket.remoteAddress || 'unknown';
-}
 
 function parseCookies(req: IncomingMessage): Record<string, string> {
   const header = req.headers.cookie;
@@ -199,6 +326,10 @@ function handleError(res: ServerResponse, error: unknown): void {
     sendJson(res, 400, { error: error.message });
     return;
   }
+  if (error instanceof UnsupportedMediaTypeError) {
+    sendJson(res, 415, { error: error.message });
+    return;
+  }
   if (error instanceof SettingsCorruptError) {
     sendJson(res, 503, {
       error: 'ไฟล์การตั้งค่าเสียหายหรืออ่านไม่ได้ กรุณากู้คืนจากโฟลเดอร์ backups บนเครื่องหลัก',
@@ -218,6 +349,58 @@ function handleError(res: ServerResponse, error: unknown): void {
   sendJson(res, 500, { error: 'เกิดข้อผิดพลาด กรุณาตรวจสอบข้อมูลและการตั้งค่า' });
 }
 
+/** Routes whose body must always be `application/json` (§1.1.1 item 4.2). */
+const JSON_BODY_ROUTE_IDS = new Set([
+  'setup',
+  'login',
+  'pairing-redeem',
+  'remote-access-mode',
+  'change-password',
+  'profiles-new',
+  'profiles-save',
+  'active',
+  'warnings',
+  'settings',
+  'departments-config',
+  'autopick-preview',
+  'backup-import',
+]);
+
+/** Bodyless/optional-body mutating routes: enforce JSON only when a body exists. */
+const OPTIONAL_BODY_ROUTE_IDS = new Set([
+  'pairing-create',
+  'pairing-pending',
+  'devices-revoke-all',
+  'device-delete',
+  'profiles-delete',
+  'logout',
+]);
+
+function hostHeaderProblem(req: IncomingMessage, listenPort: number): 'malformed' | 'forbidden' | null {
+  const raw = req.headers.host;
+  if (!isValidHostHeader(raw)) return 'malformed';
+  if (isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req)
+    && !isAllowedLoopbackHost(raw, listenPort)) {
+    return 'forbidden';
+  }
+  return null;
+}
+
+function crossOriginProblem(req: IncomingMessage, listenPort: number): boolean {
+  return !originHeaderAllowed(req, listenPort) || !secFetchSiteAllowed(req);
+}
+
+function contentTypeProblem(route: { id: string; method: string }, req: IncomingMessage): boolean {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(route.method)) return false;
+  if (JSON_BODY_ROUTE_IDS.has(route.id)) return !isJsonContentType(req);
+  if (OPTIONAL_BODY_ROUTE_IDS.has(route.id)) {
+    if (req.headers['content-type'] !== undefined || hasRequestBody(req)) {
+      return !isJsonContentType(req);
+    }
+  }
+  return false;
+}
+
 export function createServerV2(store: Store, options: ServerV2Options = {}): Server {
   const publicDir = path.resolve(options.publicDir ?? 'public');
   const rateLimiter = options.rateLimiter ?? new InMemoryAuthRateLimiter();
@@ -228,6 +411,7 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
   return createServer(async (req, res) => {
     try {
       const method = (req.method || 'GET').toUpperCase();
+      const listenPort = req.socket.localPort || options.listenPort || 0;
       let url: URL;
       try {
         url = new URL(req.url || '/', 'http://localhost');
@@ -236,6 +420,18 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
         return;
       }
 
+      // Gate 0 — Host allowlist / anti-DNS-rebinding (static and /api/*).
+      const hostProblem = hostHeaderProblem(req, listenPort);
+      if (hostProblem === 'malformed') {
+        sendJson(res, 400, { error: 'คำขอไม่ถูกต้อง' });
+        return;
+      }
+      if (hostProblem === 'forbidden') {
+        sendJson(res, 403, { error: 'คำขอจาก Host นี้ไม่ได้รับอนุญาต' });
+        return;
+      }
+
+      // Static shell: no Sec-Fetch-Site gate so a phone camera can open `/#pair=`.
       if (!url.pathname.startsWith('/api/')) {
         if (method === 'GET' || method === 'HEAD') {
           await serveStatic(res, publicDir, url.pathname, method);
@@ -245,7 +441,13 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
         return;
       }
 
-      const loopbackDirect = isLoopbackDirect(req);
+      // Gate 1 — Origin / Sec-Fetch-Site (every /api/* call, GET included).
+      if (crossOriginProblem(req, listenPort)) {
+        sendJson(res, 403, { error: 'คำขอข้ามต้นทางไม่ได้รับอนุญาต' });
+        return;
+      }
+
+      const loopbackDirect = isLoopbackDirect(req, listenPort);
       const auth = await readAuth(req, store);
       const matched = matchApiRoute(method, url.pathname);
 
@@ -257,6 +459,8 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
       }
 
       const { route, params } = matched;
+
+      // Gate 2 — loopback-only routes and default-deny authentication.
       if (route.loopbackOnly && !loopbackDirect) {
         sendJson(res, 403, { error: 'คำสั่งนี้ทำได้เฉพาะบนเครื่องคอมหลัก (direct loopback) เท่านั้น' });
         return;
@@ -270,6 +474,21 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
         return;
       }
 
+      // Gate 3 — Content-Type must be application/json for mutating routes.
+      if (contentTypeProblem(route, req)) {
+        sendJson(res, 415, { error: 'ต้องส่งข้อมูลเป็น application/json' });
+        return;
+      }
+
+      // Mode is read fail-closed; a corrupt settings file falls back to `off`
+      // for client-key selection (handlers still surface the 503).
+      let activeMode = 'off';
+      try {
+        activeMode = (await store.getSettings()).remoteAccess.mode;
+      } catch {
+        activeMode = 'off';
+      }
+
       const context: ApiRouteContext = {
         req,
         res,
@@ -278,12 +497,12 @@ export function createServerV2(store: Store, options: ServerV2Options = {}): Ser
         auth,
         loopbackDirect,
         https: isRequestHttps(req),
-        clientKey: getClientKey(req),
+        clientKey: getClientKey(req, activeMode, listenPort),
         isRemote: !loopbackDirect,
         rateLimiter,
         cliRunner,
         now,
-        listenPort: req.socket.localPort ?? 0,
+        listenPort,
         delay,
       };
       await route.handler(context, params);
