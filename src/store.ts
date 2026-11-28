@@ -11,6 +11,7 @@ import {
   PASSWORD_MIN_LEN,
   SESSION_REMEMBER_MS,
   SESSION_WEB_MS,
+  SOURCE_PATH_FIELDS,
   SettingsCorruptError,
   SetupConflictError,
   type ActiveDepartmentProfile,
@@ -239,8 +240,6 @@ async function canonicalRootKey(root: string): Promise<string> {
 export class Store {
   readonly root: string;
   private settingsCorrupt = false;
-  private setupQueue: Promise<unknown> = Promise.resolve();
-  private passwordChangeQueue: Promise<unknown> = Promise.resolve();
   private pendingPairing: { codeHash: Buffer; expiresAt: number } | null = null;
   /**
    * สถานะธุรกรรม changePassword ที่กำลังเพิกถอนอุปกรณ์แบบ bulk อยู่ (null = ไม่มี)
@@ -424,9 +423,7 @@ export class Store {
   /** Atomic setup: mutex ในโปรเซส + lockfile `wx` + ตรวจซ้ำใน critical section */
   async setupPasswordAtomic(password: string): Promise<{ passwordHash: string; passwordSalt: string }> {
     assertPasswordLength(password);
-    const run = this.setupQueue.then(() => this.setupPasswordCritical(password));
-    this.setupQueue = run.then(() => undefined, () => undefined);
-    return run;
+    return this.serializeSettingsMutation(() => this.setupPasswordCritical(password));
   }
 
   private async setupPasswordCritical(password: string): Promise<{ passwordHash: string; passwordSalt: string }> {
@@ -488,11 +485,9 @@ export class Store {
     newPassword: string,
     options: ChangePasswordOptions = {},
   ): Promise<ChangePasswordResult> {
-    const run = this.passwordChangeQueue.then(() =>
+    return this.serializeSettingsMutation(() =>
       this.changePasswordCritical(currentPassword, newPassword, options),
     );
-    this.passwordChangeQueue = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   private async changePasswordCritical(
@@ -920,8 +915,8 @@ export class Store {
 
   /**
    * Serialize การอ่าน-แก้-เขียน settings.json ด้วยคิวร่วมต่อ DATA_DIR จริง
-   * เพื่อให้ `saveSettings` (เช่น สลับโหมดระยะไกล) กับ `importBackup` อ่านโหมด
-   * ณ ขณะเขียนเสมอ — ไม่มีทางที่ import จะเขียนโหมดเก่าที่อ่านไว้ก่อนทับโหมดใหม่
+   * คิวเดียวสำหรับ setup, changePassword, createVerifiedSession, saveSettings
+   * และการนำเข้า settings เพื่อให้ตัดสินใจจากค่าปัจจุบันตอนเขียน
    */
   private async serializeSettingsMutation<T>(task: () => Promise<T>): Promise<T> {
     const key = await canonicalRootKey(this.root);
@@ -935,7 +930,26 @@ export class Store {
     return run;
   }
 
-  /** สร้างเซสชันรหัสผ่านสำรอง — เก็บเฉพาะ SHA-256(token) ลง sessions.json */
+  /** Issue only against the credential that was verified. The settings queue
+   * holds password changes through session revocation or rollback. Lock order
+   * is settings then sessions. */
+  async createVerifiedSession(
+    credentials: { passwordHash: string; passwordSalt: string },
+    rememberMe: boolean,
+    clientType: string,
+    label: string,
+    nowMs: number,
+  ) {
+    return this.serializeSettingsMutation(async () => {
+      const current = await this.getSettings();
+      if (current.passwordHash !== credentials.passwordHash || current.passwordSalt !== credentials.passwordSalt) {
+        return null;
+      }
+      return this.createSession(rememberMe, clientType, label, nowMs);
+    });
+  }
+
+  /** Persist only SHA-256(token). HTTP callers must use createVerifiedSession. */
   async createSession(
     rememberMe: boolean,
     clientType = 'web',
@@ -1126,12 +1140,7 @@ export class Store {
 
   revokePairedDevice(deviceId: string): boolean {
     if (typeof deviceId !== 'string' || !deviceId) return false;
-    let file: DevicesFile;
-    try {
-      file = this.readDevices();
-    } catch {
-      return false;
-    }
+    const file = this.readDevices();
     const transaction = this.activePasswordChangeRevocation;
     const inSnapshot = transaction?.snapshot.some((record) => record.id === deviceId) === true;
     const before = file.devices.length;
@@ -1164,7 +1173,7 @@ export class Store {
   }
 
   /** สำรองข้อมูล — ไม่รวม sessions.json และ devices.json เด็ดขาด */
-  async exportBackup(): Promise<Record<string, any>> {
+  async exportBackup() {
     const settings = await this.getSettings();
     const { passwordHash: _hash, passwordSalt: _salt, ...safeSettings } = settings;
     const profiles = await this.listProfiles();
@@ -1190,10 +1199,11 @@ export class Store {
     // ตรวจทุกส่วนให้ผ่านก่อน แล้วค่อยเขียน เพื่อไม่ให้ backup ที่ไม่ผ่าน bounds ทำให้ข้อมูลบางส่วนถูกเขียนทับ
     const roots = this.allowedRoots();
     let nextSettings: Settings | null = null;
-    if (isObject(payload.settings)) {
+    const backupSettings = isObject(payload.settings) ? payload.settings : null;
+    if (backupSettings) {
       // backup ไม่เก็บ passwordHash/passwordSalt (exportBackup ตัดออก) และห้ามเขียนทับ credential
       // ของเครื่องนี้ไม่ว่ากรณีใด — ทิ้งฟิลด์ credential ที่ติดมากับไฟล์ แล้วเติมของเดิมกลับตอนเขียน
-      const { passwordHash: _ignoredHash, passwordSalt: _ignoredSalt, ...importedSettings } = payload.settings;
+      const { passwordHash: _ignoredHash, passwordSalt: _ignoredSalt, ...importedSettings } = backupSettings;
       nextSettings = migrateSettings(importedSettings);
       for (const candidate of [nextSettings.optionsPath, nextSettings.sundayThresholdsPath, nextSettings.sundayLatestReadingPath]) {
         if (candidate) validateAllowedReadPath(candidate, roots);
@@ -1220,7 +1230,7 @@ export class Store {
     }
 
     let restored = 0;
-    if (nextSettings) {
+    if (nextSettings && backupSettings) {
       const next = nextSettings;
       // อ่านค่า credential + remoteAccess.mode ปัจจุบัน และเขียน settings.json ภายใน
       // critical section เดียวกับ saveSettings (สลับโหมดระยะไกล) เพื่อให้โหมดที่เขียนเป็น
@@ -1234,6 +1244,21 @@ export class Store {
           next.passwordSalt = current.passwordSalt;
         }
         next.remoteAccess.mode = current.remoteAccess.mode;
+        // Preserve the host that the active door uses for ingress trust.
+        switch (current.remoteAccess.mode) {
+          case 'tailscale-funnel':
+            next.remoteAccess.tailscaleFunnel = current.remoteAccess.tailscaleFunnel;
+            break;
+          case 'tailscale-serve':
+            next.remoteAccess.tailscaleServe = current.remoteAccess.tailscaleServe;
+            break;
+          case 'cloudflare-tunnel':
+            next.remoteAccess.cloudflareTunnel = current.remoteAccess.cloudflareTunnel;
+            break;
+        }
+        for (const field of SOURCE_PATH_FIELDS) {
+          if (!Object.hasOwn(backupSettings, field)) next[field] = current[field];
+        }
         await this.atomicWrite(this.file('settings.json'), JSON.stringify(next, null, 2));
       });
       // settings ใหม่อาจเปลี่ยน source/coordinator/provider ของ active profile ที่มีอยู่

@@ -22,6 +22,8 @@ import {
   PASSWORD_MIN_LEN,
   SESSION_REMEMBER_MS,
   SESSION_WEB_MS,
+  SOURCE_PATH_FIELDS,
+  type ActiveProfile,
   type BlockedRule,
   type Choice,
   type Profile,
@@ -55,8 +57,6 @@ import { reorderByQuota } from './adapters/autopick';
 export const AUTH_BODY_LIMIT = 16 * 1024;
 export const DATA_BODY_LIMIT = 1024 * 1024;
 const DEPARTMENTS_CONFIG_FILE = 'departments-config.json';
-// เส้นทางไฟล์แหล่งข้อมูลที่แก้ได้เฉพาะบนเครื่องคอมหลัก (owner decision 28 พ.ย. 2569)
-const PC_ONLY_PATH_FIELDS = ['optionsPath', 'sundayThresholdsPath', 'sundayLatestReadingPath'] as const;
 const PC_ONLY_SETTINGS_ERROR = 'แก้ไขช่องทางระยะไกล พอร์ตเซิร์ฟเวอร์ หรือการตั้งค่าโปรแกรมได้เฉพาะบนเครื่องคอมหลักเท่านั้น';
 
 // S1 will widen the adapter signatures with `listenPort`; keep the call site
@@ -213,8 +213,19 @@ function sendRateLimited(res: ServerResponse, retryAfterSec: number, message: st
   );
 }
 
-function sanitizeSettings(settings: Settings): Omit<Settings, 'passwordHash' | 'passwordSalt'> {
+function hideSourcePaths<T extends Pick<Settings, typeof SOURCE_PATH_FIELDS[number]>>(settings: T) {
+  const { optionsPath, sundayThresholdsPath, sundayLatestReadingPath, ...safe } = settings;
+  return safe;
+}
+
+function sanitizeSettings(settings: Settings, loopbackDirect: boolean) {
   const { passwordHash: _hash, passwordSalt: _salt, ...safe } = settings;
+  return loopbackDirect ? safe : hideSourcePaths(safe);
+}
+
+function sanitizeActiveProfile(active: ActiveProfile | null, loopbackDirect: boolean) {
+  if (!active || loopbackDirect) return active;
+  const { sources, ...safe } = active;
   return safe;
 }
 
@@ -403,12 +414,17 @@ async function handleSetup(ctx: ApiRouteContext): Promise<void> {
     sendRateLimited(ctx.res, 5, 'ระบบกำลังตรวจสอบรหัสผ่าน กรุณาลองใหม่ในอีกสักครู่');
     return;
   }
+  let credentials;
   try {
-    await ctx.store.setupPasswordAtomic(password);
+    credentials = await ctx.store.setupPasswordAtomic(password);
   } finally {
     release();
   }
-  const session = await ctx.store.createSession(false, 'web', 'ตั้งรหัสผ่าน', ctx.now());
+  const session = await ctx.store.createVerifiedSession(credentials, false, 'web', 'ตั้งรหัสผ่าน', ctx.now());
+  if (!session) {
+    sendJson(ctx.res, 409, { error: 'รหัสผ่านถูกเปลี่ยนแล้ว กรุณาเข้าสู่ระบบใหม่' });
+    return;
+  }
   sendJson(
     ctx.res,
     200,
@@ -460,8 +476,15 @@ async function handleLogin(ctx: ApiRouteContext): Promise<void> {
     return;
   }
 
+  const session = await ctx.store.createVerifiedSession(
+    { passwordHash: settings.passwordHash, passwordSalt: settings.passwordSalt },
+    rememberMe, clientType, 'รหัสผ่าน', ctx.now(),
+  );
+  if (!session) {
+    sendJson(ctx.res, 401, { error: 'รหัสผ่านถูกเปลี่ยนแล้ว กรุณาเข้าสู่ระบบใหม่' });
+    return;
+  }
   ctx.rateLimiter.recordSuccess(ctx.clientKey);
-  const session = await ctx.store.createSession(rememberMe, clientType, 'รหัสผ่าน', ctx.now());
   const maxAgeSec = (rememberMe ? SESSION_REMEMBER_MS : SESSION_WEB_MS) / 1000;
   sendJson(
     ctx.res,
@@ -532,11 +555,16 @@ async function handleDevices(ctx: ApiRouteContext): Promise<void> {
 
 async function handleDeviceDelete(ctx: ApiRouteContext, params: string[]): Promise<void> {
   const id = params[0] || '';
+  const isCurrentDevice = ctx.auth.deviceId === id;
+  if (!ctx.loopbackDirect && !isCurrentDevice) {
+    sendJson(ctx.res, 403, { error: 'เพิกถอนอุปกรณ์เครื่องอื่นได้เฉพาะบนเครื่องคอมหลักเท่านั้น' });
+    return;
+  }
   if (!id || !ctx.store.revokePairedDevice(id)) {
     sendJson(ctx.res, 404, { error: 'ไม่พบอุปกรณ์นี้' });
     return;
   }
-  sendJson(ctx.res, 200, { ok: true });
+  sendJson(ctx.res, 200, { ok: true }, isCurrentDevice ? { 'set-cookie': clearSessionCookie(ctx.https) } : {});
 }
 
 async function handleDevicesRevokeAll(ctx: ApiRouteContext): Promise<void> {
@@ -600,25 +628,18 @@ async function handleRemoteAccessMode(ctx: ApiRouteContext): Promise<void> {
 
 async function handleLogout(ctx: ApiRouteContext): Promise<void> {
   const body = asRecord(await readJsonBody(ctx.req, AUTH_BODY_LIMIT));
-  // W4's desktop action "ออกจากระบบทุกเซสชันรหัสผ่าน" (06-ux-ui line 245):
-  // clear every password session in sessions.json, the caller's included.
-  // Paired devices keep their per-device passes — bulk device revocation is the
-  // change-password checkbox / revoke-all action, not this one. Plan §3.4.3
-  // lists the UI action but gives the body field no REST name, so W4's
-  // `allPasswordSessions` is accepted as-is.
+  // The dedicated password-session action leaves paired devices signed in.
   if (body?.allPasswordSessions === true) {
     await ctx.store.revokeAllSessions();
     sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
     return;
   }
   const allDevices = body?.allDevices === true;
-  if (ctx.auth.token) {
-    if (ctx.auth.method === 'password') await ctx.store.revokeSession(ctx.auth.token);
-  }
+  if (ctx.auth.deviceId) ctx.store.revokePairedDevice(ctx.auth.deviceId);
+  else if (ctx.auth.token) await ctx.store.revokeSession(ctx.auth.token);
   if (allDevices) {
     await ctx.store.revokeAllSessions();
-    // Bulk paired-device revocation is a desktop-only action (architecture
-    // §1.1.1): a phone asking for it still logs out its own session only.
+    // Only the main PC may revoke all paired-device passes.
     if (ctx.loopbackDirect) ctx.store.revokeAllPairedDevices();
   }
   sendJson(ctx.res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(ctx.https) });
@@ -735,9 +756,9 @@ async function handleState(ctx: ApiRouteContext): Promise<void> {
   const remoteAccess = await getRemoteAccessStatusWithPort(settings, ctx.cliRunner, ctx.listenPort);
 
   sendJson(ctx.res, 200, {
-    settings: sanitizeSettings(settings),
+    settings: sanitizeSettings(settings, ctx.loopbackDirect),
     profiles,
-    active,
+    active: sanitizeActiveProfile(active, ctx.loopbackDirect),
     options,
     optionsError,
     departments: departments
@@ -812,22 +833,12 @@ async function handleSettings(ctx: ApiRouteContext): Promise<void> {
     sendJson(ctx.res, 403, { error: PC_ONLY_SETTINGS_ERROR });
     return;
   }
-  // เส้นทางไฟล์แหล่งข้อมูลเป็น PC-only เช่นกัน แต่ยอมรับคำขอที่ส่งค่ามาเท่าเดิม (มือถือบันทึกฟิลด์อื่นได้)
-  if (!ctx.loopbackDirect && PC_ONLY_PATH_FIELDS.some((field) => typeof body[field] === 'string')) {
-    const current = await ctx.store.getSettings();
-    const changed = PC_ONLY_PATH_FIELDS.some(
-      (field) => typeof body[field] === 'string' && body[field] !== current[field],
-    );
-    if (changed) {
-      sendJson(ctx.res, 403, { error: PC_ONLY_SETTINGS_ERROR });
-      return;
+  const patch: Partial<Settings> = {};
+  if (ctx.loopbackDirect) {
+    for (const field of SOURCE_PATH_FIELDS) {
+      if (typeof body[field] === 'string') patch[field] = body[field];
     }
   }
-
-  const patch: Partial<Settings> = {};
-  if (typeof body.optionsPath === 'string') patch.optionsPath = body.optionsPath;
-  if (typeof body.sundayThresholdsPath === 'string') patch.sundayThresholdsPath = body.sundayThresholdsPath;
-  if (typeof body.sundayLatestReadingPath === 'string') patch.sundayLatestReadingPath = body.sundayLatestReadingPath;
   if (typeof body.coordinatorProvider === 'string' && body.coordinatorProvider) {
     patch.coordinatorProvider = body.coordinatorProvider;
   }
@@ -849,7 +860,7 @@ async function handleSettings(ctx: ApiRouteContext): Promise<void> {
   }
 
   const saved = await ctx.store.saveSettings(patch);
-  sendJson(ctx.res, 200, { ok: true, settings: sanitizeSettings(saved) });
+  sendJson(ctx.res, 200, { ok: true, settings: sanitizeSettings(saved, ctx.loopbackDirect) });
 }
 
 async function handleDepartments(ctx: ApiRouteContext): Promise<void> {
@@ -892,7 +903,12 @@ async function handleAutopickPreview(ctx: ApiRouteContext): Promise<void> {
 }
 
 async function handleBackupExport(ctx: ApiRouteContext): Promise<void> {
-  sendJson(ctx.res, 200, await ctx.store.exportBackup());
+  const backup = await ctx.store.exportBackup();
+  sendJson(ctx.res, 200, ctx.loopbackDirect ? backup : {
+    ...backup,
+    settings: hideSourcePaths(backup.settings),
+    activeProfile: sanitizeActiveProfile(backup.activeProfile, false),
+  });
 }
 
 async function handleBackupImport(ctx: ApiRouteContext): Promise<void> {
@@ -900,12 +916,8 @@ async function handleBackupImport(ctx: ApiRouteContext): Promise<void> {
   const record = asRecord(body);
   const payload = record && record.payload !== undefined ? record.payload : body;
   const payloadRecord = asRecord(payload);
-  // A restored settings block always rewrites `remoteAccess`, which
-  // architecture §1.1.1 keeps direct-loopback-only. Preserving the current
-  // value at import time would race a concurrent desktop mode change (and no
-  // W3 route can serialize a store-level whole-file write), so a remote caller
-  // may restore profiles/active/departments only and is refused the settings
-  // block outright.
+  // A settings restore can change PC-only fields. Remote callers can restore
+  // profiles, the active profile and departments.
   if (!ctx.loopbackDirect && payloadRecord && asRecord(payloadRecord.settings)) {
     sendJson(ctx.res, 403, {
       error: 'กู้คืนไฟล์สำรองที่มีการตั้งค่าทำได้เฉพาะบนเครื่องคอมหลักเท่านั้น',

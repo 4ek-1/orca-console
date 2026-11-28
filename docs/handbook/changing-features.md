@@ -17,9 +17,9 @@ Index: [`docs/HANDBOOK.md`](../HANDBOOK.md) · Security invariants: [`security.m
    เพื่อให้ Gate 3 ทำงาน
 5. **Frontend** — เพิ่ม API call/UI ใน `public/app.js` หรือ component ที่เกี่ยวข้อง;
    escape ข้อความด้วย `esc()` และห้ามโหลด CDN
-6. **Tauri command (ถ้ามี)** — เพิ่มใน `src-tauri/src/lib.rs`, ประกาศใน `src-tauri/build.rs`,
-   เพิ่ม permission ใน `src-tauri/capabilities/default.json` และ `REMOTE_PERMISSIONS`
-   ถ้า frontend ต้องเรียกผ่าน IPC
+6. **Tauri command (ถ้ามี)** — สำหรับคำสั่งที่ UI ต้องเรียกผ่าน IPC ให้เพิ่ม Rust wrapper ใน
+   `src-tauri/src/lib.rs`, ประกาศใน `src-tauri/build.rs` และเพิ่ม permission เฉพาะคำสั่งใน
+   `REMOTE_PERMISSIONS` ของ WebView `main` บน loopback origin.
 7. **เทสต์** — เพิ่มในไฟล์เทสต์ที่ตรงหมวด (`store.test.ts`, `server-v2.test.ts`,
    `adapters.test.ts`, `app.test.ts`) หรือ `#[cfg(test)]` ใน Rust;
    ใช้ fake runner/clock แทนการเรียก CLI หรือรอเวลาจริง

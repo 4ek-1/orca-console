@@ -10,9 +10,9 @@
 |---|---|
 | เข้าใจระบบ โครงสร้างแต่ละส่วน และ data flow | [`handbook/architecture.md`](./handbook/architecture.md) |
 | รู้ว่า source หมดตรงไหน data เริ่มตรงไหน (`DATA_DIR` / `ORCA_CONSOLE_DATA_DIR`) | [`handbook/architecture.md`](./handbook/architecture.md) §4 |
-| ตรวจ/แก้กฎความปลอดภัย (Gate 0–3, PC-only, rate limit, hash, backup) | [`handbook/security.md`](./handbook/security.md) |
+| ตรวจ/แก้กฎความปลอดภัย (Gate 0–3, proxy, PC-only, session, backup, desktop IPC) | [`handbook/security.md`](./handbook/security.md) |
 | ติดตั้งเครื่องมือ รันเว็บ/เดสก์ท็อป ทดสอบ และ build | [`handbook/setup-run-test-build.md`](./handbook/setup-run-test-build.md) |
-| เซ็นและปล่อย release | [`handbook/release.md`](./handbook/release.md) |
+| เซ็นและปล่อย release, ตรวจ notice ใน installer | [`handbook/release.md`](./handbook/release.md) |
 | เพิ่ม/เปลี่ยนฟีเจอร์ และรู้ว่าต้องอัปเดตอะไรด้วย | [`handbook/changing-features.md`](./handbook/changing-features.md) |
 | งานที่ยังเปิดอยู่ / ข้อจำกัด / สถานะเทียบ design | [`handbook/known-issues.md`](./handbook/known-issues.md) |
 | ตาราง REST API | [`handbook/architecture.md`](./handbook/architecture.md) §5 |

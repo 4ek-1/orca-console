@@ -40,19 +40,25 @@ Smoke test แบบไม่แตะข้อมูลจริง: ตั้�
 - Gate 0–3 ใน `src/server-v2.ts`: Host allowlist, Origin/Sec-Fetch-Site, auth/loopback-only,
   Content-Type `application/json` สำหรับ route ที่เปลี่ยนข้อมูล
 - PC-only: `setup`, `pairing/create`, `pairing/pending`, `devices/revoke-all`, `remote-access/mode`,
-  ฟิลด์ path/remote/server/desktop ของ settings, backup import ที่มี settings,
+  ฟิลด์ path/remote/server/desktop ของ settings, backup import ที่มี settings, การเพิกถอน pass ของอุปกรณ์อื่น,
   ตัวเลือกเพิกถอนอุปกรณ์ใน change-password, bulk device revoke ใน logout
-- Client key ต่อโหมด: ใช้ rightmost `X-Forwarded-For` (Tailscale) หรือ `CF-Connecting-IP`
-  (Cloudflare เท่านั้น); ห้ามเชื่อค่าซ้ายของ header
+- คำขอ proxy ต้องผ่าน Gate 0 ตาม mode + HTTPS + hostname; `off` และ proxy ที่ยืนยันไม่ได้ตอบ `403`.
+  Tailscale ใช้ rightmost `X-Forwarded-For`; Cloudflare ใช้ `CF-Connecting-IP` ก่อน แล้วค่อยใช้ hop ขวาสุด.
+  Cloudflare ต้องเปิด Protect with Access ใน connector ให้ตรวจ audience ของแอป และบังคับ HTTPS ที่ edge.
 - Rate limit/login+pairing+change-password: 5 ครั้งใน 10 นาที → ล็อก 15 นาที (+ progressive delay, bucket ระยะไกล)
 - เก็บเฉพาะ hash: session/device token เป็น SHA-256, pairing code เก็บ hash ในหน่วยความจำ,
   ห้าม log/เขียน raw token หรือรหัสผ่าน
-- Backup export ห้ามมี `passwordHash`/`passwordSalt`/`sessions.json`/`devices.json`;
-  import ห้ามทับ credential และห้ามรับ `remoteAccess.mode` จากไฟล์สำรอง (คงโหมดจริงของเครื่อง,
-  serialize read+write กับ `saveSettings` ด้วยคิว `settings.json` ร่วมเดียวกันกัน race)
+- Backup export ห้ามมี `passwordHash`/`passwordSalt`/`sessions.json`/`devices.json`.
+  Remote state/settings/backup ตัด source paths ออก. Settings patch ระยะไกลทิ้งฟิลด์ path ทั้งสาม.
+  Import คง credential, โหมดและค่าประตูที่เปิดอยู่ รวมถึง paths ที่ไม่มีในไฟล์สำรอง.
+- Setup, การเปลี่ยนรหัสผ่าน, การตรวจ credential ก่อนออก session และการเขียน settings ใช้คิว `settings.json`
+  ร่วมกันต่อ DATA_DIR. การออก session ที่ยืนยันรหัสเดิมแข่งกับการเปลี่ยนรหัสผ่านต้องถูกปฏิเสธหลัง revoke.
+- Logout ปกติเพิกถอน per-device pass ของผู้เรียกบน server. ผู้เรียกระยะไกลใช้ pass ของตนเพื่อเพิกถอนเครื่องตนเองได้.
 - change-password ที่ติ๊ก `signOutAllDevices`: ออกจากระบบทุกเครื่องรวมผู้เรียก ไม่สร้างเซสชันใหม่
   และไม่คืน raw token ใน JSON body (UI พากลับหน้า login)
 - อ่านไฟล์ภายนอกได้เฉพาะ `.json` ใต้ allowed roots ผ่าน `validateAllowedReadPath`
+- รุ่น Windows ที่ติดตั้งใช้ backend จาก resource bundle และ Node จาก Program Files ที่ Windows ระบุ.
+  IPC ของ WebView `main` ที่ origin ของ backend มีเฉพาะ Rust wrappers ที่ UI ใช้.
 - ห้าม commit secret, key, token, อีเมลจริง, IP จริง หรือ path ผู้ใช้จริง
 
 ## กฎการอัปเดต (บังคับ)

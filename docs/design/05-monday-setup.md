@@ -150,7 +150,11 @@
      ```
   3. สร้างไฟล์ config (เช่น `%USERPROFILE%\.cloudflared\config.yml`) ชี้ `hostname: orca.<your-domain.example>` ไปยัง `service: http://127.0.0.1:3000` (ห้าม commit ไฟล์ credentials `.json` เข้า repo)
   4. ใน **Cloudflare Zero Trust Dashboard** (แผน Free ≤ 50 users): สร้าง **Access Application** ครอบ `orca.<your-domain.example>` พร้อม Policy อนุญาตเฉพาะบัญชีของเจ้าของ (Email OTP / Google / GitHub) เพื่อกั้นคนนอกก่อนถึงเครื่องคอม *(หากใช้แอป Android ในเฟส 3 ให้สร้าง Service Token เพิ่มด้วย)*
-  5. *(ทางเลือก)* ติดตั้งเป็น Windows Service ด้วยสิทธิ์ Admin (`cloudflared service install`) หรือให้ Orca Console สั่งเริ่ม/หยุด Named Tunnel จากหน้าตั้งค่าบนเครื่องคอมหลัก
+  5. เปิด **Protect with Access** ที่ connector ของ hostname นี้ โดยตั้ง `originRequest.access.required: true`
+     พร้อม `teamName` และ `audTag` ของ Access application. บังคับ HTTPS ที่ edge และรักษา `Host` ของโดเมนเดิม
+     ไปยัง Orca Console. ตั้ง `accessConfigured` หลังตรวจการตั้งค่านี้.
+     [Cloudflare origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)
+  6. ให้ Orca Console สั่งเริ่ม/หยุด Named Tunnel จากหน้าตั้งค่าบนเครื่องคอมหลัก.
 - **คำสั่งตรวจยืนยัน (เมื่อติดตั้งแล้ว):**
   ```powershell
   cloudflared --version

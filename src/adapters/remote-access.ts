@@ -103,13 +103,14 @@ const CLOUDFLARE_SETUP_MESSAGE =
   'บนคอมก่อนเปิดใช้งาน (ไม่ใช้ Quick Tunnel ลิงก์สุ่ม)';
 
 const CLOUDFLARE_ACCESS_MESSAGE =
-  'ยังไม่ได้ตั้ง Cloudflare Access Policy — ต้องตั้ง Access ก่อนเปิด Cloudflare Tunnel เพื่อไม่ให้ลิงก์เปิดสาธารณะ';
+  'เปิด Protect with Access ใน cloudflared ให้ตรวจ JWT ของแอปที่กำหนด และบังคับ HTTPS ที่ Cloudflare ก่อนยืนยัน';
 
 const CLOUDFLARE_SETUP_STEPS = [
   'ซื้อโดเมนส่วนตัวและย้าย nameserver ไปที่ Cloudflare (~$11/ปี)',
   'ติดตั้ง cloudflared สำหรับ Windows จาก https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/',
   'สร้าง Named Tunnel ด้วยคำสั่ง cloudflared tunnel create แล้วผูกโดเมนกับ Tunnel',
-  'สร้าง Cloudflare Access Policy เพื่อจำกัดผู้ที่เปิดลิงก์ได้ (ไม่ใช้ Quick Tunnel)',
+  'สร้าง Access Policy แล้วเปิด Protect with Access ใน cloudflared โดยระบุ Team และ Audience ของแอป',
+  'บังคับ HTTPS ที่ Cloudflare และส่ง Host ของโดเมนจริงถึง Orca Console',
   'กรอกชื่อโดเมนและชื่อ Tunnel ในหน้าตั้งค่า แล้วกลับมากด "ตรวจสถานะอีกครั้ง"',
 ];
 

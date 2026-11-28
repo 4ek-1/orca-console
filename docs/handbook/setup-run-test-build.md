@@ -8,14 +8,14 @@ Index: [`docs/HANDBOOK.md`](../HANDBOOK.md) · Security: [`security.md`](./secur
 
 | สิ่งที่ต้องมี | ใช้ทำอะไร | หมายเหตุ |
 |---|---|---|
-| **Node.js >= 22 LTS** | รัน server, build TypeScript, เทสต์ | `package.json` บังคับ `>=22`; Tauri ตรวจ `node --version` จาก PATH |
+| **Node.js >= 22 LTS** | รัน server, build TypeScript, เทสต์ | `package.json` บังคับ `>=22`; รุ่น Windows ต้องติดตั้งด้วยตำแหน่งเริ่มต้น Program Files |
 | npm | ติดตั้ง dependency และรัน script | มากับ Node |
 | **Rust stable** | build Tauri | `src-tauri/Cargo.toml` ระบุ `rust-version = "1.77"`; ใช้รุ่นใหม่กว่าได้ |
 | **Visual Studio 2022 Build Tools** | MSVC + Windows SDK สำหรับ Rust | เลือก workload “Desktop development with C++” |
 | **WebView2 Runtime** | หน้าต่างโปรแกรม Windows | Windows 11 มีมาให้; Windows 10 ใช้ Evergreen Runtime |
 | **Tauri CLI v2** | `cargo tauri ...` | `cargo install tauri-cli --version "^2"` |
 | Tailscale (ไม่บังคับ) | โหมด `tailscale-funnel` / `tailscale-serve` | ต้องล็อกอิน + เปิด MagicDNS/HTTPS + Funnel ACL |
-| cloudflared (ไม่บังคับ) | โหมด `cloudflare-tunnel` | ต้องมีโดเมนส่วนตัว + Named Tunnel + Cloudflare Access; ห้ามใช้ Quick Tunnel |
+| cloudflared (ไม่บังคับ) | โหมด `cloudflare-tunnel` | ต้องมีโดเมนส่วนตัว, Named Tunnel, Protect with Access สำหรับ audience ของแอป และ HTTPS ที่ edge |
 
 ติดตั้ง dependency ของ repo ด้วย `npm install` (ไม่มี dependency runtime นอกจาก Node stdlib;
 `devDependencies` มี TypeScript กับ `@types/node`)
@@ -61,7 +61,8 @@ npm run tauri:dev
 - `tauri:dev` เรียก `cargo tauri dev`; ครั้งแรกหรือหลังแก้ `src/` ให้รัน `npm run build` ก่อน
   เพื่อให้มี `dist/server.js` จริง (โหมด dev ไม่ได้รัน `beforeBuildCommand`)
 - data dir เริ่มต้น: `%USERPROFILE%\.orca\console-data`
-- ถ้าไม่พบ Node หรือเวอร์ชัน < 22 จะขึ้น Dialog ภาษาไทยพร้อมลิงก์ nodejs.org แล้วปิดโปรแกรม
+- ถ้าไม่พบ Node 22+ ในตำแหน่งมาตรฐาน Windows หรือไฟล์ backend ไม่ครบ จะมี Dialog ภาษาไทย
+  แจ้งวิธีแก้แล้วปิดโปรแกรม. รุ่นติดตั้งหา backend ใน bundle ส่วน dev ใช้ checkout ตอน compile.
 - ถ้าพอร์ตไม่ว่าง จะขึ้น Dialog “เริ่มเซิร์ฟเวอร์ไม่สำเร็จ” (ไม่ไปเกาะเซิร์ฟเวอร์ของโปรเซสอื่น)
 
 ## 4. ทดสอบ
@@ -72,15 +73,15 @@ npm test
 
 เทสต์นี้จะ build ก่อน แล้วรัน `node --test` กับ 4 ไฟล์:
 `dist/app.test.js`, `dist/store.test.js`, `dist/adapters/adapters.test.js`, `dist/server-v2.test.js`
-(ณ เวอร์ชัน 2.0.0 มี 170 เทสต์)
+(ณ เวอร์ชัน 2.0.0 มี 180 เทสต์)
 
 ```sh
 cd src-tauri
 cargo test
 ```
 
-เทสต์ Rust อยู่ใน `server_manager.rs` และ `tray.rs` (ณ เวอร์ชัน 2.0.0 มี 23 เทสต์)
-บางเทสต์จะ skip ถ้าเครื่องไม่มี `node` ใน PATH
+เทสต์ Rust อยู่ใน `lib.rs`, `server_manager.rs` และ `tray.rs` (ณ เวอร์ชัน 2.0.0 มี 26 เทสต์).
+เทสต์ที่ spawn Node จะข้ามถ้าเครื่องไม่มี Node ที่ตำแหน่งที่เทสต์ตรวจ.
 
 คำสั่งเสริม:
 
@@ -104,6 +105,7 @@ npm run tauri:build            # release build เปิด updater artifacts (�
 - `tauri:build` จะหยุดทันทีถ้าไม่ได้ตั้ง `TAURI_SIGNING_PRIVATE_KEY`
 - `beforeBuildCommand` ลบ `*.test.js` ออกจาก `dist/` และล้าง staging เก่า
 - ไฟล์ที่ bundle: `../dist/` → `server/dist/`, `../public/` → `server/public/`, `../package.json` → `server/package.json`
+  และ `../THIRD_PARTY_NOTICES.txt` → `THIRD_PARTY_NOTICES.txt`
 - ผลลัพธ์ (unsigned หรือ signed): `src-tauri/target/release/bundle/nsis/`
   (ตัวติดตั้ง `.exe`; signed build มี `.nsis.zip` และ `.nsis.zip.sig` เพิ่ม)
 
@@ -115,8 +117,9 @@ npm run tauri:build            # release build เปิด updater artifacts (�
 | มือถือกดสร้างรหัสจับคู่/สลับโหมดไม่ได้ | เป็น PC-only ตามดีไซน์; ต้องทำบนคอมหลัก |
 | `429` | ติด rate limit/lockout; รอตาม `Retry-After` (สูงสุด 15 นาที หรือ bucket รวม 10 นาที) |
 | เดสก์ท็อปขึ้น “เริ่มเซิร์ฟเวอร์ไม่สำเร็จ” | พอร์ตถูกใช้อยู่ (เช่น `npm start` ค้าง/`node.exe` เก่า) หรือ health ของโปรเซสอื่น; ปิดโปรเซสที่ยึดพอร์ต |
-| ขึ้น Dialog “ต้องติดตั้ง Node.js 22” | `node` ไม่อยู่ใน PATH หรือเวอร์ชัน < 22 |
-| Cloudflare เปิดไม่ได้ | ต้องมี Named Tunnel + โดเมน + Access; ระบบปฏิเสธ `trycloudflare.com` |
+| ขึ้น Dialog “ต้องติดตั้ง Node.js 22” | ติดตั้ง Node.js 22 ขึ้นไปด้วยตำแหน่งเริ่มต้นของตัวติดตั้ง Windows |
+| ขึ้น Dialog “ไม่พบไฟล์เซิร์ฟเวอร์” | รุ่นติดตั้งให้ติดตั้งใหม่จาก GitHub Releases ส่วน dev ให้รัน `npm run build` |
+| Cloudflare เปิดไม่ได้ | ตรวจ Named Tunnel, Host ของโดเมน, Protect with Access ใน connector และ HTTPS ที่ edge |
 | Tailscale เปิดไม่ได้ | ยังไม่ล็อกอิน/ไม่เปิด MagicDNS/HTTPS/Funnel ACL; ดู `setupSteps` ในสถานะ |
 | อัปเดตไม่ทำงาน | ตรวจ `latest.json`, signature, URL และ public key id ใน `tauri.conf.json` |
 | ข้อมูลไม่อยู่ที่ที่คิด | ตรวจ `DATA_DIR`/`ORCA_CONSOLE_DATA_DIR` และโหมด (web ใช้ `./data`, desktop ใช้ `%USERPROFILE%\.orca\console-data`) |

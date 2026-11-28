@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// ข้อความ Dialog ภาษาไทยมาตรฐานเมื่อไม่พบ Node.js หรือเวอร์ชันต่ำกว่า 22 LTS
-pub const NODE_MISSING_MESSAGE: &str = "ไม่พบ Node.js หรือเวอร์ชันต่ำกว่าที่กำหนด (ต้องใช้ Node.js 22 LTS ขึ้นไป) กรุณาติดตั้งจาก https://nodejs.org/ แล้วเปิดโปรแกรมใหม่อีกครั้ง";
+pub const NODE_MISSING_MESSAGE: &str = "ไม่พบ Node.js 22 LTS ขึ้นไปในโฟลเดอร์ติดตั้งมาตรฐาน กรุณาใช้ตัวติดตั้งจาก https://nodejs.org/ เลือกตำแหน่งเริ่มต้น แล้วเปิดโปรแกรมใหม่อีกครั้ง";
 
 /// ข้อความ Dialog ภาษาไทยเมื่อ Backend ไม่ตอบสนองหลังรอ Healthcheck ครบ 10 วินาที
 pub const SERVER_START_FAILED_MESSAGE: &str = "ไม่สามารถเริ่มเซิร์ฟเวอร์ภายในของ Orca Console ได้ กรุณาปิดโปรแกรมแล้วเปิดใหม่อีกครั้ง หากยังไม่หายให้ตรวจสอบว่ามีโปรแกรมอื่นใช้พอร์ตนี้อยู่";
@@ -44,23 +44,66 @@ pub fn parse_node_major(version: &str) -> Option<u32> {
     major.parse::<u32>().ok()
 }
 
+#[cfg(windows)]
 fn candidate_node_paths() -> Vec<PathBuf> {
-    // ตรวจจาก PATH เท่านั้น เพื่อให้พฤติกรรมตรงตามเกณฑ์ตรวจรับ H5-2
-    // (เครื่องที่ไม่มี Node.js หรือถอด Node ออกจาก PATH ต้องเห็น Dialog ภาษาไทยเสมอ)
-    vec![PathBuf::from("node")]
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_PROGRAM_FILES};
+
+    let mut buffer = [0u16; 260];
+    // Ask Windows for its standard Program Files directory, independent of
+    // PATH, the working directory and caller-supplied environment variables.
+    let result = unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_PROGRAM_FILES as i32,
+            null_mut(),
+            0,
+            buffer.as_mut_ptr(),
+        )
+    };
+    if result < 0 {
+        return Vec::new();
+    }
+    let end = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    let program_files = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
+    vec![program_files.join("nodejs").join("node.exe")]
 }
 
-fn query_node_version(program: &Path) -> Option<String> {
+#[cfg(not(windows))]
+fn candidate_node_paths() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/bin/node"),
+        PathBuf::from("/usr/local/bin/node"),
+    ]
+}
+
+fn node_command(program: &Path) -> Command {
     let mut command = Command::new(program);
-    command
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+    // Inherited Node/OpenSSL options can load code before the bundled entry.
+    for (name, _) in env::vars_os() {
+        let normalized = name.to_string_lossy().to_ascii_uppercase();
+        if normalized.starts_with("NODE_") || normalized.starts_with("OPENSSL_") {
+            command.env_remove(name);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    command
+}
+
+fn query_node_version(program: &Path) -> Option<String> {
+    let mut command = node_command(program);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
     let output = command.output().ok()?;
     if !output.status.success() {
         return None;
@@ -76,6 +119,9 @@ fn query_node_version(program: &Path) -> Option<String> {
 /// ค้นหา Node.js ที่มีเวอร์ชัน >= 22
 pub fn find_node() -> Result<NodeInfo, String> {
     for candidate in candidate_node_paths() {
+        if !candidate.is_absolute() || !candidate.is_file() {
+            continue;
+        }
         let Some(version) = query_node_version(&candidate) else {
             continue;
         };
@@ -199,46 +245,30 @@ pub fn read_remote_access_snapshot(data_dir: &Path) -> RemoteAccessSnapshot {
     }
 }
 
-/// หาไฟล์ `dist/server.js` ของ Backend:
-/// 1) resource ที่ bundle ไปกับตัวติดตั้ง (`server/dist/server.js`)
-/// 2) โหมดพัฒนา (รันจาก repo: `../dist/server.js` เทียบกับตัว exe หรือ current dir)
-pub fn resolve_server_entry(resource_dir: Option<&Path>) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+fn backend_entry(root: &Path) -> Option<PathBuf> {
+    let entry = root.join("dist").join("server.js");
+    (root.is_absolute()
+        && entry.is_file()
+        && root.join("public").join("index.html").is_file()
+        && root.join("package.json").is_file())
+    .then(|| simplify_path(&entry))
+}
 
-    if let Some(resource_dir) = resource_dir {
-        candidates.push(resource_dir.join("server").join("dist").join("server.js"));
-        candidates.push(resource_dir.join("dist").join("server.js"));
+#[cfg(any(not(dev), test))]
+fn bundled_server_entry(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    backend_entry(&resource_dir?.join("server"))
+}
+
+/// A packaged build contains only the resource lookup. Dev uses its compiled-in checkout.
+pub fn resolve_server_entry(_resource_dir: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(dev)]
+    {
+        backend_entry(Path::new(env!("CARGO_MANIFEST_DIR")).parent()?)
     }
-
-    if let Ok(current_dir) = env::current_dir() {
-        candidates.push(current_dir.join("dist").join("server.js"));
-        candidates.push(current_dir.join("..").join("dist").join("server.js"));
-        candidates.push(
-            current_dir
-                .join("..")
-                .join("..")
-                .join("dist")
-                .join("server.js"),
-        );
+    #[cfg(not(dev))]
+    {
+        bundled_server_entry(_resource_dir)
     }
-
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("dist").join("server.js"));
-            candidates.push(
-                exe_dir
-                    .join("resources")
-                    .join("server")
-                    .join("dist")
-                    .join("server.js"),
-            );
-        }
-    }
-
-    candidates
-        .into_iter()
-        .map(|path| simplify_path(&path))
-        .find(|path| path.is_file())
 }
 
 /// Tauri's `resource_dir()` คืน path แบบ verbatim (`\\?\C:\...`) ซึ่ง Node.js เปิดไฟล์ไม่ได้
@@ -272,17 +302,21 @@ pub fn spawn_server(
     ensure_port_available(port)?;
 
     let entry = simplify_path(entry);
+    if !node.program.is_absolute() || !entry.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Node and backend paths must be absolute",
+        ));
+    }
     let data_dir = simplify_path(data_dir);
-    let work_dir = simplify_path(
-        &entry
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .or_else(|| entry.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from(".")),
-    );
+    let work_dir = entry.parent().and_then(Path::parent).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Backend has no resource directory",
+        )
+    })?;
 
-    let mut command = Command::new(&node.program);
+    let mut command = node_command(&node.program);
     command
         .arg(&entry)
         .current_dir(work_dir)
@@ -293,12 +327,6 @@ pub fn spawn_server(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
 
     command.spawn()
 }
@@ -617,6 +645,45 @@ mod tests {
     fn rejects_old_node_versions() {
         assert!(parse_node_major("v21.9.0").unwrap() < MIN_NODE_MAJOR);
         assert!(parse_node_major("v22.0.0").unwrap() >= MIN_NODE_MAJOR);
+    }
+
+    #[test]
+    fn packaged_backend_requires_complete_resources_in_the_bundle() {
+        let dir = temp_dir("packaged-backend");
+        let legacy = dir.join("dist");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("server.js"), "// unbundled").unwrap();
+        assert!(bundled_server_entry(Some(&dir)).is_none());
+        assert!(bundled_server_entry(None).is_none());
+
+        let bundle = dir.join("server");
+        fs::create_dir_all(bundle.join("dist")).unwrap();
+        let entry = bundle.join("dist").join("server.js");
+        fs::write(&entry, "// bundled").unwrap();
+        assert!(bundled_server_entry(Some(&dir)).is_none());
+        fs::create_dir_all(bundle.join("public")).unwrap();
+        fs::write(bundle.join("public").join("index.html"), "").unwrap();
+        fs::write(bundle.join("package.json"), "{}").unwrap();
+        assert_eq!(bundled_server_entry(Some(&dir)), Some(entry));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn node_runtime_does_not_spawn_with_relative_executable_paths() {
+        assert!(candidate_node_paths()
+            .iter()
+            .all(|candidate| candidate.is_absolute()));
+        let node = NodeInfo {
+            program: PathBuf::from("node"),
+            version: "v22.0.0".into(),
+            major: 22,
+        };
+        let dir = temp_dir("relative-node-path");
+        let entry = dir.join("server.js");
+        fs::write(&entry, "").unwrap();
+        let error = spawn_server(&node, &entry, 0, &dir).expect_err("relative node path");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1001,7 +1068,7 @@ mod tests {
     #[cfg(windows)]
     fn spawns_node_with_verbatim_script_path() {
         let Ok(node) = find_node() else {
-            eprintln!("skip: node not available on PATH");
+            eprintln!("skip: Node 22+ not available in the standard installation directory");
             return;
         };
         let dir = temp_dir("verbatim");

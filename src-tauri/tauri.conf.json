@@ -27,6 +27,7 @@
     "resources": {
       "../dist/": "server/dist/",
       "../public/": "server/public/",
+      "../THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
       "../package.json": "server/package.json"
     },
     "windows": {

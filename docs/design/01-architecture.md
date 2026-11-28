@@ -65,8 +65,12 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 2. **ฟังเฉพาะ `127.0.0.1` ทุกโหมด:** ไม่ว่าผู้ใช้เลือก `Tailscale Funnel`, `Tailscale Serve`, `Cloudflare Tunnel`, หรือ `Off` ตัวเซิร์ฟเวอร์ Node ยังคงฟังเฉพาะ `127.0.0.1:<port>` เสมอ ไม่มี HTTP เปล่าออกวง LAN และไม่ต้องเปิด Windows Firewall พอร์ต 3000
 3. **รันเบื้องหลัง (Background & Tray):** เมื่อกดปุ่มกากบาท (`X`) ปิดหน้าต่าง โปรแกรมจะ **ซ่อนหน้าต่างลง System Tray** เพื่อให้ Backend ยังทำงานต่อสำหรับมือถือและบอท จะปิดโปรแกรมจริงเมื่อเลือก **"ออกจากโปรแกรม"** จากเมนู Tray เท่านั้น
 4. **เปิดเองตอนเปิดเครื่อง (Autostart):** ใช้ `tauri-plugin-autostart` (`HKCU\...\Run`) พร้อม argument `--minimized` เพื่อเปิดทำงานเงียบๆ ที่ System Tray
-5. **ใช้ Node.js บนเครื่องพร้อมแจ้งเตือนชัดเจน:** Tauri เรียก `node.exe` ที่ติดตั้งบนเครื่อง (ขั้นต่ำ **Node.js 22 LTS** ขึ้นไป) หากไม่พบหรือเวอร์ชันต่ำกว่าเกณฑ์ ต้องแสดง **หน้าต่างแจ้งเตือนภาษาไทยพร้อมลิงก์ `https://nodejs.org/`** และ **ห้ามปิดเงียบ**
+5. **ใช้ Node.js บนเครื่องพร้อมแจ้งเตือน:** Tauri ตรวจและเรียก `node.exe` 22+ ตัวเดียวกันจาก Program Files ที่ Windows ระบุ.
+   รุ่นติดตั้งโหลด backend จาก `server/` ใน resource bundle. Dev โหลดจาก checkout ตอน compile.
+   ถ้าขาด Node หรือไฟล์ bundle ให้แจ้งวิธีแก้ด้วย Dialog ภาษาไทยแล้วปิดโปรแกรม.
 6. **รุ่นหน้าเว็บเดิมยังใช้ได้:** รัน `npm start` (`node dist/server.js`) ได้ตามปกติโดยไม่ต้องเปิด Tauri (ค่าเริ่มต้นฟัง `127.0.0.1:3000` เช่นเดียวกัน)
+7. **Desktop IPC:** ให้เฉพาะ WebView `main` บน HTTP loopback origin ที่พอร์ต backend จริง.
+   UI ขออ่าน/ตั้ง autostart, เปิดโฟลเดอร์ข้อมูล และขอให้ Rust ตรวจอัปเดตและแสดง Dialog ยืนยันก่อนติดตั้งได้.
 
 ---
 
@@ -97,10 +101,12 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
   - `POST /api/pairing/create` & `DELETE /api/pairing/pending` — สร้าง/ยกเลิก QR และรหัสจับคู่มือถือได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
   - `POST /api/remote-access/mode` — เปิด/ปิด/สลับ Funnel, Serve, Cloudflare Tunnel, Off ได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy)
   - `POST /api/devices/revoke-all` — เพิกถอนทุกอุปกรณ์พร้อมกันได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
+  - `DELETE /api/devices/:id` — คอมหลักเพิกถอนได้ทุกเครื่อง. ผู้เรียกระยะไกลต้องใช้ pass ของเครื่องที่กำลังเพิกถอน.
   - `POST /api/change-password` **เฉพาะเมื่อส่งตัวเลือก `signOutAllDevices: true`** (รวม alias `revokePairedDevices` / `allDevices`) — เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมดพร้อมเปลี่ยนรหัสทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าเรียกจากมือถือหรือผ่าน proxy; การเปลี่ยนรหัสผ่านโดยไม่ติ๊กตัวเลือกนี้ยังทำได้จากมือถือ)
   - `POST /api/settings` **เฉพาะฟิลด์ที่คุมประตูเครือข่าย โปรแกรมเดสก์ท็อป และเส้นทางไฟล์ซันเดย์:**
     - ห้ามส่ง/แก้ไข `remoteAccess`, **`server`** (รวม `server.port`, `server.bindHost`), หรือ **`desktop`** (รวม `desktop.autoStart`, `desktop.minimizeToTray`, `desktop.autoCheckUpdates`) จากมือถือหรือผ่าน proxy → ตอบ **`403 Forbidden`** ทันที (นอกจากนี้คำสั่งเปิดประตู Funnel/Serve ต้องใช้ **พอร์ตที่เซิร์ฟเวอร์ฟังอยู่จริง `listenPort`** เสมอ ไม่ดึง `settings.server.port` ไปชี้บริการอื่นบนเครื่อง)
-    - **เส้นทางไฟล์แหล่งข้อมูลซันเดย์ (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`)** แก้ไขได้ **เฉพาะเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น** — หากคำขอจากมือถือหรือผ่าน proxy พยายามเปลี่ยนค่าฟิลด์ใดในสามตัวนี้ให้ตอบ **`403 Forbidden`** โดยไม่แก้ `settings.json` (แต่หากส่งค่าเดิมเท่าเดิมกลับมา เช่น ตอนฟอร์มมือถือบันทึกฟิลด์อื่นอย่าง `coordinatorProvider` ยังยอมรับและตอบ `200` ได้ตามปกติ)
+    - เส้นทางซันเดย์ทั้งสาม (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) แก้ได้เฉพาะคอมหลัก.
+      ตัดออกจาก patch ระยะไกลก่อนเขียน และตัดออกจาก state, ผลบันทึก settings และ export ระยะไกล รวมถึง `sources` ใน active-profile.
   - `POST /api/backup/import` **เมื่อไฟล์สำรองมีส่วน `settings`** — ทำได้เฉพาะเครื่องคอมหลัก (`403` ถ้าผ่าน proxy)
 - **ทุก `/api/*` อื่นทั้งหมด** (`/api/state`, `/api/profiles*`, `/api/active`, `/api/warnings`, `/api/settings` เฉพาะฟิลด์ที่ไม่ใช่ PC-only, `/api/departments*`, `/api/quota`, `/api/autopick/preview`, `/api/devices`, `/api/remote-access`, `/api/backup/*`, `/api/change-password`, `/api/logout`) ต้องยืนยันตัวตนด้วย Cookie `orca_session` หรือ `Authorization: Bearer <token>` ที่ตรงกับ `sessions.json` หรือ `devices.json` มิฉะนั้นตอบ **`401 Unauthorized`** ทันที
 
@@ -110,6 +116,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    - สร้างรหัสสุ่มความเอนโทรปีสูง: `crypto.randomBytes(15)` (120-bit) เข้ารหัสเป็น **Crockford Base32 24 ตัวอักษร** จัดกลุ่ม `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (ตัดตัวอักษรสับสน `I, L, O, U` ออก, ตอนกรอกไม่สนตัวพิมพ์เล็ก/ใหญ่หรือขีด `-`)
    - เก็บในหน่วยความจำเฉพาะ **`SHA-256(normalizedCode)`** + `expiresAt = now + 10 นาที (600,000 ms)` (สร้างใหม่จะยกเลิกรหัสค้างเก่าทันที ไม่เขียนรหัสจับคู่ลงดิสก์)
    - UI บนคอมสร้าง **SVG QR Code ในเครื่อง** (`public/components/qr-svg.js` — **ไม่ส่งข้อมูลออก, ไม่ใช้ CDN**) เข้ารหัสเป็น `https://<active-remote-url>/#pair=<code>` และแสดง **รหัสคัดลอกได้** + ตัวนับถอยหลัง 10 นาที
+   - คงประกาศ MIT ของ Project Nayuki ไว้ในซอร์สและ `THIRD_PARTY_NOTICES.txt` ในชุดติดตั้ง.
    - *เหตุผลที่ใช้ URL Fragment (`#pair=...`):* ส่วนหลัง `#` ไม่ถูกส่งไปยัง proxy logs หรือ `Referer` header และเบราว์เซอร์ลบ fragment ออกจากแถบ URL ทันทีด้วย `history.replaceState` หลังอ่านค่า
 2. **แลกรหัสจับคู่บนมือถือ (`POST /api/pairing/redeem` — ไม่ใช้ GET เพื่อกัน link preview bot):**
    - มือถือสแกน QR (หน้าเว็บอ่าน `#pair=<code>` ขึ้นมาเติมให้พร้อมชื่อเครื่องเริ่มต้นที่แก้ได้) หรือวางรหัสเอง แล้วกดปุ่ม **"ยืนยันจับคู่อุปกรณ์นี้"** → ส่ง `POST /api/pairing/redeem { code, deviceName }`
@@ -121,7 +128,9 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 3. **การจัดการและการเพิกถอนสิทธิ์ (Device Management & Revocation):**
    - ทุกครั้งที่มือถือใช้ per-device pass ระบบอัปเดต `lastUsedAt` (throttle ไม่เกิน 1 ครั้งต่อ 5 นาที เพื่อลดการเขียนดิสก์)
    - หน้าตั้งค่าแสดงรายการอุปกรณ์ที่จับคู่ (ชื่อ, เวลาใช้งานล่าสุด) พร้อมปุ่ม **"เพิกถอนสิทธิ์"** ทีละเครื่อง (`DELETE /api/devices/:id`) ซึ่งลบ hash ออกจาก `devices.json` แบบ atomic ทันที → คำขอถัดไปจากอุปกรณ์นั้นได้ **`401 Unauthorized`** ทันที
-   - ระบบรหัสผ่านเดิม (คำตัดสินข้อ 8, อายุ 7 วัน / จำ 30 วันใน `sessions.json`) คงอยู่ครบถ้วนเป็นทางสำรอง
+   - `POST /api/logout` ปกติเพิกถอน pass บน server และล้าง cookie. อายุ pass ฝั่ง server เป็นงานหลัง 2.0.0.
+   - Session รหัสผ่านอายุ 7 วัน / จำ 30 วัน. การออก session ตรวจ hash/salt ที่ผู้เรียกเพิ่งยืนยันในคิว settings
+     เดียวกับการเปลี่ยนรหัสผ่านและการเพิกถอน session. ผลยืนยันรหัสเดิมที่มาถึงหลังเปลี่ยนรหัสออก session ไม่ได้.
 
 ### 4. การตัดสินว่าคำขอมาจากเครื่องคอมหลักจริง (`isLoopbackDirect`), กฎ Host/Origin/Content-Type (กัน Cross-Origin & DNS Rebinding) และ Cookie Policy
 
@@ -129,7 +138,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 1. **นิยามพื้นฐาน:**
    - `isLoopbackAddress(addr)` = `addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'`
-   - `PROXY_HEADERS` = `['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'forwarded', 'tailscale-user-login', 'cf-connecting-ip', 'cf-ray', 'cf-access-jwt-assertion']`
+   - `PROXY_HEADERS` = `['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'forwarded', 'tailscale-user-login', 'tailscale-funnel-request', 'cf-connecting-ip', 'cf-ray', 'cf-access-jwt-assertion']`
    - `hasProxyHeaders(req)` = ตรวจพบ header ใดๆ ใน `PROXY_HEADERS` (`req.headers[name] !== undefined`)
    - **รายการ `Host` ที่อนุญาตสำหรับเครื่องคอมหลัก (`allowedLoopbackHosts(listenPort)`):** โดย `listenPort` คือพอร์ต TCP จริงที่เซิร์ฟเวอร์ bind อยู่ (`server.address().port` ไม่ hardcode `3000`):
      - กรณี `listenPort !== 80` (กรณีปกติ เช่น `3000` หรือพอร์ตทดสอบ): **อนุญาตเฉพาะ 3 ค่านี้เท่านั้น** (เทียบแบบ lowercase หลัง trim):
@@ -140,7 +149,12 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
      - **ปฏิเสธทุกค่าอื่นทั้งหมด** (เช่น `attacker.example:3000`, `127.0.0.1.nip.io:3000`, `sub.localhost:3000`, พอร์ตไม่ตรง, หรือไม่มี `:3000` เมื่อฟังที่พอร์ต `3000`)
    - **`expectedRequestOrigin(req, listenPort)`:**
      - คำขอตรง (ไม่มี proxy header): `new URL('http://' + normalizedHost).origin` (เมื่อ `normalizedHost` อยู่ใน `allowedLoopbackHosts(listenPort)`)
-     - คำขอผ่าน trusted loopback proxy (`isLoopbackAddress && hasProxyHeaders`): `scheme = isRequestHttps(req) ? 'https' : 'http'`, `externalHost = firstHeaderValue(req.headers['x-forwarded-host']) || normalizedHost` → `new URL(scheme + '://' + externalHost).origin`
+     - คำขอผ่าน loopback proxy ที่ผ่าน Gate 0 ใช้ HTTPS origin ของ hostname ที่ตั้งค่าไว้.
+       Gate 0 ตรวจ `X-Forwarded-Proto: https` ค่าเดียวและ host ตามชนิด proxy. Tailscale ใช้ `X-Forwarded-Host`
+       ของชื่อ `.ts.net` ที่กำหนดและ `Host` เดียวกันหรือ host loopback ที่พอร์ตจริง. Serve ปฏิเสธ Funnel marker.
+       Cloudflare ต้องส่ง `Host` ของโดเมนที่กำหนด, `Cf-Access-Jwt-Assertion` และ `X-Forwarded-Host` ที่ตรงกันหากมี.
+       ผู้ดูแลต้องเปิด Protect with Access ใน `cloudflared` เพื่อยืนยัน JWT ของ audience และ issuer ที่กำหนด และบังคับ HTTPS ที่ edge.
+       [Cloudflare origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)
    - **เงื่อนไขครบ 5 ข้อของ `isLoopbackDirect(req, listenPort) === true` (ต้องผ่านครบทุกข้อ):**
      1. `isLoopbackAddress(req.socket.remoteAddress) === true`
      2. `hasProxyHeaders(req) === false`
@@ -157,6 +171,8 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    1. **Gate 0 — Host & Anti-DNS-Rebinding (ทุกคำขอ ทั้ง static `/` และ `/api/*`):**
       - `Host` หาย / ว่าง / รูปแบบผิด (มีช่องว่าง, `@`, `/`, `\`, `?`, `#`, control char หรือหลายค่าไม่ตรงกัน) → **`400 Bad Request`**
       - `isLoopbackAddress(remoteAddress) && !hasProxyHeaders(req) && !isAllowedLoopbackHost(req.headers.host, listenPort)` → **`403 Forbidden`** ทันที (**หยุดทั้ง static และทุก `/api/*` รวมถึง `/api/auth-state`, `/api/health`, `/api/setup`, `/api/login`, `/api/pairing/create`**)
+      - Loopback ที่มี proxy header และยังยืนยัน proxy ไม่ได้ หรือ mode เป็น `off` → `403` สำหรับ static และ API.
+        การสลับเป็น Off ยังต้องปิด ingress ใน adapter.
    2. **Static Shell (`!pathname.startsWith('/api/')`):** เฉพาะ `GET`/`HEAD` (อื่น `404`) — ไม่บังคับ `Sec-Fetch-Site` กับการเปิดหน้าแรก `GET /` เพื่อให้มือถือเปิดลิงก์ QR จากกล้อง/แอปภายนอกได้
    3. **Gate 1 — Cross-Origin / CSRF Gate (ทุก `/api/*` ทั้ง `GET` และ mutating):**
       - ถ้ามี `Origin` และไม่ตรง `expectedRequestOrigin(req, listenPort)` (รวม `Origin: null`) → **`403 Forbidden`** ทันที
@@ -187,7 +203,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 | แอป Android native ผ่าน Funnel/Serve/Cloudflare (`Bearer`) | Loopback (proxy) | มี | `pc-home.tailnet.ts.net` | *(ไม่มี)* | *(ไม่มี)* | `application/json` | **`false`** | **ผ่าน Gate 0–3** → ปฏิเสธ PC-only routes ด้วย **`403`**, route ปกติผ่านด้วย Bearer token |
 
 5. **HTTPS Detection & Cookie Policy:**
-   - `isRequestHttps(req)` = `Boolean(req.socket.encrypted) || (isLoopbackAddress(req.socket.remoteAddress) && firstProto(req.headers['x-forwarded-proto']) === 'https')` — **ห้ามเชื่อ `X-Forwarded-Proto` หาก TCP socket ไม่ใช่ loopback**
+   - `isRequestHttps(req)` ใช้ TLS ของ socket หรือผลตรวจ trusted HTTPS proxy จาก Gate 0.
    - Cookie `orca_session` ตั้ง **`HttpOnly; SameSite=Strict; Path=/`** เสมอ และเพิ่ม **`Secure`** ทุกครั้งที่ `isRequestHttps(req) === true`
 
 ### 5. Rate Limiting, Progressive Delay, Temporary Lockout & Anti-DoS (สำหรับ Public Funnel)
@@ -195,7 +211,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 1. **การเชื่อ Header ที่อยู่ต้นทางตามโหมดการเข้าถึง (Trusted Client-Address Headers Per Access Mode — กันปลอม Header หลบ Lockout):**
    ห้ามเชื่อ `CF-Connecting-IP` นอกโหมด `cloudflare-tunnel` และห้ามใช้ค่า **ตัวแรก** ของ `X-Forwarded-For` เพราะ Tailscale ส่งต่อ header จากไคลเอนต์ตรงๆ ทำให้ผู้โจมตีปลอม `CF-Connecting-IP` หรือเติมค่าต้นทางใน `X-Forwarded-For` เพื่อเปลี่ยนคีย์ทุกครั้งได้
-   - **การอ่านโหมดปัจจุบัน (`activeMode`):** อ่าน `settings.remoteAccess.mode` แบบ **fail-closed** (หาก `settings.json` อ่านไม่ได้หรือเสียหายให้ถือเป็น `'off'`)
+   - **การเลือกแหล่ง IP:** ใช้โหมดที่ผ่านการตรวจ proxy ใน Gate 0. Settings ที่อ่านไม่ได้ทำให้ Gate 0 ปฏิเสธ proxy.
    - **การตรวจและจัดรูปแบบ IP (`normalizeClientIp(raw)`):** trim + lowercase → ถ้าขึ้นต้น `::ffff:` ตัด prefix ให้เหลือ IPv4 มาตรฐาน → ตรวจด้วย `net.isIP(candidate) !== 0` (หากไม่ผ่านคืน `null`)
    - **กฎอ่าน `X-Forwarded-For` (`rightmostXffIp`):** รวมค่า header `x-forwarded-for` (กรณีมีหลายบรรทัด Node รวมด้วย `,`) → แยกด้วย `,` แล้วตรวจ **เฉพาะ token สุดท้าย (ขวาสุด) ตัวเดียวเท่านั้น** ซึ่งเป็น hop ที่ local proxy (`tailscaled` / `cloudflared`) ต่อท้ายให้ — **ห้ามใช้ token แรก และห้ามไล่ย้อนไปทางซ้ายหาก token ขวาสุดไม่ใช่ IP ที่ถูกต้อง** (ถ้าขวาสุดว่างหรือผิดรูปแบบให้คืน `null` → ตกลงคีย์สำรอง `"proxy-unknown"` เพื่อไม่ให้ผู้โจมตีเลือกคีย์เองได้)
 
@@ -207,7 +223,7 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
    | `tailscale-funnel` | Loopback (`tailscaled`) | `true` | **ไม่เชื่อ / เมินเฉย** *(ผู้โจมตีปลอมผ่าน Funnel ได้)* | **เชื่อเฉพาะค่าขวาสุด (Last Entry)** *(ห้ามใช้ค่าแรก, ห้ามไล่ซ้าย)* | `"ip:" + lastXffIp` (ถ้าไม่มี/ผิดรูป → `"proxy-unknown"`) | `true` |
    | `tailscale-serve` | Loopback (`tailscaled`) | `true` | **ไม่เชื่อ / เมินเฉย** | **เชื่อเฉพาะค่าขวาสุด (Last Entry)** | `"ip:" + lastXffIp` (ถ้าไม่มี/ผิดรูป → `"proxy-unknown"`) | `true` |
    | `cloudflare-tunnel` | Loopback (`cloudflared`) | `true` | **เชื่อถือ** *(Cloudflare Edge เขียนทับให้; ต้องเป็น single IP ที่ผ่าน `net.isIP`)* | **สำรองเฉพาะค่าขวาสุดเมื่อไม่มี/ผิดรูปใน `CF-Connecting-IP`** *(เมินเฉยทันทีเมื่อ `CF-Connecting-IP` ถูกต้อง)* | `"ip:" + cfIp` → มิฉะนั้น `"ip:" + lastXffIp` → มิฉะนั้น `"proxy-unknown"` | `true` |
-   | `off` *(ปิดประตู / เฉพาะ PC)* | Loopback | `true` *(proxy header แปลกปลอมขณะปิดประตู)* | **ไม่เชื่อ / เมินเฉย** | **ไม่เชื่อ / เมินเฉย** | `"untrusted-proxy:" + normalizedSocketIp` *(คีย์เดียวตายตัว ปลอม header เปลี่ยนคีย์ไม่ได้)* | `true` |
+   | `off` หรือ proxy ที่ยืนยันไม่ได้ | Loopback | `true` | เมินเฉย | เมินเฉย | ปฏิเสธที่ Gate 0 ด้วย `403` | – |
    | ทุกโหมด *(ป้องกันเชิงลึก / LAN)* | Non-loopback | `true` หรือ `false` | **ไม่เชื่อ / เมินเฉย** | **ไม่เชื่อ / เมินเฉย** | `"ip:" + normalizedSocketIp` | `true` |
 
 2. **กฎ Rate Limit + หน่วงเวลา + ล็อกชั่วคราวรายคีย์ (ตรงตามคำตัดสินเจ้าของ 28 พ.ย.):**
@@ -235,7 +251,9 @@ Orca Console รุ่น Windows ใช้สถาปัตยกรรม **D
 
 ### 6. Fail-closed Settings, Path Guard (ห้าม UNC) และ Public Repo Hygiene
 - **Fail-closed:** หากไฟล์ `settings.json` มีอยู่แล้วแต่เปิดอ่านไม่ได้หรือ JSON เสียหาย ห้ามถอยกลับเป็น `needsSetup: true` และห้ามเขียนทับไฟล์เดิม → คืน `settingsError: true` และตอบ **`503`** ที่ `/api/setup`, `/api/login`, `/api/pairing/redeem` พร้อมคำแนะนำกู้คืนจาก `backups/` บนคอมหลัก
-- **Allowed Read Roots (ห้าม UNC / Device Path / Symlink Escape) & PC-Only Path Editing:** ทุก path ไฟล์ JSON ภายนอก (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) ต้องผ่าน `validateAllowedReadPath(p, allowedRoots)` (ปฏิเสธ `\0`, UNC `\\...`/`//...`, device path `\\?\...`/`\\.\...`, ไฟล์ที่ไม่ใช่ `.json`, และตรวจ `fs.realpathSync` ให้อยู่ใน `%USERPROFILE%\.orca\` หรือ `<DATA_DIR>` หรือ `ORCA_CONSOLE_ALLOWED_READ_ROOTS` เท่านั้น) และการเปลี่ยนค่า path ทั้งสามผ่าน `POST /api/settings` ทำได้เฉพาะบนเครื่องคอมหลัก (`isLoopbackDirect === true`, อื่นได้ `403`); static file server ของ `public/` ใช้ `realpathSync` ตรวจขอบเขตเช่นเดียวกัน
+- **Allowed Read Roots และ PC-only paths:** ทุก source path ต้องผ่าน `validateAllowedReadPath` (ปฏิเสธ null byte, UNC,
+  device path, ไฟล์ที่ไม่ใช่ `.json` และ symlink escape จาก allowed roots). คอมหลักเท่านั้นที่เขียน path ผ่าน settings ได้.
+  คำขอระยะไกลตัด path ออกจาก patch เสมอ. Static files ต้องอยู่ใต้ `public/` หลัง `realpathSync`.
 - **Public Repo & Minisign Signing:** มี `LICENSE` (MIT), `.gitignore` กัน `.env`, `.env.*`, `.npmrc`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `keystore.properties`, `data/`, `src-tauri/target/`; เก็บ private signing keys นอก repo ที่ `%USERPROFILE%\.orca\secrets\orca-console\`; ห้ามมี path เครื่องจริง, IP จริง, หรืออีเมลส่วนตัวในโค้ดและเอกสาร
 
 ---

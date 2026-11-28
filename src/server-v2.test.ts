@@ -1,4 +1,5 @@
-import { afterEach, test } from 'node:test';
+import { afterEach, test, type TestContext } from 'node:test';
+import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
@@ -19,10 +20,11 @@ import {
   isRequestHttps,
   normalizeClientIp,
   startServerV2,
+  trustedProxyForRequest,
 } from './server-v2';
 import { InMemoryAuthRateLimiter } from './rate-limit';
 import type { CliRunner } from './adapters/orca-cli';
-import type { Settings } from './types';
+import { SOURCE_PATH_FIELDS, type Settings } from './types';
 
 const PASSWORD = 'correct-horse-battery';
 const dirs: string[] = [];
@@ -31,6 +33,18 @@ const servers: Server[] = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+test('B2 includes the full Nayuki MIT notice in QR source and installer resources', async () => {
+  const notice = (await readFile('THIRD_PARTY_NOTICES.txt', 'utf8')).trim();
+  const mitBody = (await readFile('LICENSE', 'utf8')).split(/\r?\n\r?\n/).slice(2).join('\n\n').trim();
+  assert.match(notice, /Copyright \(c\) Project Nayuki\./);
+  assert.ok(notice.replaceAll('\r\n', '\n').endsWith(mitBody.replaceAll('\r\n', '\n')));
+  const source = await readFile('public/components/qr-svg.js', 'utf8');
+  const header = source.match(/^\/\*\r?\n([\s\S]*?)\r?\n \*\//)?.[1] ?? '';
+  assert.equal(header.split(/\r?\n/).map((line) => line.replace(/^ \* ?/, '')).join('\n'), notice.replaceAll('\r\n', '\n'));
+  const config = JSON.parse(await readFile('src-tauri/tauri.conf.json', 'utf8'));
+  assert.equal(config.bundle.resources['../THIRD_PARTY_NOTICES.txt'], 'THIRD_PARTY_NOTICES.txt');
 });
 
 /**
@@ -93,8 +107,14 @@ async function tempStore(): Promise<Store> {
 
 async function start(
   store: Store,
-  options: { rateLimiter?: InMemoryAuthRateLimiter; now?: () => number; delay?: (ms: number) => Promise<void> } = {},
+  options: {
+    rateLimiter?: InMemoryAuthRateLimiter;
+    now?: () => number;
+    delay?: (ms: number) => Promise<void>;
+    remote?: Settings['remoteAccess']['mode'] | false;
+  } = {},
 ): Promise<string> {
+  if (options.remote !== false) await setRemoteMode(store, options.remote ?? 'tailscale-funnel');
   const server = createServerV2(store, {
     publicDir: path.resolve('public'),
     cliRunner: createFakeRunner(),
@@ -113,7 +133,18 @@ async function start(
 }
 
 const jsonHeaders = { 'content-type': 'application/json' };
-const proxyHeaders = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10' };
+const tailscaleHost = 'test-node.example.ts.net';
+const cloudflareHost = 'console.example.test';
+const proxyHeaders = {
+  'x-forwarded-host': tailscaleHost,
+  'x-forwarded-proto': 'https',
+  'x-forwarded-for': '198.51.100.10',
+};
+const cloudflareHeaders = {
+  host: cloudflareHost,
+  'x-forwarded-proto': 'https',
+  'cf-access-jwt-assertion': 'header.payload.signature',
+};
 
 function post(base: string, route: string, body: unknown, headers: Record<string, string> = {}): Promise<Response> {
   return fetch(`${base}${route}`, {
@@ -169,7 +200,17 @@ async function login(base: string, password: string, headers: Record<string, str
 
 async function setRemoteMode(store: Store, mode: Settings['remoteAccess']['mode']): Promise<void> {
   const settings = await store.getSettings();
-  await store.saveSettings({ remoteAccess: { ...settings.remoteAccess, mode } });
+  await store.saveSettings({
+    remoteAccess: {
+      ...settings.remoteAccess,
+      mode,
+      tailscaleFunnel: { url: `https://${tailscaleHost}` },
+      tailscaleServe: { url: `https://${tailscaleHost}` },
+      cloudflareTunnel: {
+        configured: true, hostname: cloudflareHost, tunnelName: 'console-test', accessConfigured: true,
+      },
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +244,8 @@ test('bind 127.0.0.1, /api/health เปิดเฉพาะ direct loopback �
   assert.equal(healthBody.port, started.port);
   assert.notEqual(healthBody.port, 3000);
 
+  assert.equal((await fetch(`${base}/api/health`, { headers: proxyHeaders })).status, 403);
+  await setRemoteMode(store, 'tailscale-funnel');
   assert.equal((await fetch(`${base}/api/health`, { headers: proxyHeaders })).status, 401);
 
   // Defect 1: a fresh install must not reveal `needsSetup: true` to the public.
@@ -271,7 +314,7 @@ test('ล็อกอินผิด: หน่วง 1s/3s แล้วล็�
   const store = await tempStore();
   const base = await start(store);
   await setupPassword(base);
-  const attacker = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.5' };
+  const attacker = { ...proxyHeaders, 'x-forwarded-for': '203.0.113.5' };
 
   const times: number[] = [];
   for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -299,7 +342,7 @@ test('การแลกรหัสจับคู่ก็ถูกล็อ�
   const base = await start(store);
   await setupPassword(base);
   await setRemoteMode(store, 'tailscale-funnel');
-  const attacker = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.9' };
+  const attacker = { ...proxyHeaders, 'x-forwarded-for': '203.0.113.9' };
   for (let attempt = 1; attempt <= 4; attempt += 1) {
     const response = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, attacker);
     assert.equal(response.status, 401, `redeem attempt ${attempt}`);
@@ -310,7 +353,7 @@ test('การแลกรหัสจับคู่ก็ถูกล็อ�
 
   // A different remote IP is still not blocked by the per-IP lock.
   const other = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, {
-    'x-forwarded-proto': 'https',
+    ...proxyHeaders,
     'x-forwarded-for': '203.0.113.10',
   });
   assert.equal(other.status, 401);
@@ -318,12 +361,12 @@ test('การแลกรหัสจับคู่ก็ถูกล็อ�
   // 15 failures across many remote IPs lock the whole remote side…
   for (let attempt = 0; attempt < 15; attempt += 1) {
     await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, {
-      'x-forwarded-proto': 'https',
+      ...proxyHeaders,
       'x-forwarded-for': `198.51.100.${attempt + 1}`,
     });
   }
   const remoteLogin = await login(base, PASSWORD, {
-    'x-forwarded-proto': 'https',
+    ...proxyHeaders,
     'x-forwarded-for': '198.51.100.200',
   });
   assert.equal(remoteLogin.status, 429);
@@ -350,7 +393,7 @@ test('จับคู่มือถือ E2E: สร้างเฉพาะ l
   assert.match(pairing.pairPath, /^\/#pair=/);
   assert.ok(pairing.pairUrl.endsWith(pairing.pairPath));
 
-  const redeemHeaders = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.30', 'user-agent': 'TestPhone/1.0' };
+  const redeemHeaders = { ...proxyHeaders, 'x-forwarded-for': '203.0.113.30', 'user-agent': 'TestPhone/1.0' };
   const redeemed = await post(base, '/api/pairing/redeem', { code: pairing.code, deviceName: 'มือถือทดสอบ' }, redeemHeaders);
   assert.equal(redeemed.status, 200);
   const setCookie = redeemed.headers.get('set-cookie') || '';
@@ -450,20 +493,20 @@ test('บอดี้เกิน 16 KB ได้ 413, scrypt เกิน 2 ง
   assert.equal(huge.status, 413);
 
   const [a, b, c] = await Promise.all([
-    login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.41', 'x-forwarded-proto': 'https' }),
-    login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.42', 'x-forwarded-proto': 'https' }),
-    login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.43', 'x-forwarded-proto': 'https' }),
+    login(base, PASSWORD, { ...proxyHeaders, 'x-forwarded-for': '203.0.113.41' }),
+    login(base, PASSWORD, { ...proxyHeaders, 'x-forwarded-for': '203.0.113.42' }),
+    login(base, PASSWORD, { ...proxyHeaders, 'x-forwarded-for': '203.0.113.43' }),
   ]);
   const statuses = [a.status, b.status, c.status].sort();
   assert.deepEqual(statuses, [200, 200, 429]);
 
-  const secure = await login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.44', 'x-forwarded-proto': 'https' }, { rememberMe: true });
+  const secure = await login(base, PASSWORD, proxyHeaders, { rememberMe: true });
   assert.equal(secure.status, 200);
   const secureCookie = secure.headers.get('set-cookie') || '';
   assert.match(secureCookie, /Max-Age=2592000/);
   assert.match(secureCookie, /Secure/);
 
-  const plain = await login(base, PASSWORD, { 'x-forwarded-for': '203.0.113.45' });
+  const plain = await login(base, PASSWORD);
   assert.equal(plain.status, 200);
   assert.equal(/Secure/.test(plain.headers.get('set-cookie') || ''), false);
 });
@@ -486,7 +529,7 @@ test('Bearer, UNC 400, path traversal 404 และ fail-closed 503 เมื่
 
   const corruptStore = await tempStore();
   await writeFile(path.join(corruptStore.root, 'settings.json'), '{ this is not json');
-  const corruptBase = await start(corruptStore);
+  const corruptBase = await start(corruptStore, { remote: false });
   const authState = await (await fetch(`${corruptBase}/api/auth-state`)).json();
   assert.equal(authState.settingsError, true);
   assert.equal(authState.needsSetup, false);
@@ -680,6 +723,91 @@ async function pairPhone(base: string, desktopCookie: string, name: string) {
   return (await redeemed.json()).token as string;
 }
 
+test('C2 paired logout revokes its stored pass and leaves other devices signed in', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'Phone');
+  const other = await pairPhone(base, desktop, 'Other');
+  const headers = { ...proxyHeaders, cookie: `orca_session=${phone}` };
+
+  const response = await post(base, '/api/logout', {}, headers);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('set-cookie') ?? '', /Max-Age=0; Secure/);
+  assert.equal(store.verifyDeviceToken(phone), null);
+  assert.equal((await fetch(`${base}/api/state`, { headers })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { ...proxyHeaders, authorization: `Bearer ${phone}` } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { ...proxyHeaders, authorization: `Bearer ${other}` } })).status, 200);
+});
+
+function pauseScrypt(t: TestContext, count: number) {
+  const scrypt = crypto.scrypt;
+  const release: Array<() => void> = [];
+  let remaining = count;
+  const paused = new Promise<void>((resolve) => {
+    t.mock.method(crypto, 'scrypt', function (
+      password: Parameters<typeof crypto.scrypt>[0], salt: Parameters<typeof crypto.scrypt>[1],
+      length: number, callback: (error: Error | null, derivedKey: Buffer) => void,
+    ) {
+      if (remaining === 0) return scrypt(password, salt, length, callback);
+      remaining -= 1;
+      return scrypt(password, salt, length, (error, derivedKey) => {
+        release.push(() => callback(error, derivedKey));
+        if (release.length === count) resolve();
+      });
+    });
+  });
+  return { paused, resume: () => release.forEach((callback) => callback()) };
+}
+
+test('C3 login verifying the old password cannot issue a session after password change', async (t) => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktop = await setupPassword(base);
+  const verification = pauseScrypt(t, 1);
+  const staleLogin = login(base, PASSWORD);
+  await verification.paused;
+  const replacement = 'replacement-123';
+  try {
+    const changed = await post(base, '/api/change-password', {
+      currentPassword: PASSWORD, newPassword: replacement, signOutAllDevices: true,
+    }, { cookie: desktop });
+    assert.equal(changed.status, 200);
+  } finally {
+    verification.resume();
+  }
+
+  const stale = await staleLogin;
+  assert.equal(stale.status, 401);
+  assert.equal(stale.headers.get('set-cookie'), null);
+  assert.equal((await stale.json()).token, undefined);
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: desktop } })).status, 401);
+  assert.equal((await login(base, replacement)).status, 200);
+});
+
+test('C8 a phone may revoke only its own device pass', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const desktop = await setupPassword(base);
+  const phone = await pairPhone(base, desktop, 'Phone');
+  const other = await pairPhone(base, desktop, 'Other');
+  const phoneId = store.verifyDeviceToken(phone)!.id;
+  const otherId = store.verifyDeviceToken(other)!.id;
+  const remove = (id: string, headers: Record<string, string>) =>
+    fetch(`${base}/api/devices/${id}`, { method: 'DELETE', headers });
+
+  const phoneHeaders = { ...proxyHeaders, authorization: `Bearer ${phone}` };
+  assert.equal((await remove(otherId, phoneHeaders)).status, 403);
+  assert.equal((await remove(otherId, { ...proxyHeaders, cookie: desktop })).status, 403);
+  assert.ok(store.verifyDeviceToken(other));
+  const self = await remove(phoneId, phoneHeaders);
+  assert.equal(self.status, 200);
+  assert.match(self.headers.get('set-cookie') ?? '', /Max-Age=0; Secure/);
+  assert.equal((await fetch(`${base}/api/state`, { headers: phoneHeaders })).status, 401);
+  assert.equal((await remove(otherId, { cookie: desktop })).status, 200);
+  assert.equal(store.verifyDeviceToken(other), null);
+});
+
 function denySessionWrites(): () => void {
   const original = (fsp as any).writeFile;
   (fsp as any).writeFile = async (file: unknown, ...args: unknown[]) => {
@@ -816,6 +944,10 @@ test('backup import จากมือถือ: ไฟล์ที่มีก�
   assert.match((await remote.json()).error, /เครื่องคอมหลัก/);
   assert.equal(await persistedMode(), 'tailscale-serve');
 
+  // Authenticated remote import still restores everything except settings.
+  const profilesOnly = await post(base, '/api/backup/import', { profiles: [] }, { ...proxyHeaders, cookie });
+  assert.equal(profilesOnly.status, 200);
+
   // Even raced against a live desktop switch, the stale snapshot never lands.
   const [racedRestore, racedSwitch] = await Promise.all([
     post(base, '/api/backup/import', staleBackup, { ...proxyHeaders, cookie }),
@@ -823,11 +955,6 @@ test('backup import จากมือถือ: ไฟล์ที่มีก�
   ]);
   assert.equal(racedRestore.status, 403);
   assert.equal(racedSwitch.status, 200);
-  assert.equal(await persistedMode(), 'off');
-
-  // Authenticated remote import still restores everything except settings.
-  const profilesOnly = await post(base, '/api/backup/import', { profiles: [] }, { ...proxyHeaders, cookie });
-  assert.equal(profilesOnly.status, 200);
   assert.equal(await persistedMode(), 'off');
 
   // Direct loopback restores the settings block, but the machine's real
@@ -852,7 +979,9 @@ test('backup import ไม่รับโหมดจากไฟล์: CF-Conn
 
   // ไฟล์สำรองพยายามตั้ง cloudflare-tunnel ขณะที่ประตูจริงคือ Funnel
   const backup = {
-    settings: { ...current, remoteAccess: { ...current.remoteAccess, mode: 'cloudflare-tunnel' } },
+    settings: { ...current, remoteAccess: {
+      ...current.remoteAccess, mode: 'cloudflare-tunnel', tailscaleFunnel: { url: 'https://other.example.ts.net' },
+    } },
   };
   const response = await post(base, '/api/backup/import', backup, { cookie });
   assert.equal(response.status, 200);
@@ -864,11 +993,11 @@ test('backup import ไม่รับโหมดจากไฟล์: CF-Conn
   // activeMode ที่ server อ่านได้จึงเป็น Funnel → CF-Connecting-IP ปลอมถูกเมิน
   // (เชื่อเฉพาะ rightmost X-Forwarded-For) ไม่ใช่ถูกเชื่อเป็น client IP
   const req = {
-    headers: { 'cf-connecting-ip': '203.0.113.66', 'x-forwarded-for': '198.51.100.10' },
+    headers: { ...proxyHeaders, host: '127.0.0.1:3000', 'cf-connecting-ip': '203.0.113.66' },
     socket: { remoteAddress: '127.0.0.1' },
   } as never;
-  assert.equal(getClientKey(req, persisted as Settings['remoteAccess']['mode'], 3000), 'ip:198.51.100.10');
-  assert.notEqual(getClientKey(req, persisted as Settings['remoteAccess']['mode'], 3000), 'ip:203.0.113.66');
+  const proxy = trustedProxyForRequest(req, (await store.getSettings()).remoteAccess, 3000);
+  assert.equal(getClientKey(req, proxy, 3000), 'ip:198.51.100.10');
 });
 
 test('GET /api/state คืน dataDir เป็นข้อความแสดงผล ไม่ใช่ path จริง (B3)', async () => {
@@ -968,13 +1097,13 @@ test('delayFn ถูกฉีดเข้าทั้ง login และ pairing
   await setRemoteMode(store, 'tailscale-funnel');
   const startedAt = Date.now();
 
-  const loginHeaders = { 'x-forwarded-for': '203.0.113.71', 'x-forwarded-proto': 'https' };
+  const loginHeaders = { ...proxyHeaders, 'x-forwarded-for': '203.0.113.71' };
   for (let attempt = 0; attempt < 4; attempt += 1) {
     assert.equal((await login(base, 'wrong-password', loginHeaders)).status, 401);
   }
   assert.deepEqual(delays.splice(0), [1000, 3000]);
 
-  const redeemHeaders = { 'x-forwarded-for': '203.0.113.72', 'x-forwarded-proto': 'https' };
+  const redeemHeaders = { ...proxyHeaders, 'x-forwarded-for': '203.0.113.72' };
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const response = await post(base, '/api/pairing/redeem', { code: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF' }, redeemHeaders);
     assert.equal(response.status, 401);
@@ -992,7 +1121,7 @@ test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto
     seen.push({
       loopback: isLoopbackDirect(req, listenPort),
       https: isRequestHttps(req),
-      key: getClientKey(req, 'off', listenPort),
+      key: getClientKey(req, null, listenPort),
       proxy: hasProxyHeaders(req),
     });
   });
@@ -1013,8 +1142,8 @@ test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto
   assert.equal(seen[0].https, false);
   assert.equal(seen[0].key, 'loopback-direct');
   assert.equal(seen[1].loopback, false);
-  assert.equal(seen[1].https, true);
-  assert.equal(seen[1].key, 'untrusted-proxy:127.0.0.1', 'โหมด off ห้ามเชื่อ proxy header');
+  assert.equal(seen[1].https, false);
+  assert.equal(seen[1].key, 'proxy-unknown', 'โหมด off ห้ามเชื่อ proxy header');
 
   assert.equal(isAllowedLoopbackHost(`127.0.0.1:${address.port}`, address.port), true);
   assert.equal(isAllowedLoopbackHost(`localhost:${address.port}`, address.port), true);
@@ -1023,7 +1152,7 @@ test('request helpers: loopback-direct, proxy headers, trusted X-Forwarded-Proto
   assert.equal(isAllowedLoopbackHost(`127.0.0.1.nip.io:${address.port}`, address.port), false);
   assert.equal(normalizeClientIp('::ffff:198.51.100.9'), '198.51.100.9');
   assert.equal(normalizeClientIp('not-an-ip'), null);
-  assert.equal(expectedRequestOrigin({ headers: { host: `localhost:${address.port}` }, socket: { remoteAddress: '127.0.0.1' } } as never, address.port), `http://localhost:${address.port}`);
+  assert.equal(expectedRequestOrigin({ headers: { host: `localhost:${address.port}` }, socket: { remoteAddress: '127.0.0.1' } } as never), `http://localhost:${address.port}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -1142,27 +1271,83 @@ test('H3-8 (จ) correct PC Host/Origin/Sec-Fetch-Site combinations are accepted
 // H3-9 · mode-aware trusted client-address headers
 // ---------------------------------------------------------------------------
 
+test('C4 only configured HTTPS proxy traffic may reach the shell or set a Secure cookie', async () => {
+  const store = await tempStore();
+  const base = await start(store, { remote: 'off' });
+  const port = portOf(base);
+  await setupPassword(base);
+  const attempt = (headers: Record<string, string>) =>
+    rawRequest(port, 'POST', '/api/login', { ...jsonHeaders, ...headers }, JSON.stringify({ password: PASSWORD }));
+  const blocked = async (headers: Record<string, string>) => {
+    const response = await attempt(headers);
+    assert.equal(response.status, 403, JSON.stringify(headers));
+    assert.equal(response.headers['set-cookie'], undefined);
+  };
+  const trusted = { ...proxyHeaders, origin: `https://${tailscaleHost}` };
+
+  await blocked(trusted);
+  assert.equal((await rawRequest(port, 'GET', '/', proxyHeaders)).status, 403);
+  assert.equal((await rawRequest(port, 'GET', '/api/auth-state', proxyHeaders)).status, 403);
+  await setRemoteMode(store, 'tailscale-funnel');
+  await blocked({ ...trusted, host: 'other.example.test' });
+  await blocked({ ...trusted, origin: 'https://other.example.test', 'x-forwarded-host': 'other.example.test' });
+  await blocked({ ...trusted, 'x-forwarded-host': `${tailscaleHost}, other.example.test` });
+  await blocked({ ...trusted, 'x-forwarded-proto': 'https, http' });
+  await blocked({ ...trusted, 'x-forwarded-proto': 'http' });
+  await blocked({ ...trusted, origin: `http://${tailscaleHost}` });
+  const accepted = await attempt(trusted);
+  assert.equal(accepted.status, 200);
+  assert.match(String(accepted.headers['set-cookie']), /; Secure$/);
+  const direct = await attempt({});
+  assert.equal(direct.status, 200);
+  assert.doesNotMatch(String(direct.headers['set-cookie']), /; Secure/);
+
+  await setRemoteMode(store, 'tailscale-serve');
+  await blocked({ ...trusted, 'tailscale-funnel-request': '?1' });
+  assert.equal((await attempt(trusted)).status, 200);
+
+  await setRemoteMode(store, 'cloudflare-tunnel');
+  const cloudflare = { ...cloudflareHeaders, origin: `https://${cloudflareHost}` };
+  await blocked(trusted);
+  await blocked({ ...cloudflare, host: tailscaleHost });
+  await blocked({ ...cloudflare, 'cf-access-jwt-assertion': '' });
+  await blocked({ ...cloudflare, 'x-forwarded-host': tailscaleHost });
+  await blocked({ ...cloudflare, 'x-forwarded-proto': 'http' });
+  const cloudflareLogin = await attempt(cloudflare);
+  assert.equal(cloudflareLogin.status, 200);
+  assert.match(String(cloudflareLogin.headers['set-cookie']), /; Secure$/);
+
+  const remote = (await store.getSettings()).remoteAccess;
+  await store.saveSettings({ remoteAccess: {
+    ...remote,
+    cloudflareTunnel: { ...remote.cloudflareTunnel, accessConfigured: false },
+  } });
+  await blocked(cloudflare);
+  await writeFile(path.join(store.root, 'settings.json'), '{ invalid');
+  await blocked(cloudflare);
+});
+
 test('H3-9 forged client-IP headers cannot bypass lockout in any mode', async () => {
   const cases: Array<{ mode: Settings['remoteAccess']['mode']; headers: (attempt: number) => Record<string, string> }> = [
     {
       mode: 'tailscale-funnel',
-      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10', 'cf-connecting-ip': `203.0.113.${attempt}` }),
+      headers: (attempt) => ({ ...proxyHeaders, 'cf-connecting-ip': `203.0.113.${attempt}` }),
     },
     {
       mode: 'tailscale-serve',
-      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-for': `203.0.113.${attempt}, 198.51.100.11`, 'cf-connecting-ip': `203.0.113.${attempt}` }),
+      headers: (attempt) => ({ ...proxyHeaders, 'x-forwarded-for': `203.0.113.${attempt}, 198.51.100.11`, 'cf-connecting-ip': `203.0.113.${attempt}` }),
     },
     {
       mode: 'cloudflare-tunnel',
-      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'cf-connecting-ip': '198.51.100.20', 'x-forwarded-for': `203.0.113.${attempt}` }),
+      headers: (attempt) => ({ ...cloudflareHeaders, 'cf-connecting-ip': '198.51.100.20', 'x-forwarded-for': `203.0.113.${attempt}` }),
     },
     {
-      mode: 'off',
-      headers: (attempt) => ({ 'content-type': 'application/json', 'cf-connecting-ip': `203.0.113.${attempt}`, 'x-forwarded-for': `203.0.113.${attempt}` }),
+      mode: 'cloudflare-tunnel',
+      headers: (attempt) => ({ ...cloudflareHeaders, 'cf-connecting-ip': 'invalid', 'x-forwarded-for': `203.0.113.${attempt}, 198.51.100.21` }),
     },
     {
       mode: 'tailscale-funnel',
-      headers: (attempt) => ({ 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': `203.0.113.${attempt}, not-an-ip` }),
+      headers: (attempt) => ({ ...proxyHeaders, 'x-forwarded-for': `203.0.113.${attempt}, not-an-ip` }),
     },
   ];
 
@@ -1173,7 +1358,7 @@ test('H3-9 forged client-IP headers cannot bypass lockout in any mode', async ()
     await setRemoteMode(store, entry.mode);
     const port = portOf(base);
     for (let attempt = 1; attempt <= 5; attempt += 1) {
-      const response = await rawRequest(port, 'POST', '/api/login', entry.headers(attempt), JSON.stringify({ password: 'wrong-password' }));
+      const response = await rawRequest(port, 'POST', '/api/login', { ...jsonHeaders, ...entry.headers(attempt) }, JSON.stringify({ password: 'wrong-password' }));
       if (attempt < 5) {
         assert.equal(response.status, 401, `${entry.mode} attempt ${attempt}`);
       } else {
@@ -1189,7 +1374,7 @@ test('H3-9 forged client-IP headers cannot bypass lockout in any mode', async ()
     headers: { 'cf-connecting-ip': '203.0.113.99', 'x-forwarded-for': '203.0.113.98' },
     socket: { remoteAddress: '192.0.2.10' },
   } as never;
-  assert.equal(getClientKey(lanReq, 'tailscale-funnel', 3000), 'ip:192.0.2.10');
+  assert.equal(getClientKey(lanReq, null, 3000), 'ip:192.0.2.10');
   const limiter = new InMemoryAuthRateLimiter();
   let last = limiter.check('ip:192.0.2.10', true, 1_000);
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -1228,19 +1413,26 @@ test('H3-10 (ก) paired phone current-password failures lock at 5 with Retry-Af
   assert.equal(Number(locked.headers.get('retry-after')), 900);
 });
 
-test('H3-10 (ข) change-password shares the two-slot scrypt semaphore with login', async () => {
+test('H3-10 (ข) change-password shares the two-slot scrypt semaphore with login', async (t) => {
   const store = await tempStore();
   const base = await start(store, { delay: async () => undefined });
   const cookie = await setupPassword(base);
 
-  const responses = await Promise.all([
-    login(base, PASSWORD),
-    post(base, '/api/change-password', { currentPassword: 'wrong-password', newPassword: 'replacement-123' }, { cookie }),
-    login(base, PASSWORD),
-  ]);
-  const statuses = responses.map((response) => response.status).sort();
-  assert.deepEqual(statuses, [200, 400, 429]);
-  assert.equal(Number(responses.find((response) => response.status === 429)?.headers.get('retry-after')), 5);
+  const verification = pauseScrypt(t, 2);
+  const signedIn = login(base, PASSWORD);
+  const passwordChange = post(base, '/api/change-password', {
+    currentPassword: 'wrong-password', newPassword: 'replacement-123',
+  }, { cookie });
+  await verification.paused;
+  try {
+    const rejected = await login(base, PASSWORD);
+    assert.equal(rejected.status, 429);
+    assert.equal(Number(rejected.headers.get('retry-after')), 5);
+  } finally {
+    verification.resume();
+  }
+  assert.equal((await signedIn).status, 200);
+  assert.equal((await passwordChange).status, 400);
 });
 
 test('H3-10 (ค) PC-only signOutAllDevices is 403 and does not count as a failure', async () => {
@@ -1294,12 +1486,6 @@ test('H3-11 POST /api/settings: server/desktop/remoteAccess are 403 off the PC',
   }, headers);
   assert.equal(allowed.status, 200, 'ฟิลด์ที่ไม่ใช่ PC-only ยังแก้ได้จากมือถือ');
 
-  // Owner decision: the three data-source paths are PC-only now.
-  const sundayPath = await post(base, '/api/settings', {
-    sundayThresholdsPath: path.join(store.root, 'sunday-thresholds.json'),
-  }, headers);
-  assert.equal(sundayPath.status, 403);
-
   const loopback = await post(base, '/api/settings', {
     server: { port: 4321 },
     desktop: { autoStart: false, minimizeToTray: true, autoCheckUpdates: true },
@@ -1311,51 +1497,49 @@ test('H3-11 POST /api/settings: server/desktop/remoteAccess are 403 off the PC',
 });
 
 // ---------------------------------------------------------------------------
-// Owner decision · data-source paths are PC-only, but unchanged values are OK
+// Data-source path settings are PC-only.
 // ---------------------------------------------------------------------------
 
-test('owner decision: optionsPath/sunday paths เปลี่ยนได้เฉพาะ direct loopback', async () => {
+test('C1 stale paths in a remote settings save cannot undo a concurrent PC save', async (t) => {
   const store = await tempStore();
   const base = await start(store);
   const desktop = await setupPassword(base);
   const phoneToken = await pairPhone(base, desktop, 'มือถือ paths');
   const phone = { ...proxyHeaders, authorization: `Bearer ${phoneToken}` };
-  const current = await store.getSettings();
-  const phoneOptions = path.join(store.root, 'phone-options.json');
-  const phoneThresholds = path.join(store.root, 'phone-thresholds.json');
+  const oldPaths = Object.fromEntries(SOURCE_PATH_FIELDS.map((field) => [field, path.join(store.root, `old-${field}.json`)]));
+  const newPaths = Object.fromEntries(SOURCE_PATH_FIELDS.map((field) => [field, path.join(store.root, `new-${field}.json`)]));
+  assert.equal((await post(base, '/api/settings', oldPaths, { cookie: desktop })).status, 200);
 
-  assert.equal((await post(base, '/api/settings', { optionsPath: phoneOptions }, phone)).status, 403);
-  assert.equal((await post(base, '/api/settings', { sundayThresholdsPath: phoneThresholds }, phone)).status, 403);
-  assert.equal((await post(base, '/api/settings', { sundayLatestReadingPath: phoneThresholds }, {
-    ...proxyHeaders,
-    cookie: desktop,
-  })).status, 403);
-  const blocked = await store.getSettings();
-  assert.equal(blocked.optionsPath, current.optionsPath);
-  assert.equal(blocked.sundayThresholdsPath, current.sundayThresholdsPath);
-  assert.equal(blocked.sundayLatestReadingPath, current.sundayLatestReadingPath);
+  const save = store.saveSettings.bind(store);
+  let beginWrite!: () => void;
+  const resume = new Promise<void>((resolve) => { beginWrite = resolve; });
+  const remoteReady = new Promise<void>((resolve) => {
+    t.mock.method(store, 'saveSettings', async (patch: Partial<Settings>) => {
+      if (patch.coordinatorProvider === 'codex') {
+        resolve();
+        await resume;
+      }
+      return save(patch);
+    });
+  });
+  const remoteSave = post(base, '/api/settings', { ...oldPaths, coordinatorProvider: 'codex' }, phone);
+  await remoteReady;
+  try {
+    assert.equal((await post(base, '/api/settings', newPaths, { cookie: desktop })).status, 200);
+  } finally {
+    beginWrite();
+  }
+  assert.equal((await remoteSave).status, 200);
 
-  // The phone UI posts the read-only fields back unchanged; that must not block
-  // other settings it is still allowed to edit.
-  const unchanged = await post(base, '/api/settings', {
-    optionsPath: current.optionsPath,
-    sundayThresholdsPath: current.sundayThresholdsPath,
-    sundayLatestReadingPath: current.sundayLatestReadingPath,
-    coordinatorProvider: 'codex',
-  }, phone);
-  assert.equal(unchanged.status, 200);
-  assert.equal((await store.getSettings()).coordinatorProvider, 'codex');
-
-  // Direct loopback on the PC can still change all three.
-  assert.equal((await post(base, '/api/settings', { optionsPath: phoneOptions }, { cookie: desktop })).status, 200);
-  assert.equal((await post(base, '/api/settings', { sundayThresholdsPath: phoneThresholds }, { cookie: desktop })).status, 200);
+  // Proxy password sessions also silently omit attempted path changes.
+  assert.equal((await post(base, '/api/settings', oldPaths, { ...proxyHeaders, cookie: desktop })).status, 200);
   const saved = await store.getSettings();
-  assert.equal(saved.optionsPath, phoneOptions);
-  assert.equal(saved.sundayThresholdsPath, phoneThresholds);
+  for (const field of SOURCE_PATH_FIELDS) assert.equal(saved[field], newPaths[field]);
+  assert.equal(saved.coordinatorProvider, 'codex');
 });
 
 // ---------------------------------------------------------------------------
-// Owner decision · the settings tab renders the path fields read-only off the PC
+// The settings tab shows source paths and device controls according to the caller.
 // ---------------------------------------------------------------------------
 
 function settingsTabApp(isPc: boolean): any {
@@ -1375,7 +1559,10 @@ function settingsTabApp(isPc: boolean): any {
     remoteStatus: () => ({
       mode: 'off', preferredMode: 'off', options: [], port: 3000, tailscale: {}, cloudflare: {},
     }),
-    devices: () => [],
+    devices: () => [
+      { id: 'dev-current', name: 'Current', isCurrent: true },
+      { id: 'dev-other', name: 'Other', isCurrent: false },
+    ],
     formatRelative: () => '',
     isDesktop: () => false,
   };
@@ -1387,26 +1574,70 @@ function renderSettingsTab(isPc: boolean): string {
   return context.OrcaSettingsPanel.render(settingsTabApp(isPc));
 }
 
-test('แท็บการตั้งค่า: ฟิลด์เส้นทางไฟล์ read-only เมื่อไม่ได้อยู่บนเครื่องคอมหลัก', () => {
-  const pathFields = ['optionsPath', 'sundayThresholdsPath', 'sundayLatestReadingPath'];
+test('C7 and C8 settings tab hides source paths and other device revocation on mobile', () => {
   const inputTag = (html: string, name: string): string =>
     html.match(new RegExp('<input name="' + name + '"[^>]*>'))?.[0] || '';
 
   const phoneHtml = renderSettingsTab(false);
-  for (const name of pathFields) {
-    const tag = inputTag(phoneHtml, name);
-    assert.match(tag, /\breadonly\b/, `${name} ต้อง read-only บนมือถือ`);
-    assert.match(tag, /aria-readonly="true"/);
-  }
+  for (const name of SOURCE_PATH_FIELDS) assert.equal(inputTag(phoneHtml, name), '');
   assert.match(phoneHtml, /เปลี่ยนได้เฉพาะบนเครื่องคอมหลัก/);
   assert.match(phoneHtml, /<select name="coordinatorProvider">/, 'ฟิลด์อื่นยังแก้ได้จากมือถือ');
+  assert.match(phoneHtml, /data-revoke-device="dev-current"/);
+  assert.doesNotMatch(phoneHtml, /data-revoke-device="dev-other"/);
 
   const pcHtml = renderSettingsTab(true);
-  for (const name of pathFields) {
+  for (const name of SOURCE_PATH_FIELDS) {
+    assert.ok(inputTag(pcHtml, name), `missing input for ${name}`);
     assert.doesNotMatch(inputTag(pcHtml, name), /readonly/, `${name} ต้องแก้ได้บนเครื่องคอมหลัก`);
   }
+  assert.match(pcHtml, /data-revoke-device="dev-other"/);
 });
 
+test('C7 remote state, settings saves and backup export omit all local source paths', async () => {
+  const store = await tempStore();
+  const base = await start(store);
+  const cookie = await setupPassword(base);
+  const desktop = { cookie };
+  const phone = { ...proxyHeaders, cookie };
+  const paths = Object.fromEntries(SOURCE_PATH_FIELDS.map((field) => [field, path.join(store.root, `${field}.json`)]));
+  assert.equal((await post(base, '/api/settings', paths, desktop)).status, 200);
+
+  const created = await post(base, '/api/profiles/new', { name: 'Path test' }, desktop);
+  assert.equal(created.status, 200);
+  const { profile } = await created.json();
+  assert.equal((await post(base, '/api/profiles', profile, desktop)).status, 200);
+  assert.equal((await post(base, '/api/active', { id: profile.id }, desktop)).status, 200);
+
+  const get = async (route: string, headers: Record<string, string>) => {
+    const response = await fetch(`${base}${route}`, { headers });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const pcState = await get('/api/state', desktop);
+  const pcBackup = await get('/api/backup/export', desktop);
+  const state = await get('/api/state', phone);
+  const backup = await get('/api/backup/export', phone);
+  const saved = await post(base, '/api/settings', { coordinatorProvider: 'codex' }, phone);
+  assert.equal(saved.status, 200);
+
+  for (const settings of [state.settings, backup.settings, (await saved.json()).settings]) {
+    for (const field of SOURCE_PATH_FIELDS) assert.equal(Object.hasOwn(settings, field), false);
+  }
+  assert.equal(Object.hasOwn(state, 'dataDir'), false);
+  assert.equal(Object.hasOwn(state.active, 'sources'), false);
+  assert.equal(Object.hasOwn(backup.activeProfile, 'sources'), false);
+  assert.ok(!JSON.stringify({ state, backup }).includes(JSON.stringify(store.root).slice(1, -1)));
+  for (const field of SOURCE_PATH_FIELDS) {
+    assert.equal(pcState.settings[field], paths[field]);
+    assert.equal(pcBackup.settings[field], paths[field]);
+  }
+  assert.equal(pcState.active.sources.optionsPath, paths.optionsPath);
+  assert.equal(pcBackup.activeProfile.sources.sundayLatestReadingPath, paths.sundayLatestReadingPath);
+
+  assert.equal((await post(base, '/api/backup/import', backup, desktop)).status, 200);
+  const restored = await store.getSettings();
+  for (const field of SOURCE_PATH_FIELDS) assert.equal(restored[field], paths[field]);
+});
 // ---------------------------------------------------------------------------
 // Reviewer fix · backup export never carries credential material
 // ---------------------------------------------------------------------------

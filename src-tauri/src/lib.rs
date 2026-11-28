@@ -99,32 +99,103 @@ fn desktop_init_script() -> String {
 
 /// สิทธิ์ขั้นต่ำสำหรับ WebView ที่โหลด UI จาก Backend บน loopback
 const REMOTE_PERMISSIONS: &[&str] = &[
-    "core:default",
-    "autostart:default",
-    "updater:default",
-    "dialog:default",
-    "opener:default",
-    "clipboard-manager:allow-write-text",
-    // คำสั่งของแอปเอง (สร้าง permission อัตโนมัติจาก build.rs)
-    "allow-desktop-version",
     "allow-desktop-autostart-get",
     "allow-desktop-autostart-set",
-    "allow-desktop-check-update",
-    "allow-desktop-install-update",
     "allow-desktop-prompt-update-check",
     "allow-desktop-open-data-dir",
 ];
 
 /// ให้สิทธิ์ IPC เฉพาะพอร์ตที่ Backend ใช้จริง (ไม่ hardcode 3000)
-fn grant_loopback_remote_capability(app: &AppHandle, port: u16) {
+fn loopback_remote_capability(port: u16) -> CapabilityBuilder {
     let mut capability = CapabilityBuilder::new("loopback-remote")
+        .local(false)
         .remote(format!("http://127.0.0.1:{port}/*"))
-        .window("main");
+        .webview("main");
     for permission in REMOTE_PERMISSIONS {
         capability = capability.permission(*permission);
     }
-    if let Err(error) = app.add_capability(capability) {
+    capability
+}
+
+fn grant_loopback_remote_capability(app: &AppHandle, port: u16) {
+    if let Err(error) = app.add_capability(loopback_remote_capability(port)) {
         eprintln!("cannot grant loopback remote capability: {error}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn webview_capability_only_grants_the_ui_wrappers_at_the_backend_origin() {
+    use tauri::ipc::{Origin, RuntimeCapability};
+    use tauri::utils::acl::capability::CapabilityFile;
+
+    let CapabilityFile::Capability(capability) = loopback_remote_capability(4141).build() else {
+        panic!("expected a single capability");
+    };
+    let capability = serde_json::to_value(capability).expect("serialize capability");
+    assert_eq!(capability["local"], false);
+    assert_eq!(
+        capability["remote"]["urls"],
+        serde_json::json!(["http://127.0.0.1:4141/*"])
+    );
+    assert_eq!(capability["webviews"], serde_json::json!(["main"]));
+    assert!(capability
+        .get("windows")
+        .map_or(true, |windows| windows == &serde_json::json!([])));
+    assert_eq!(
+        capability["permissions"],
+        serde_json::json!([
+            "allow-desktop-autostart-get",
+            "allow-desktop-autostart-set",
+            "allow-desktop-prompt-update-check",
+            "allow-desktop-open-data-dir",
+        ])
+    );
+
+    let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let authority = context.runtime_authority_mut();
+    let remote = |url: &str| Origin::Remote {
+        url: url.parse().unwrap(),
+    };
+    let backend = remote("http://127.0.0.1:4141/");
+    assert!(authority
+        .resolve_access("desktop_autostart_get", "main", "main", &backend)
+        .is_none());
+    authority
+        .add_capability(loopback_remote_capability(4141))
+        .unwrap();
+    for name in [
+        "desktop_autostart_get",
+        "desktop_autostart_set",
+        "desktop_prompt_update_check",
+        "desktop_open_data_dir",
+    ] {
+        assert!(authority
+            .resolve_access(name, "main", "main", &backend)
+            .is_some());
+        assert!(authority
+            .resolve_access(name, "main", "another-view", &backend)
+            .is_none());
+        for origin in [
+            Origin::Local,
+            remote("http://127.0.0.1:4142/"),
+            remote("http://localhost:4141/"),
+            remote("https://console.example.test/"),
+        ] {
+            assert!(authority
+                .resolve_access(name, "main", "main", &origin)
+                .is_none());
+        }
+    }
+    for name in [
+        "desktop_install_update",
+        "plugin:updater|install",
+        "plugin:opener|open_path",
+        "plugin:clipboard-manager|write_text",
+    ] {
+        assert!(authority
+            .resolve_access(name, "main", "main", &backend)
+            .is_none());
     }
 }
 
@@ -193,11 +264,17 @@ fn bootstrap(app: AppHandle) {
     let port = snapshot.port;
 
     let resource_dir = app.path().resource_dir().ok();
+    let dev = tauri::is_dev();
     let Some(entry) = server_manager::resolve_server_entry(resource_dir.as_deref()) else {
-        eprintln!("server entry (dist/server.js) not found");
+        eprintln!("backend resources missing");
+        let message = if dev {
+            "ไม่พบไฟล์เซิร์ฟเวอร์สำหรับการพัฒนา กรุณารัน npm run build แล้วเปิดใหม่"
+        } else {
+            "ไฟล์เซิร์ฟเวอร์ภายในของ Orca Console ไม่ครบ กรุณาติดตั้งโปรแกรมใหม่จาก GitHub Releases"
+        };
         let (sender, receiver) = std::sync::mpsc::channel::<()>();
         app.dialog()
-            .message("ไม่พบไฟล์เซิร์ฟเวอร์ภายในของ Orca Console กรุณาติดตั้งโปรแกรมใหม่จาก GitHub Releases")
+            .message(message)
             .title("Orca Console • ไม่พบไฟล์เซิร์ฟเวอร์")
             .kind(MessageDialogKind::Error)
             .buttons(MessageDialogButtons::Ok)
@@ -258,11 +335,6 @@ fn bootstrap(app: AppHandle) {
 }
 
 #[tauri::command]
-fn desktop_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
-}
-
-#[tauri::command]
 fn desktop_autostart_get(app: AppHandle) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
 }
@@ -276,41 +348,6 @@ fn desktop_autostart_set(app: AppHandle, enabled: bool) -> Result<bool, String> 
     };
     result.map_err(|error| format!("ปรับ autostart ไม่สำเร็จ: {error}"))?;
     Ok(app.autolaunch().is_enabled().unwrap_or(enabled))
-}
-
-#[tauri::command]
-async fn desktop_check_update(app: AppHandle) -> Result<Option<String>, String> {
-    let updater = app
-        .updater()
-        .map_err(|error| format!("เตรียมตัวอัปเดตไม่สำเร็จ: {error}"))?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|error| format!("ตรวจหาอัปเดตไม่สำเร็จ: {error}"))?;
-    Ok(update.map(|update| update.version))
-}
-
-#[tauri::command]
-async fn desktop_install_update(app: AppHandle) -> Result<(), String> {
-    let updater = app
-        .updater()
-        .map_err(|error| format!("เตรียมตัวอัปเดตไม่สำเร็จ: {error}"))?;
-    let Some(update) = updater
-        .check()
-        .await
-        .map_err(|error| format!("ตรวจหาอัปเดตไม่สำเร็จ: {error}"))?
-    else {
-        return Ok(());
-    };
-
-    update
-        .download_and_install(|_chunk, _total| {}, || {})
-        .await
-        .map_err(|error| format!("ติดตั้งอัปเดตไม่สำเร็จ: {error}"))?;
-
-    // ปิด node.exe ให้ปล่อยพอร์ต loopback ก่อน binary ใหม่เริ่มทำงาน
-    shutdown_backend(&app);
-    app.restart();
 }
 
 #[tauri::command]
@@ -329,8 +366,18 @@ fn desktop_prompt_update_check(app: AppHandle) {
 /// แล้วจบเอง (ปกติ exit code 1) ถ้าไป `.wait()` จะค้างโดยไม่จำเป็น
 #[cfg(windows)]
 fn open_directory(_app: &AppHandle, data_dir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = [0u16; 260];
+    let len =
+        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err("ไม่พบโฟลเดอร์ระบบ Windows สำหรับเปิด File Explorer".into());
+    }
+    let windows = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
     let dir = server_manager::simplify_path(data_dir);
-    std::process::Command::new("explorer.exe")
+    std::process::Command::new(windows.join("explorer.exe"))
         .arg(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -453,7 +500,11 @@ pub fn shutdown_backend(app: &AppHandle) {
 pub fn run() {
     let start_minimized = std::env::args().any(|argument| argument == "--minimized");
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(windows))]
+    let builder = builder.plugin(tauri_plugin_opener::init());
+
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -462,7 +513,6 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -476,11 +526,8 @@ pub fn run() {
             exiting: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
-            desktop_version,
             desktop_autostart_get,
             desktop_autostart_set,
-            desktop_check_update,
-            desktop_install_update,
             desktop_prompt_update_check,
             desktop_open_data_dir
         ])

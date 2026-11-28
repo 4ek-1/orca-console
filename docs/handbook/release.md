@@ -14,6 +14,9 @@ npm run tauri:build            # release build เปิด updater artifacts
 `tauri:build` จะหยุดทันทีถ้าไม่มี `TAURI_SIGNING_PRIVATE_KEY` และ script จะ remap path ของ home
 ออกจากไบนารีให้อัตโนมัติ ผลลัพธ์อยู่ใน `src-tauri/target/release/bundle/nsis/`
 
+Installer ต้องรวม [`THIRD_PARTY_NOTICES.txt`](../../THIRD_PARTY_NOTICES.txt) ไว้ใน resource root
+และ header เดียวกันอยู่ที่ต้น `public/components/qr-svg.js` สำหรับ QR Code generator ของ Project Nayuki.
+
 ## เซ็นและ publish
 
 ทำตามหัวข้อ **“Owner: signing a release” ใน `README.md`** เท่านั้น (ไม่คัดลอก secret มาที่นี่):

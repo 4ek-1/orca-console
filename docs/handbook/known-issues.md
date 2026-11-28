@@ -13,20 +13,15 @@ server ยังไม่ส่ง CSP, `X-Content-Type-Options`, `X-Frame-Optio
 และ `src-tauri/tauri.conf.json` ตั้ง `"csp": null`
 ต้องออกแบบ CSP ให้เข้ากับ inline style ที่ component สร้าง และทดสอบทั้งหน้าเว็บและเดสก์ท็อป
 
-## 2. คิวเขียน `settings.json` ยังไม่รวมทุกเส้นทาง
+## 2. อายุ per-device pass ฝั่งเซิร์ฟเวอร์ (หลัง 2.0.0)
 
-`saveSettings` (สลับโหมดระยะไกล) และส่วน `settings` ของ `importBackup` ตอนนี้ serialize
-read+write ด้วยคิว `settings.json` ร่วมเดียวกันต่อ DATA_DIR จริง (`serializeSettingsMutation`)
-แล้ว — จึงไม่แย่งกันอ่าน/เขียนโหมด `remoteAccess.mode`
-
-แต่ `setupPasswordAtomic` (คิว setup + `setup.lock`) และ `changePassword` (คิว `passwordChangeQueue`)
-ยังอ่าน-แก้-เขียน `settings.json` ภายใต้คิวของตัวเองแยกจากคิว settings การเขียน settings พร้อมกัน
-ระหว่างเส้นทางที่เหลือเหล่านี้อาจสูญค่า ต้องรวมทุกเส้นทางเข้า write queue ระดับไฟล์/ระดับ DATA_DIR เดียวกัน
+Cookie ของเครื่องที่จับคู่มีอายุ 365 วัน. Per-device pass ฝั่งเซิร์ฟเวอร์ยังใช้งานได้จนกว่าจะถูกเพิกถอน
+ผ่านการออกจากระบบหรือการจัดการอุปกรณ์. งานหลัง 2.0.0 คือเพิ่มอายุ pass ที่เซิร์ฟเวอร์และย้ายข้อมูลของอุปกรณ์เดิม.
 
 ## 3. ขอบเขต token ใน JSON ของ login/setup/pairing
 
-`POST /api/login` (`src/routes.ts:469`), `POST /api/setup` (`src/routes.ts:415`) และ
-`POST /api/pairing/redeem` (`src/routes.ts:504`) คืน `token` ใน body พร้อม cookie
+`POST /api/login`, `POST /api/setup` และ `POST /api/pairing/redeem` ใน `src/routes.ts`
+คืน `token` ใน body พร้อม cookie
 ฝั่ง browser ใช้ cookie แต่ token ใน body อาจรั่วผ่าน log/extension/XSS ได้
 ต้องตัดสินใจว่าจะคงไว้สำหรับ API client หรือเอาออก
 (`POST /api/change-password` ไม่คืน `token` ใน body อีกต่อไป — ดู [`security.md`](./security.md) §2)
@@ -37,7 +32,7 @@ read+write ด้วยคิว `settings.json` ร่วมเดียวก�
 ซึ่งล้างเซสชันรหัสผ่านทั้งหมดเช่นกัน) เป็น route `auth` ไม่ใช่ `loopbackOnly`
 มือถือที่จับคู่จึงล้างเซสชันรหัสผ่านทั้งหมดได้ — design 03 §3.4.3 ระบุว่าทำได้ทั้ง PC และมือถือแล้ว
 จึงไม่ใช่ช่องว่างของ design แต่ยังควรตัดสินใจด้านความปลอดภัยว่าพฤติกรรมนี้เป็นที่ต้องการหรือไม่
-(อุปกรณ์ที่จับคู่ยังอยู่ เพราะ bulk device revoke เป็น PC-only)
+(กรณี `allDevices` จากเครื่องที่จับคู่จะเพิกถอนเครื่องของผู้เรียกตัวเดียว; bulk device revoke เป็น PC-only)
 
 ## 5. normalize `departmentsConfig` ตอน import
 
@@ -54,6 +49,8 @@ Tauri ปิด child ตอนออกจากโปรแกรม/ติด
 
 เทสต์ทั้งหมดใช้ fake CLI ต้องทดสอบ Funnel/Serve/Cloudflare Named Tunnel บนเครื่องจริง
 และสแกน QR ด้วยมือถือจริง (ระหว่างพัฒนาห้ามเปิด Funnel ค้างไว้)
+Cloudflare ต้องเปิด Protect with Access ใน connector สำหรับ audience ที่กำหนด และบังคับ HTTPS ที่ edge.
+สถานะใน Orca แสดงค่าที่ผู้ดูแลยืนยันเกี่ยวกับนโยบาย Access และสถานะโปรเซสในเครื่อง.
 
 ## สถานะความสอดคล้องกับ design
 

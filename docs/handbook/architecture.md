@@ -63,7 +63,7 @@ Orca Console เป็น **หน้าจัดการทีมเอเจ�
 |---|---|
 | `public/index.html` | โครงหน้า login 2 แท็บ (จับคู่ / รหัสผ่าน), shell หลัก, top/bottom nav, toast/modal root; โหลด script ทุกตัวจากเครื่องเอง |
 | `public/app.js` | controller หลัก: state, API client (`App.api`), auth/setup/pairing, `#pair=<code>` (ล้าง hash ทันที), โหลด `/api/state`, บันทึกโปรไฟล์/แผนก/รายการห้ามใช้/การตั้งค่า, โควตา, อุปกรณ์, สำรองข้อมูล, เปลี่ยนรหัสผ่าน, ตรวจอัปเดต, เปิดโฟลเดอร์ข้อมูล |
-| `public/components/settings-panel.js` | หน้าตั้งค่า: แหล่งข้อมูล (แก้ได้เฉพาะ PC), 4 โหมดระยะไกล (PC-only), จับคู่มือถือ/รายชื่ออุปกรณ์, ส่วนโปรแกรม Windows, ความปลอดภัย/สำรองข้อมูล |
+| `public/components/settings-panel.js` | หน้าตั้งค่า: เส้นทางแหล่งข้อมูลและตัวควบคุมประตูอยู่บน PC, จับคู่มือถือ/รายชื่ออุปกรณ์/เพิกถอน pass, ส่วนโปรแกรม Windows, ความปลอดภัย/สำรองข้อมูล |
 | `public/components/pairing-modal.js` | QR + รหัสจับคู่ + นับถอยหลัง (สร้าง QR ในเครื่อง) |
 | `public/components/qr-svg.js` | ตัวสร้าง QR SVG แบบ offline 100% (ไม่เรียก API/CDN) |
 | `public/components/department-card.js`, `choice-list.js`, `departments-panel.js`, `blocked-panel.js`, `quota-strip.js` | UI ของแผนก/ตัวเลือก/รายการห้ามใช้/แถบโควตา |
@@ -78,12 +78,12 @@ Frontend ไม่มี build step: `npm run build` แปลงเฉพาะ
 |---|---|
 | `src-tauri/src/main.rs` | เรียก `orca_console_lib::run()`; ซ่อนหน้าต่างคอนโซลใน release |
 | `src-tauri/src/lib.rs` | bootstrap ทั้งหมด: ตรวจ Node, เตรียม data dir, spawn backend, poll health, เปิด WebView2, Tauri commands (`desktop_version`, autostart, update, open data dir), single-instance, ปิดหน้าต่าง = ซ่อนลง Tray, ออกจากโปรแกรม = ปิด backend |
-| `src-tauri/src/server_manager.rs` | หา `node` จาก PATH และบังคับ >= 22, resolve data dir, อ่านพอร์ตจาก `settings.json`, ตรวจพอร์ตว่าง, spawn node แบบไม่มีหน้าต่าง, health check ผ่าน TCP + ตรวจว่า PID ที่ LISTEN เป็น child ของเรา, หยุด child |
+| `src-tauri/src/server_manager.rs` | ตรวจ Node 22+ ที่ตำแหน่งมาตรฐานของ Windows, resolve backend/data dir, อ่านพอร์ตจาก `settings.json`, spawn หลังตรวจพอร์ตว่าง, health check ผ่าน TCP + ตรวจ PID ของ child, หยุด child |
 | `src-tauri/src/tray.rs` | เมนู System Tray ภาษาไทย: เปิดโปรแกรม, สถานะโหมด + พอร์ต, คัดลอกลิงก์มือถือ, ตรวจอัปเดต, autostart, ออกจากโปรแกรม; รีเฟรชทุก 5 วินาที |
-| `src-tauri/tauri.conf.json` | ชื่อ/เวอร์ชัน, resource ที่ bundle (`dist/`, `public/`, `package.json` ไปเป็น `server/...`), NSIS installer, updater endpoint + public key, `csp: null` |
+| `src-tauri/tauri.conf.json` | Config แอป, resource ที่ bundle (`dist/`, `public/`, `package.json` ใน `server/...` และ `THIRD_PARTY_NOTICES.txt`), NSIS installer, updater endpoint + public key, `csp: null` |
 | `src-tauri/build.rs` | ประกาศรายชื่อ Tauri command ให้ permission ถูก generate และสร้าง stub `dist/server.js` เมื่อยังไม่ build |
-| `src-tauri/capabilities/default.json` | สิทธิ์ขั้นต่ำของหน้าต่าง `main`; URL ของ backend บน loopback ถูกเพิ่มเป็น capability ตอนรันตามพอร์ตจริง (`grant_loopback_remote_capability`) |
-| `src-tauri/Cargo.toml` | dependencies: tauri v2 + tray, autostart, clipboard, dialog, opener, single-instance, updater, `windows-sys` สำหรับตรวจเจ้าของพอร์ต |
+| `loopback_remote_capability` ใน `src-tauri/src/lib.rs` | สิทธิ์ IPC แบบ dynamic เฉพาะ WebView `main` และ HTTP loopback origin พอร์ตจริง สำหรับสี่ wrappers ที่ UI ใช้ |
+| `src-tauri/Cargo.toml` | dependencies: Tauri v2 + tray, autostart, clipboard, dialog, single-instance, updater, opener บนแพลตฟอร์มอื่น และ `windows-sys` สำหรับ Windows |
 
 ### 2.5 Scripts และเทสต์
 
@@ -118,7 +118,8 @@ Frontend ไม่มี build step: `npm run build` แปลงเฉพาะ
    → สร้าง `ApiRouteContext` (รวม `clientKey`, `isRemote`, `listenPort`, `delay`) → handler
 5. **`GET /api/state`** ประกอบข้อมูลหน้าจอ: settings ที่ตัด credential แล้ว, profiles, active profile,
    options (อ่านผ่าน path guard), departments (CLI + Sunday + config), warnings, quota, remote status,
-   devices, `canManageRemoteAccess`; `dataDir` ใส่ให้เฉพาะ direct loopback และเป็นข้อความแสดงผล
+   devices, `canManageRemoteAccess`; `dataDir` เป็น placeholder บนคอมหลัก. Remote response ตัด paths
+   ใน settings และ `active.sources` ออก.
    `%USERPROFILE%\.orca\console-data` (ไม่ใช่ path จริงของเครื่อง)
 6. **บันทึกโปรไฟล์** — `POST /api/profiles` → `validateProfileInput` (ตรวจค่าที่ส่งมาก่อน) → `migrateProfile`
    → `validateProfile` → กันชื่อซ้ำ → เขียน atomic ลง `profiles/` → ถ้าเป็นโปรไฟล์ที่ active อยู่
@@ -132,9 +133,10 @@ Frontend ไม่มี build step: `npm run build` แปลงเฉพาะ
    ถ้าผลอ่านหาย/เก่าเกิน `maxCacheAgeMinutes` → `orca account list --json` (cache 60 วินาที);
    `reorderByQuota` เป็นฟังก์ชันบริสุทธิ์ ใช้เฉพาะข้อมูลใน snapshot
 10. **สำรองข้อมูล** — `GET /api/backup/export` คืน settings ที่ตัด credential, profiles, active profile,
-    `departments-config`; **ไม่รวม** `sessions.json`, `devices.json`, `passwordHash`, `passwordSalt`
+    `departments-config`. Backup ระยะไกลตัด source paths ด้วย. Import บนคอมหลักคงเส้นทางที่ backup ไม่ได้ระบุ
+    และคง credential, โหมดและ config ของประตูที่เปิดอยู่.
 11. **เดสก์ท็อป** — Tauri start → หา Node >= 22 → data dir → อ่านพอร์ตจาก `settings.json`
-    → หา `dist/server.js` (resource หรือโฟลเดอร์ dev) → ตรวจพอร์ตว่าง → spawn node ด้วย
+    → โหลด backend จาก `server/` ใน bundle (dev ใช้ checkout ตอน compile) → ตรวจพอร์ตว่าง → spawn node ด้วย
     `HOST=127.0.0.1`, `PORT`, `DATA_DIR`, `ORCA_CONSOLE_MODE=desktop` → poll `/api/health` ทุก 200 ms
     ไม่เกิน 10 วินาที และตรวจว่า PID เจ้าของพอร์ตคือ child → ให้ IPC capability เฉพาะพอร์ตนั้น
     → เปิดหน้าต่าง + Tray; กด X = ซ่อน, “ออกจากโปรแกรม” = `stop_child` แล้ว exit
@@ -203,10 +205,10 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 | DELETE | `/api/pairing/pending` | auth | ✓ | ยกเลิกรหัสที่ยังไม่ใช้ |
 | POST | `/api/devices/revoke-all` | auth | ✓ | เพิกถอนอุปกรณ์ทั้งหมด |
 | GET | `/api/devices` | auth | – | รายการอุปกรณ์ (ไม่คืน hash) |
-| DELETE | `/api/devices/:id` | auth | – | เพิกถอนรายเครื่อง |
+| DELETE | `/api/devices/:id` | auth | เครื่องอื่น | ระยะไกลเพิกถอน pass ที่ตนใช้ยืนยันตัวตนได้ |
 | GET | `/api/remote-access` | auth | – | สถานะ 4 ประตู |
 | POST | `/api/remote-access/mode` | auth | ✓ | สลับโหมด |
-| POST | `/api/logout` | auth | – | `{}` / `{allPasswordSessions}` / `{allDevices}` (bulk devices PC-only) |
+| POST | `/api/logout` | auth | bulk devices | `{}` เพิกถอน credential ของผู้เรียก, `{allPasswordSessions}` ล้างเซสชันรหัสผ่าน, `{allDevices}` ล้างเซสชันรหัสผ่านพร้อมเพิกถอน pass ตามสิทธิ์ |
 | POST | `/api/change-password` | auth | – (ตัวเลือก revoke เป็น PC-only) | all-or-nothing + rollback |
 | GET | `/api/state` | auth | – | ข้อมูลหน้าจอทั้งหมด |
 | POST | `/api/profiles/new` | auth | – | สร้างโปรไฟล์เริ่มต้น |
@@ -214,12 +216,12 @@ Tauri ส่ง `DATA_DIR` ที่ resolve แล้วให้ Node backend 
 | DELETE | `/api/profiles/:id` | auth | – | ลบโปรไฟล์ |
 | POST | `/api/active` | auth | – | ตั้งโปรไฟล์ที่ใช้งาน |
 | POST | `/api/warnings` | auth | – | ตรวจคำเตือนของโปรไฟล์ |
-| POST | `/api/settings` | auth | บางฟิลด์ | path/remote/server/desktop เป็น PC-only |
+| POST | `/api/settings` | auth | บางฟิลด์ | remote patch ตัด path และปฏิเสธ `remoteAccess`/`server`/`desktop` |
 | GET | `/api/departments` | auth | – | sync แผนก + config |
 | POST | `/api/departments/config` | auth | – | บันทึก config แผนก |
 | GET | `/api/quota` | auth | – | snapshot โควตา |
 | POST | `/api/autopick/preview` | auth | – | จัดลำดับตัวอย่าง |
-| GET | `/api/backup/export` | auth | – | ไม่มี credential/sessions/devices |
+| GET | `/api/backup/export` | auth | – | ตัด credential/sessions/devices เสมอ และตัด source paths เมื่อเรียกระยะไกล |
 | POST | `/api/backup/import` | auth | ถ้ามี settings | ตรวจทั้งหมดก่อนเขียน |
 
 Body limits: auth routes 16 KiB, data routes 1 MiB; เกิน → 413; JSON ผิด → 400; Content-Type ผิด → 415

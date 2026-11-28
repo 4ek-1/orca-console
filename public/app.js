@@ -1477,12 +1477,13 @@
     if (!ok) return;
     try {
       await App.api('/api/devices/' + encodeURIComponent(deviceId), { method: 'DELETE' });
+      if (device && device.isCurrent) {
+        handleUnauthorized('สิทธิ์ของอุปกรณ์นี้ถูกเพิกถอนแล้ว กรุณาจับคู่ใหม่จากเครื่องคอมหลัก หรือเข้าสู่ระบบด้วยรหัสผ่าน');
+        return;
+      }
       await App.refreshDevices(true);
       App.renderView();
       App.toast('เพิกถอนสิทธิ์อุปกรณ์แล้ว', 'ok');
-      if (device && device.isCurrent) {
-        handleUnauthorized('สิทธิ์ของอุปกรณ์นี้ถูกเพิกถอนแล้ว กรุณาจับคู่ใหม่จากเครื่องคอมหลัก หรือเข้าสู่ระบบด้วยรหัสผ่าน');
-      }
     } catch (error) { App.toast(error.message, 'danger'); }
   };
 
@@ -1798,9 +1799,11 @@
     });
 
     $('logout').addEventListener('click', async function () {
-      try { await App.api('/api/logout', { method: 'POST', body: {} }); } catch (error) { /* ignore */ }
-      App.authenticated = false;
-      global.location.reload();
+      try {
+        await App.api('/api/logout', { method: 'POST', body: {} });
+        App.authenticated = false;
+        global.location.reload();
+      } catch (error) { App.toast(error.message, 'danger'); }
     });
 
     global.addEventListener('beforeunload', function (event) {

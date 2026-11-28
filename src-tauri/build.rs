@@ -4,11 +4,8 @@ fn main() {
     ensure_placeholder_server_entry();
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
-            "desktop_version",
             "desktop_autostart_get",
             "desktop_autostart_set",
-            "desktop_check_update",
-            "desktop_install_update",
             "desktop_prompt_update_check",
             "desktop_open_data_dir",
         ]));

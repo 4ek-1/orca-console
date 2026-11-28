@@ -79,7 +79,7 @@
     'ซื้อ/เชื่อมโดเมนส่วนตัวกับ Cloudflare (~$11/ปี)',
     'ติดตั้ง cloudflared บนเครื่องคอมหลัก',
     'สร้าง Named Tunnel (ไม่ใช้ Quick Tunnel ลิงก์สุ่ม) และผูก hostname',
-    'สร้าง Cloudflare Access Policy เพื่อป้องกันก่อนถึงเครื่อง',
+    'เปิด Protect with Access ใน cloudflared ให้ตรวจ JWT ของแอป แล้วบังคับ HTTPS ที่ Cloudflare',
     'กลับมากด “ตรวจสถานะ” แล้วจึงเลือกโหมดนี้'
   ];
 
@@ -210,7 +210,9 @@
           (device.isCurrent ? ' <span class="pill ok">(เครื่องนี้)</span>' : '') + '</div>' +
           '<div class="device-meta">ใช้งานล่าสุด: ' + esc(app.formatRelative(device.lastUsedAt)) + '</div></div>' +
           '<div class="spacer"></div>' +
-          '<button type="button" class="danger quiet small" data-revoke-device="' + esc(device.id) + '">เพิกถอนสิทธิ์</button>' +
+          (canManage || device.isCurrent
+            ? '<button type="button" class="danger quiet small" data-revoke-device="' + esc(device.id) + '">เพิกถอนสิทธิ์</button>'
+            : '') +
           '</li>';
       }).join('') + '</ul>'
       : '<p class="empty">ยังไม่มีอุปกรณ์ที่จับคู่ไว้</p>';
@@ -273,7 +275,6 @@
     var providers = providerEntries(app);
     // Owner decision: the three data-source paths are editable on the PC only.
     var canEditPaths = app.canManage();
-    var pathReadonly = canEditPaths ? '' : ' readonly aria-readonly="true"';
     return '<section aria-labelledby="settingsTitle">' +
       '<div class="section-title"><h2 id="settingsTitle">การตั้งค่า</h2></div>' +
 
@@ -283,12 +284,12 @@
       (canEditPaths ? '' : '<p class="hint">ไฟล์แหล่งข้อมูลทั้งสามเปลี่ยนได้เฉพาะบนเครื่องคอมหลักเท่านั้น</p>') +
       '<form data-settings-form novalidate>' +
       '<div class="settings-grid">' +
-      '<label class="field wide"><span>ไฟล์รายการตัวเลือก</span>' +
-      '<input name="optionsPath" dir="ltr" value="' + esc(settings.optionsPath || '') + '" placeholder="%USERPROFILE%\\.orca\\bots\\sunday\\data\\departments.json"' + pathReadonly + '></label>' +
+      (canEditPaths ? '<label class="field wide"><span>ไฟล์รายการตัวเลือก</span>' +
+      '<input name="optionsPath" dir="ltr" value="' + esc(settings.optionsPath || '') + '" placeholder="%USERPROFILE%\\.orca\\bots\\sunday\\data\\departments.json"></label>' +
       '<label class="field"><span>ไฟล์เกณฑ์โควตา</span>' +
-      '<input name="sundayThresholdsPath" dir="ltr" value="' + esc(settings.sundayThresholdsPath || '') + '"' + pathReadonly + '></label>' +
+      '<input name="sundayThresholdsPath" dir="ltr" value="' + esc(settings.sundayThresholdsPath || '') + '"></label>' +
       '<label class="field"><span>ไฟล์ผลอ่านโควตาล่าสุด</span>' +
-      '<input name="sundayLatestReadingPath" dir="ltr" value="' + esc(settings.sundayLatestReadingPath || '') + '"' + pathReadonly + '></label>' +
+      '<input name="sundayLatestReadingPath" dir="ltr" value="' + esc(settings.sundayLatestReadingPath || '') + '"></label>' : '') +
       '<label class="field"><span>ค่ายของผู้ประสาน</span><select name="coordinatorProvider">' +
       coordinatorOptions(app, settings.coordinatorProvider) + '</select></label>' +
       '</div>' +
@@ -405,12 +406,13 @@
         var form = event.target.closest('[data-settings-form]');
         if (!form) return;
         event.preventDefault();
-        app.saveSettings({
-          optionsPath: form.elements.optionsPath.value.trim(),
-          sundayThresholdsPath: form.elements.sundayThresholdsPath.value.trim(),
-          sundayLatestReadingPath: form.elements.sundayLatestReadingPath.value.trim(),
-          coordinatorProvider: form.elements.coordinatorProvider.value
-        });
+        var patch = { coordinatorProvider: form.elements.coordinatorProvider.value };
+        if (app.canManage()) {
+          patch.optionsPath = form.elements.optionsPath.value.trim();
+          patch.sundayThresholdsPath = form.elements.sundayThresholdsPath.value.trim();
+          patch.sundayLatestReadingPath = form.elements.sundayLatestReadingPath.value.trim();
+        }
+        app.saveSettings(patch);
       };
     }
   };

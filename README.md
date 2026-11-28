@@ -47,8 +47,9 @@ npm run tauri:build          # release build (เปิด updater artifacts; �
 สคริปต์ `tauri:build` ตั้ง `RUSTFLAGS=--remap-path-prefix=<USERPROFILE>=/build` ให้อัตโนมัติ
 เพื่อไม่ให้ path ของเจ้าของติดไปในไบนารี และจะไม่ทำงานถ้าไม่ได้ตั้ง `TAURI_SIGNING_PRIVATE_KEY`
 
-โปรแกรมจะตรวจ `node.exe` เวอร์ชัน >= 22 ก่อนเริ่มทำงาน และแจ้งเป็น Dialog ภาษาไทยพร้อมลิงก์
-<https://nodejs.org/> หากไม่พบหรือเวอร์ชันเก่าเกินไป (ไม่ปิดเงียบ)
+โปรแกรม Windows ใช้ Node.js 22 ขึ้นไปจากตำแหน่งติดตั้งเริ่มต้นใน Program Files.
+หากไม่พบ Node หรือไฟล์เซิร์ฟเวอร์ในชุดติดตั้งไม่ครบ จะมี Dialog ภาษาไทยแจ้งวิธีแก้.
+ชุดติดตั้งรวม [ประกาศลิขสิทธิ์ Project Nayuki](THIRD_PARTY_NOTICES.txt) สำหรับตัวสร้าง QR Code.
 
 ข้อมูลของโปรแกรม Windows อยู่ที่ `%USERPROFILE%\.orca\console-data\` และจะไม่ถูกลบเมื่ออัปเดต
 ส่วนโฟลเดอร์ `data/` ใช้เมื่อรันจากซอร์สในโหมด Web
@@ -59,9 +60,10 @@ npm run tauri:build          # release build (เปิด updater artifacts; �
 
 1. **Tailscale Funnel (ค่าเริ่มต้นที่แนะนำ)** — เปิดลิงก์ HTTPS สาธารณะผ่าน Tailscale โดยไม่ต้องติดตั้ง VPN บนมือถือ
 2. **Tailscale Serve (ส่วนตัว)** — เปิดเฉพาะใน tailnet ของเจ้าของ ต้องล็อกอิน Tailscale ก่อนเข้าถึง
-3. **Cloudflare Tunnel (Named Tunnel + Access)** — ใช้โดเมนส่วนตัวของเจ้าของพร้อม Cloudflare Access
-   (ไม่รองรับ Quick Tunnel / `trycloudflare.com`)
-4. **ปิด (เฉพาะคอมหลัก)** — ไม่เปิดประตูระยะไกลใด ๆ
+3. **Cloudflare Tunnel (Named Tunnel + Access)** — ใช้โดเมนส่วนตัว เปิด Protect with Access ใน connector ให้ตรวจ
+   audience ของ Access app และบังคับ HTTPS ที่ edge. ส่ง Host ของโดเมนเดิมถึง Orca Console.
+   [Cloudflare origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)
+4. **ปิด (เฉพาะคอมหลัก)** — ปิดประตูระยะไกลและปฏิเสธคำขอผ่าน proxy
 
 แอปจะปิดประตูเดิมและยืนยันว่าปิดจริงก่อนเปิดประตูใหม่เสมอ หากตรวจสถานะประตูไม่ได้จะไม่รายงานว่าปิดแล้ว
 และไม่เปิดประตูใหม่
@@ -70,8 +72,8 @@ npm run tauri:build          # release build (เปิด updater artifacts; �
 
 1. บนคอมหลัก เปิด **การตั้งค่า → จับคู่มือถือ** แล้วสแกน QR หรือคัดลอกรหัสจับคู่
 2. รหัสมีอายุ 10 นาที ใช้ได้ครั้งเดียว และเก็บเฉพาะ hash บนเครื่อง
-3. มือถือที่จับคู่จะได้ per-device pass (เก็บเฉพาะ SHA-256 hash ใน `devices.json`) และคงสถานะจนกว่าจะเพิกถอน
-4. เพิกถอนรายเครื่องหรือทั้งหมดได้จากหน้าการตั้งค่า และมีผลทันที
+3. มือถือที่จับคู่จะได้ per-device pass (เก็บเฉพาะ SHA-256 hash ใน `devices.json`). การออกจากระบบเพิกถอน pass ทันที.
+4. คอมหลักเพิกถอนอุปกรณ์รายเครื่องหรือทั้งหมดได้. มือถือที่ใช้ per-device pass เพิกถอนเครื่องของตนเองได้.
 5. ใช้รหัสผ่านสำรองพร้อมตัวเลือก "จำ 30 วัน" ได้เช่นกัน
 
 เมื่อเปลี่ยนรหัสผ่านพร้อมตัวเลือก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย" การเปลี่ยนแปลงจะเป็นแบบ
@@ -94,7 +96,8 @@ all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจ
 - โปรแกรม Windows: `%USERPROFILE%\.orca\console-data\`
 - ไฟล์สำคัญ: `settings.json`, `profiles/`, `active-profile.json`, `sessions.json`, `devices.json`
 
-`exportBackup()` ไม่รวม `sessions.json` และ `devices.json` เด็ดขาด
+ไฟล์สำรองตัด `sessions.json` และ `devices.json` ออก. เส้นทางแหล่งข้อมูลแสดงและแก้ไขได้บนคอมหลัก
+และจะถูกตัดออกจาก state และไฟล์สำรองที่เปิดจากระยะไกล.
 
 ## Owner: signing a release
 

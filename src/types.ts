@@ -147,6 +147,8 @@ export interface Profile {
   departments: Record<string, DepartmentProfile>;
 }
 
+export const SOURCE_PATH_FIELDS = ['optionsPath', 'sundayThresholdsPath', 'sundayLatestReadingPath'] as const;
+
 export interface Settings {
   schemaVersion: 2;
   optionsPath: string;
