@@ -10,6 +10,7 @@
 pub mod server_manager;
 mod tray;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+#[cfg(not(windows))]
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
@@ -316,20 +318,43 @@ fn desktop_prompt_update_check(app: AppHandle) {
     prompt_update_check(app);
 }
 
+/// เปิดโฟลเดอร์ข้อมูลด้วย File Explorer
+///
+/// Windows: ห้ามใช้ `app.opener().open_path()` (tauri-plugin-opener 2.7.3 -> open 5.4.5)
+/// เพราะ `shell_open_folder()` เรียก `CoInitialize` + `SHOpenFolderAndSelectItems`
+/// บน thread ที่ไม่มี message pump ทำให้ค้างตลอดกาล (>12 วินาที), ไม่เปิด Explorer
+/// และกิน blocking thread หนึ่งตัวต่อการกดหนึ่งครั้ง (ดู review round 3 ข้อ 1)
+///
+/// จึงสั่ง `explorer.exe <โฟลเดอร์>` ตรงๆ แบบไม่รอผล: explorer.exe จะส่งงานให้ shell
+/// แล้วจบเอง (ปกติ exit code 1) ถ้าไป `.wait()` จะค้างโดยไม่จำเป็น
+#[cfg(windows)]
+fn open_directory(_app: &AppHandle, data_dir: &Path) -> Result<(), String> {
+    let dir = server_manager::simplify_path(data_dir);
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))
+}
+
+/// เปิดโฟลเดอร์ข้อมูลด้วยตัวช่วยของ Tauri (เฉพาะแพลตฟอร์มที่ไม่ใช่ Windows)
+#[cfg(not(windows))]
+fn open_directory(app: &AppHandle, data_dir: &Path) -> Result<(), String> {
+    app.opener()
+        .open_path(data_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))
+}
+
 #[tauri::command]
 async fn desktop_open_data_dir(app: AppHandle) -> Result<(), String> {
-    // ต้องไม่รันบน main/WebView2 STA thread: `open_path` เรียก COM/ShellExecuteW
-    // และถ้ารันบน UI thread จะ deadlock จน IPC ทั้งหมดค้าง (ดู review round 2 ข้อ 1)
+    // async เพื่อไม่ให้งานนี้กิน main/WebView2 STA thread (ดู review round 2 ข้อ 1)
     let data_dir = server_manager::resolve_data_dir();
-    tauri::async_runtime::spawn_blocking(move || {
-        std::fs::create_dir_all(&data_dir)
-            .map_err(|error| format!("สร้างโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?;
-        app.opener()
-            .open_path(data_dir.to_string_lossy().to_string(), None::<&str>)
-            .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))
-    })
-    .await
-    .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("สร้างโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?;
+    open_directory(&app, &data_dir)
 }
 
 /// ตรวจหาอัปเดตแบบมี Dialog ภาษาไทย (ใช้จากเมนู System Tray)

@@ -488,12 +488,21 @@ pub fn listening_port_owner(port: u16) -> PortOwner {
     let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
     let rows =
         unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+    // ต้องตรวจทั้งพอร์ตและ local address: พอร์ตเดียวกันอาจมีแถวของ interface อื่น
+    // (เช่น 192.168.x.x) อยู่ก่อนแถว loopback ในตาราง ถ้าดูแค่พอร์ตจะคืน PID ผิด
+    const LOOPBACK_V4: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
+    const ANY_V4: u32 = 0;
     for row in rows {
         // dwLocalPort เก็บแบบ network byte order ใน 16 บิตล่าง
         let local_port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
-        if local_port == port {
-            return PortOwner::Owned(row.dwOwningPid);
+        if local_port != port {
+            continue;
         }
+        // dwLocalAddr ก็เป็น network byte order เช่นกัน (127.0.0.1 -> [127, 0, 0, 1])
+        if row.dwLocalAddr != LOOPBACK_V4 && row.dwLocalAddr != ANY_V4 {
+            continue;
+        }
+        return PortOwner::Owned(row.dwOwningPid);
     }
     PortOwner::Missing
 }
@@ -864,6 +873,57 @@ mod tests {
         assert_eq!(
             listening_port_owner(port),
             PortOwner::Owned(std::process::id())
+        );
+        drop(listener);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn listening_port_owner_accepts_wildcard_listener() {
+        // 0.0.0.0 คือ wildcard address ที่ต้องถือว่าเป็นเจ้าของพอร์ตได้เช่นกัน
+        let listener = TcpListener::bind(("0.0.0.0", 0)).expect("bind wildcard listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        assert_eq!(
+            listening_port_owner(port),
+            PortOwner::Owned(std::process::id())
+        );
+        drop(listener);
+    }
+
+    /// regression: พอร์ตเดียวกันแต่ผูกกับ interface ที่ไม่ใช่ loopback (เช่น LAN IP)
+    /// ต้องไม่ถูกมองว่าเป็นเจ้าของพอร์ต loopback แม้จะอยู่แถวก่อนในตาราง TCP
+    #[test]
+    #[cfg(windows)]
+    fn listening_port_owner_ignores_non_loopback_listeners() {
+        // หา IPv4 ของ interface จริงจาก routing table (ไม่ hardcode IP ใดๆ)
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind udp probe");
+        if probe.connect("192.0.2.1:9").is_err() {
+            eprintln!("skip: no route to discover a non-loopback address");
+            return;
+        }
+        let Ok(local) = probe.local_addr() else {
+            eprintln!("skip: cannot read local address");
+            return;
+        };
+        let std::net::IpAddr::V4(address) = local.ip() else {
+            eprintln!("skip: no non-loopback IPv4 interface");
+            return;
+        };
+        if address.is_loopback() || address.is_unspecified() {
+            eprintln!("skip: no non-loopback IPv4 interface");
+            return;
+        }
+        let Ok(listener) = TcpListener::bind((address, 0)) else {
+            eprintln!("skip: cannot bind the non-loopback interface");
+            return;
+        };
+        let port = listener.local_addr().expect("local addr").port();
+
+        assert_eq!(
+            listening_port_owner(port),
+            PortOwner::Missing,
+            "a listener on a non-loopback interface must not own the loopback port"
         );
         drop(listener);
     }
