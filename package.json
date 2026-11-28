@@ -11,7 +11,7 @@
     "start": "npm run build && node dist/server.js",
     "test": "npm run test:all",
     "test:all": "npm run build && node --test dist/app.test.js dist/store.test.js dist/adapters/adapters.test.js dist/server-v2.test.js",
-    "tauri:dev": "tauri dev",
+    "tauri:dev": "cargo tauri dev",
     "tauri:build": "npm run build && node scripts/tauri-build.mjs",
     "tauri:build:unsigned": "npm run build && node scripts/tauri-build.mjs --unsigned"
   },

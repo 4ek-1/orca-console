@@ -4,6 +4,12 @@ Orca Console คือหน้าจัดการทีมเอเจนต�
 มีทั้งหน้าเว็บและโปรแกรม Windows (Tauri) พร้อมระบบจับคู่มือถือและช่องทางเข้าถึงระยะไกล 4 โหมด
 โดยข้อมูลทั้งหมดเก็บไว้ในเครื่อง ไม่มีเซิร์ฟเวอร์ภายนอก
 
+## เอกสารสำหรับผู้พัฒนาต่อ
+
+- [docs/HANDBOOK.md](docs/HANDBOOK.md) — คู่มือระบบจริง (โครงสร้าง, data flow, data dir, กฎความปลอดภัย, รัน/ทดสอบ/build)
+- [.agents/skills/orca-console/SKILL.md](.agents/skills/orca-console/SKILL.md) — AI skill สำหรับทำงานใน repo นี้
+- [AGENTS.md](AGENTS.md) — กติกาบังคับ: ทุกการแก้โค้ดต้องอัปเดต HANDBOOK และ skill เมื่อข้อมูลเดิมผิด
+
 ## สิ่งที่ต้องมี
 
 - **Node.js >= 22 LTS** ดาวน์โหลดจาก <https://nodejs.org/>
@@ -32,6 +38,7 @@ npm run test:all
 
 ```sh
 npm install
+npm run build                # ครั้งแรก/หลังแก้ src/ เพื่อให้มี dist/server.js
 npm run tauri:dev            # โหมดพัฒนา
 npm run tauri:build:unsigned # build ท้องถิ่น (ไม่สร้าง updater artifacts และไม่ต้องมี signing key)
 npm run tauri:build          # release build (เปิด updater artifacts; ต้องมี signing key)

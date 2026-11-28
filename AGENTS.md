@@ -1,0 +1,65 @@
+# AGENTS.md — working rules for Orca Console
+
+This file applies to every person or AI agent (Claude, Codex, OpenCode, Cursor, …) that changes this repository.
+
+## Read first
+
+1. [`docs/HANDBOOK.md`](docs/HANDBOOK.md) — how the real system works (structure, data flow, data dir,
+   security rules, run/test/build/release, known work).
+2. [`.agents/skills/orca-console/SKILL.md`](.agents/skills/orca-console/SKILL.md) — the short AI skill for this repo.
+3. The actual files you are going to touch. `docs/design/` is background only; if the code and the design
+   disagree, follow the code and list the difference in the handbook.
+
+## Mandatory documentation update rule
+
+**Every code change must update `docs/HANDBOOK.md` and `.agents/skills/orca-console/SKILL.md`
+whenever they become wrong, in the same commit.**
+
+- Behaviour, contract, route, data file, security rule, command or known-issue change
+  → update `docs/HANDBOOK.md` (and the skill if its short instructions are affected).
+- User-visible behaviour change → update `README.md`.
+- Contract/behaviour change → update the relevant design doc:
+  `docs/design/01-architecture.md`, `03-implementation-plan.md`, `04-acceptance-criteria.md`.
+- A change that leaves both documents still correct does not need a fake edit, but update the
+  “known work / differences” sections whenever a listed item is fixed or a new one is found.
+
+A pull request that changes behaviour but not the handbook/skill is incomplete.
+
+## Before you commit
+
+```sh
+npm test
+cd src-tauri && cargo test
+```
+
+If you touched the server or the desktop shell, also run a smoke test with a temporary data dir:
+set `DATA_DIR` to a folder outside the repo and `PORT` to a free port, run `npm start`, and check
+`GET http://127.0.0.1:<port>/api/health` returns `200`.
+
+Also scan the changed files for secrets and personal data: no tokens, private keys, real e-mails,
+real IPs, owner paths, or `%USERPROFILE%` values other than the documented placeholders.
+
+## Security invariants (do not weaken)
+
+- The server always binds `127.0.0.1`; never `0.0.0.0`.
+- Keep Gate 0–3 in `src/server-v2.ts`: Host allowlist, Origin / Sec-Fetch-Site, auth + loopback-only,
+  `application/json` for mutating routes.
+- Keep the PC-only list: `setup`, `pairing/create`, `pairing/pending`, `devices/revoke-all`,
+  `remote-access/mode`, settings fields `remoteAccess`/`server`/`desktop` and the three data-source paths,
+  backup import with settings, the revoke-devices option in change-password, and bulk device revoke in logout.
+- Keep the trusted client-IP rules: rightmost `X-Forwarded-For` for Tailscale modes,
+  `CF-Connecting-IP` only in Cloudflare mode; never trust the left side of a proxy header.
+- Keep rate limiting and lockout: 5 failures in 10 minutes → 15-minute lockout, shared by login and
+  pairing redeem, plus progressive delay and the remote global bucket.
+- Store only hashes: sessions and device passes are SHA-256, pairing codes live in memory as a hash.
+  Never write or log raw tokens/passwords.
+- Backup export must never contain `passwordHash`, `passwordSalt`, `sessions.json` or `devices.json`;
+  import must never overwrite this machine's credentials.
+- External JSON reads go through `validateAllowedReadPath` (allowed roots, `.json` only, no UNC/device
+  paths/symlink escape). Never write to Sunday's files.
+- No secret, key, token, real e-mail, real IP or personal path in the repository or in logs.
+
+## Data
+
+`data/` and `%USERPROFILE%\.orca\console-data` are runtime data, never committed. See
+`docs/HANDBOOK.md` §4 for the precedence of `DATA_DIR` / `ORCA_CONSOLE_DATA_DIR` and the file list.
