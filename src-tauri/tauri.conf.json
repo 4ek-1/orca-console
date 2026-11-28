@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "identifier": "com.orca.console",
   "build": {
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && node scripts/clean-dist-tests.mjs",
     "frontendDist": "../public"
   },
   "app": {
