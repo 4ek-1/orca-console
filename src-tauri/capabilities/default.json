@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "สิทธิ์ขั้นต่ำของ Orca Console (autostart, updater, dialog, opener, clipboard) ส่วน URL ของ Backend บน loopback จะถูกเพิ่มเป็น capability ตอนรันตามพอร์ตจริง",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "autostart:default",
+    "updater:default",
+    "dialog:default",
+    "opener:default",
+    "clipboard-manager:allow-write-text",
+    "allow-desktop-version",
+    "allow-desktop-autostart-get",
+    "allow-desktop-autostart-set",
+    "allow-desktop-check-update",
+    "allow-desktop-install-update",
+    "allow-desktop-prompt-update-check",
+    "allow-desktop-open-data-dir"
+  ]
+}
