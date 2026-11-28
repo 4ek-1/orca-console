@@ -24,10 +24,10 @@ changing-features, known-issues) คู่มือนั้นคือคว�
 ```sh
 npm install
 npm start                 # web: build + node dist/server.js (127.0.0.1:3000, env PORT/DATA_DIR)
-npm run reset-password    # รีเซ็ตรหัสผ่านบนคอมหลักแบบออฟไลน์ (ล้าง sessions, คงมือถือที่จับคู่)
+npm run reset-password    # รีเซ็ตรหัสผ่านบนคอมหลักแบบออฟไลน์ (ต้องปิดเซิร์ฟเวอร์ก่อน; exit 6 ถ้ารันอยู่; ล้าง sessions/pending pairing, คงมือถือที่จับคู่)
 npm run build && npm run tauri:dev   # desktop dev (ต้องมี Rust + VS Build Tools + tauri-cli v2)
-npm test                  # build + node --test 4 ไฟล์ (189 เทสต์)
-cd src-tauri && cargo test           # 30 เทสต์
+npm test                  # build + node --test 4 ไฟล์ (195 เทสต์)
+cd src-tauri && cargo test           # 32 เทสต์
 npm run tauri:build:unsigned   # local installer, no signing key
 npm run tauri:build            # signed release, needs TAURI_SIGNING_PRIVATE_KEY
 ```
@@ -43,17 +43,17 @@ Smoke test แบบไม่แตะข้อมูลจริง: ตั้�
 - PC-only: `setup`, `auth/pc-policy`, `pairing/create`, `pairing/pending`, `devices/revoke-all`, `remote-access/mode`,
   ฟิลด์ `auth`/path/remote/server/desktop ของ settings, backup import ที่มี settings, การเพิกถอน pass ของอุปกรณ์อื่น,
   ตัวเลือกเพิกถอนอุปกรณ์ใน change-password, bulk device revoke ใน logout
-- **Zero HTTP / Zero WebView IPC password reset:** ห้ามเพิ่ม HTTP route หรือ Tauri IPC command สำหรับรีเซ็ตรหัสผ่าน — ทำได้เฉพาะผ่าน Native System Tray (`MENU_RESET_PASSWORD`) หรือ `npm run reset-password` เท่านั้น (ล้าง `sessions.json`, คง `devices.json`, คืนค่า `requirePasswordOnPc = true`, cooldown 60 วิ / 3 ใน 15 นาที, audit ลง `security-audit.jsonl`)
+- **Zero HTTP / Zero WebView IPC password reset:** ห้ามเพิ่ม HTTP route หรือ Tauri IPC command สำหรับรีเซ็ตรหัสผ่าน — ทำได้เฉพาะผ่าน Native System Tray (`MENU_RESET_PASSWORD`, หยุด backend ก่อนแล้วรีสตาร์ตกลับบนพอร์ตเดิม) หรือ `npm run reset-password` แบบออฟไลน์ (ใช้ `DATA_DIR` > `ORCA_CONSOLE_DATA_DIR` > `./data`, ยึด `server.lock` และออกด้วย exit `6` หาก backend ยังรันอยู่; ล้าง `sessions.json` และ `pending-pairing.json`, คง `devices.json`, คืนค่า `requirePasswordOnPc = true`, cooldown 60 วิ / 3 ใน 15 นาที ผ่าน `security-audit.jsonl` แบบ fail-safe + คงประวัติในหน้าต่าง 15 นาทีเมื่อ rotate)
 - คำขอ proxy ต้องผ่าน Gate 0 ตาม mode + HTTPS + hostname; `off` และ proxy ที่ยืนยันไม่ได้ตอบ `403`.
   Tailscale ใช้ rightmost `X-Forwarded-For`; Cloudflare ใช้ `CF-Connecting-IP` ก่อน แล้วค่อยใช้ hop ขวาสุด.
   Cloudflare ต้องเปิด Protect with Access ใน connector ให้ตรวจ audience ของแอป และบังคับ HTTPS ที่ edge.
-- Rate limit/login+pairing+change-password+pc-policy: 5 ครั้งใน 10 นาที → ล็อก 15 นาที (+ progressive delay, bucket ระยะไกล)
-- เก็บเฉพาะ hash: session/device token เป็น SHA-256, pairing code เก็บ hash ในหน่วยความจำ,
+- Rate limit/login+pairing+change-password+pc-policy: 5 ครั้งใน 10 นาที → ล็อก 15 นาที (+ progressive delay, bucket ระยะไกล); `POST /api/auth/pc-policy` ปฏิเสธ ON→OFF เมื่อยังไม่มีรหัสผ่าน (`PASSWORD_NOT_SET`) ภายใน `settings.lock`
+- เก็บเฉพาะ hash: session/device token และ `pending-pairing.json` เก็บเฉพาะ SHA-256 hash,
   ห้าม log/เขียน raw token หรือรหัสผ่าน
-- Backup export ห้ามมี `passwordHash`/`passwordSalt`/`sessions.json`/`devices.json`/`security-audit.jsonl`.
+- Backup export ห้ามมี `passwordHash`/`passwordSalt`/`sessions.json`/`devices.json`/`pending-pairing.json`/`security-audit.jsonl`.
   Remote state/settings/backup ตัด source paths ออก. Settings patch ระยะไกลทิ้งฟิลด์ path ทั้งสาม.
   Import คง credential, `auth.requirePasswordOnPc`, โหมดและค่าประตูที่เปิดอยู่ รวมถึง paths ที่ไม่มีในไฟล์สำรอง.
-- Setup, การเปลี่ยนรหัสผ่าน, `setRequirePasswordOnPc`, `resetPassword`, การตรวจ credential ก่อนออก session และการเขียน settings ใช้คิว `settings.json` + cross-process `settings.lock`
+- `init` migration, setup, การเปลี่ยนรหัสผ่าน, `setRequirePasswordOnPc`, `resetPassword`, การตรวจ credential ก่อนออก session และการเขียน settings ใช้คิว `settings.json` + cross-process `settings.lock` (เก็บ PID + กู้ stale lock เมื่อโปรเซสเจ้าของตาย)
   ร่วมกันต่อ DATA_DIR. การออก session ที่ยืนยันรหัสเดิมแข่งกับการเปลี่ยนรหัสผ่านหรือรีเซ็ตต้องถูกปฏิเสธหลัง revoke.
 - Logout ปกติเพิกถอน per-device pass ของผู้เรียกบน server. ผู้เรียกระยะไกลใช้ pass ของตนเพื่อเพิกถอนเครื่องตนเองได้.
 - change-password ที่ติ๊ก `signOutAllDevices`: ออกจากระบบทุกเครื่องรวมผู้เรียก ไม่สร้างเซสชันใหม่

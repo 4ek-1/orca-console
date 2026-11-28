@@ -183,27 +183,20 @@
     function done(ok) {
       App.toast(ok ? 'คัดลอกแล้ว' : 'คัดลอกไม่สำเร็จ — กรุณาคัดลอกด้วยตนเอง', ok ? 'ok' : 'danger');
     }
-    if (global.navigator && global.navigator.clipboard && typeof global.navigator.clipboard.writeText === 'function' && global.isSecureContext !== false) {
-      global.navigator.clipboard.writeText(value).then(function () { done(true); }).catch(function () { fallback(); });
-      return;
-    }
-    fallback();
-    function fallback() {
-      try {
-        var area = document.createElement('textarea');
-        area.value = value;
-        area.setAttribute('readonly', 'readonly');
-        area.style.position = 'fixed';
-        area.style.opacity = '0';
-        document.body.appendChild(area);
-        area.select();
-        area.setSelectionRange(0, value.length);
-        var ok = document.execCommand('copy');
-        area.remove();
-        done(ok);
-      } catch (error) {
-        done(false);
-      }
+    try {
+      var area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', 'readonly');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      area.setSelectionRange(0, value.length);
+      var ok = document.execCommand('copy');
+      area.remove();
+      done(ok);
+    } catch (error) {
+      done(false);
     }
   };
 

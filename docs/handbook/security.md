@@ -83,31 +83,30 @@ Gate 0 ตรวจคำขอ loopback ที่มี proxy header ก่อ�
 ใช้ limiter เดียวร่วมกันทั้ง `POST /api/login`, `POST /api/pairing/redeem`, การตรวจรหัสผ่านเดิมของ
 `POST /api/change-password` และการปิดการถามรหัสผ่านบนคอมใน `POST /api/auth/pc-policy` (`src/rate-limit.ts`; handler อยู่ `src/routes.ts`):
 
-- `change-password` และ `pc-policy` (เมื่อเปลี่ยน `true → false` ขณะมีรหัสผ่าน) ตรวจ lockout ก่อนตรวจรหัส (`rateLimiter.check`), บันทึก failure + progressive delay
-  เมื่อ `INVALID_CURRENT_PASSWORD`, และล้างสถานะเมื่อสำเร็จ
+- `change-password` และ `pc-policy` (ทุกคำขอที่เปลี่ยนเป็น `false`/OFF) ตรวจ lockout ก่อนตรวจรหัส (`rateLimiter.check`) และผ่าน `ScryptSemaphore` ร่วมกัน; หากยังไม่มีรหัสผ่านจะปฏิเสธด้วย `PASSWORD_NOT_SET` (`400`), หากกรอกรหัสผิดจะบันทึก failure + progressive delay (`INVALID_CURRENT_PASSWORD`), และล้างสถานะเมื่อสำเร็จ
 - หน้าต่างนับผลล้มเหลว: **10 นาที**
 - ครบ **5 ครั้ง** ในหน้าต่าง → ล็อก key นั้น **15 นาที** (ตอบ `429` + `Retry-After`)
 - ครั้งที่ 3 และ 4 ของชุด มี progressive delay **1,000 ms** และ **3,000 ms**
 - request ที่มาจากระยะไกล (`isRemote`) ยังมี bucket รวม: 15 ครั้งใน 10 นาที → ล็อกทั้ง bucket 10 นาที
 - การยืนยันตัวตนสำเร็จ (login / pairing / change-password / pc-policy) ล้างสถานะ key นั้น
 - scrypt ถูกจำกัดให้รันพร้อมกันไม่เกิน 2 งาน (`ScryptSemaphore`) เกินแล้วตอบ `429`
-- `Store.resetPassword` มี rate limit แยกผ่าน `security-audit.jsonl`: เว้นระยะขั้นต่ำ **60 วินาที** (`RESET_COOLDOWN_MS`) และไม่เกิน **3 ครั้งใน 15 นาที** (`RESET_MAX_PER_WINDOW` / `RESET_WINDOW_MS`)
+- `Store.resetPassword` มี rate limit แยกผ่าน `security-audit.jsonl`: เว้นระยะขั้นต่ำ **60 วินาที** (`RESET_COOLDOWN_MS`) และไม่เกิน **3 ครั้งใน 15 นาที** (`RESET_MAX_PER_WINDOW` / `RESET_WINDOW_MS`) — อ่านแบบ fail-safe (`AUDIT_UNAVAILABLE` เมื่ออ่านไม่ได้หรือบรรทัดเสียหาย โดยไม่แตะ `settings.json`/`sessions.json`), เขียนแบบ fail-safe ใต้ `settings.lock` (หากเขียน audit ล้มเหลวจะ rollback `settings.json` และคืนค่า `sessions.json` พร้อมคืน `AUDIT_WRITE_FAILED`), และเมื่อ rotate ที่เพดาน 500 บรรทัดจะ **คงรายการ `password_reset` ที่สำเร็จและยังอยู่ในหน้าต่าง 15 นาทีไว้เสมอ**
 
 ห้ามลดจำนวนครั้ง/เวลาล็อกโดยไม่แก้ docs และเทสต์ (`server-v2.test.ts`, `store.test.ts`)
 
 ## 5. รหัสผ่าน / session / device / pairing / รีเซ็ตรหัสผ่าน
 
-- รหัสผ่าน: 8–128 ตัวอักษร, scrypt (async) + salt 16 ไบต์, hash 64 ไบต์, เปลี่ยนแปลงใต้คิว settings + cross-process `settings.lock`, เปรียบเทียบแบบ timing-safe
-- ตัวเลือก **“ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก”** (`settings.auth.requirePasswordOnPc`): ค่าเริ่มต้น `true` (ON); เปลี่ยนได้เฉพาะ PC ผ่าน `POST /api/auth/pc-policy`; ปิดต้องยืนยันรหัสเดิม; เปิดกลับจาก `loopback-bypass` คืน `requiresLogin: true` โดยไม่สร้าง cookie ใหม่; Gate 0–3 ยังบังคับครบ 100% แม้ปิดรหัสบนคอม และระยะไกลไม่เคยได้ bypass
-- **รีเซ็ตรหัสผ่านบนคอมหลัก (Zero HTTP & Zero WebView IPC):** ไม่มี HTTP endpoint ใน `API_ROUTES` และไม่มี Tauri IPC command ใน `REMOTE_PERMISSIONS` / `build.rs` — ทำได้เฉพาะผ่าน System Tray (`"รีเซ็ตรหัสผ่าน…"`) + Native Warning Yes/No Dialog หรือ `npm run reset-password` ใน Terminal เท่านั้น. `Store.resetPassword` ทำงานแบบ all-or-nothing (R1 rollback กู้รหัสเดิม + `requirePasswordOnPc`), ล้าง `sessions.json` ทั้งหมด, คืนค่า `auth.requirePasswordOnPc = true`, **ไม่แตะ `devices.json`** (คงมือถือที่จับคู่ไว้ตามคำตัดสินเจ้าของ D5), และบันทึกเฉพาะ metadata ลง `security-audit.jsonl` (สูงสุด 500 รายการ; ไม่มีรหัส/hash/token/path/IP จริง)
+- รหัสผ่าน: 8–128 ตัวอักษร, scrypt (async) + salt 16 ไบต์, hash 64 ไบต์, เปลี่ยนแปลงใต้คิว settings + cross-process `settings.lock` (บันทึก PID เจ้าของและกู้ stale lock เฉพาะเมื่อโปรเซสเจ้าของตายจริงเท่านั้น), เปรียบเทียบแบบ timing-safe
+- ตัวเลือก **“ต้องใช้รหัสผ่านเมื่อเปิดบนเครื่องคอมหลัก”** (`settings.auth.requirePasswordOnPc`): ค่าเริ่มต้น `true` (ON); เปลี่ยนได้เฉพาะ PC ผ่าน `POST /api/auth/pc-policy`; การเปลี่ยนจริงจาก `ON → OFF` **ปฏิเสธเมื่อยังไม่มีรหัสผ่าน (`PASSWORD_NOT_SET`) ภายใน `settings.lock`** และเมื่อมีรหัสผ่านต้องยืนยันรหัสเดิมใต้ shared rate limit/semaphore; เปิดกลับจาก `loopback-bypass` คืน `requiresLogin: true` โดยไม่สร้าง cookie ใหม่; Gate 0–3 ยังบังคับครบ 100% แม้ปิดรหัสบนคอม และระยะไกลไม่เคยได้ bypass
+- **รีเซ็ตรหัสผ่านบนคอมหลัก (Zero HTTP & Zero WebView IPC):** ไม่มี HTTP endpoint ใน `API_ROUTES` และไม่มี Tauri IPC command ใน `REMOTE_PERMISSIONS` / `build.rs` — ทำได้เฉพาะผ่าน System Tray (`"รีเซ็ตรหัสผ่าน…"`) + Native Warning Yes/No Dialog หรือ `npm run reset-password` ใน Terminal เท่านั้น. ฝั่ง backend (`startServerV2`) ถือ `server.lock` ตลอดช่วงที่รัน และ `npm run reset-password` ต้องยึดสิทธิ์ออฟไลน์ผ่าน `server.lock` ก่อนรีเซ็ต (หาก backend ยังเปิดอยู่จะปฏิเสธด้วย exit code `6` เพื่อป้องกันโปรเซสที่รันอยู่เขียนทับ snapshot เก่าหลังรีเซ็ต; ส่วน System Tray จะหยุด child backend ก่อนรัน CLI แล้วสตาร์ตกลับบนพอร์ตที่ฟังอยู่เดิม). `Store.resetPassword` ทำงานแบบ all-or-nothing (rollback กู้รหัสเดิม + `requirePasswordOnPc` + `sessions.json` หากขั้นหลังล้มเหลว), ล้าง `sessions.json` และ `pending-pairing.json` ทั้งหมด, คืนค่า `auth.requirePasswordOnPc = true`, **ไม่แตะ `devices.json`** (คงมือถือที่จับคู่ไว้ตามคำตัดสินเจ้าของ D5), และบันทึกเฉพาะ metadata ลง `security-audit.jsonl` (สูงสุด 500 รายการ; คงประวัติรีเซ็ตในหน้าต่าง 15 นาทีไว้เมื่อ rotate; ไม่มีรหัส/hash/token/path/IP จริง)
 - Session: token สุ่ม 32 ไบต์ base64url, เก็บเฉพาะ SHA-256 ใน `sessions.json`,
   อายุ 7 วัน หรือ 30 วันเมื่อ `rememberMe`. การออก session ตรวจ hash/salt ที่ยืนยันอีกครั้ง
-  ในคิว settings เดียวกับการเปลี่ยนรหัสและล้าง session. ถ้าการเปลี่ยนรหัสเสร็จก่อน คำขอที่ยืนยันรหัสเดิมออก session ไม่ได้.
+  ในคิว settings เดียวกับการเปลี่ยนรหัสและล้าง session. ถ้าการเปลี่ยนรหัสหรือรีเซ็ตเสร็จก่อน คำขอที่ยืนยันรหัสเดิมออก session ไม่ได้.
 - Device (per-device pass): token สุ่ม 32 ไบต์, เก็บเฉพาะ SHA-256 ใน `devices.json`,
   cookie อายุ 365 วัน, อัปเดต `lastUsedAt` แบบ throttle ≥ 5 นาที. อายุ pass ฝั่ง server อยู่ใน [`known-issues.md`](./known-issues.md).
 - Pairing code: 120-bit (15 ไบต์) เข้ารหัส Crockford Base32 = 24 ตัว, แสดงเป็นกลุ่ม 4 ตัว,
-  อายุ 10 นาที, ใช้ได้ครั้งเดียว, เก็บเฉพาะ hash ในหน่วยความจำ (ไม่ลงดิสก์),
-  แลกแบบ synchronous/atomic ก่อนออก token
+  อายุ 10 นาที, ใช้ได้ครั้งเดียว, เก็บเฉพาะ SHA-256 hash และเวลาหมดอายุใน `pending-pairing.json` (ไม่เก็บ raw code และไม่รวมใน backup),
+  แลกแบบ atomic ก่อนออก token และถูกลบข้ามโปรเซสเมื่อ redeem/cancel/resetPassword
 - Cookie `orca_session`: `HttpOnly; SameSite=Strict; Path=/` และเพิ่ม `Secure` เมื่อ request เป็น HTTPS
   (ตรวจ `socket.encrypted` หรือผลการตรวจ proxy ใน §3)
 - ห้ามเก็บ raw token/password ลงดิสก์หรือ log
@@ -128,7 +127,7 @@ Gate 0 ตรวจคำขอ loopback ที่มี proxy header ก่อ�
 
 ## 7. Backup
 
-- export ตัด `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` และ `security-audit.jsonl` ออกเสมอ
+- export ตัด `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json`, `pending-pairing.json` และ `security-audit.jsonl` ออกเสมอ
 - export ระยะไกลตัด source paths และ `activeProfile.sources` ออกด้วย. การนำไฟล์นี้เข้าบนคอมหลักคงค่า paths ที่ไฟล์ไม่ได้ระบุ.
 - import **ห้ามเขียนทับ credential ของเครื่องนี้** ไม่ว่าไฟล์จะแนบมาแบบใด และ **คงค่า `auth.requirePasswordOnPc` ของเครื่องนี้ไว้เสมอ**
 - import คง `remoteAccess.mode` และค่าของประตูที่เปิดใช้งาน เพื่อรักษา host ที่ Gate 0 ใช้ตรวจ proxy. การอ่านค่าปัจจุบัน

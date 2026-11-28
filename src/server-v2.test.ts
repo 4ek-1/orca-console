@@ -2056,10 +2056,18 @@ test('H4-6/H4-7 settings panel renders PC-only password policy toggle, S4 banner
   assert.match(mobileHtml, /data-pc-password-policy[^>]*disabled/);
   assert.doesNotMatch(mobileHtml, /data-setup-backup-password/);
 
-  // UI files must not use secure-context-only browser APIs like crypto.randomUUID()
-  for (const rel of ['public/app.js', 'public/components/settings-panel.js', 'public/index.html']) {
+  // UI files must not reference secure-context-only browser APIs (plain HTTP loopback must work without them)
+  for (const rel of [
+    'public/app.js',
+    'public/components/settings-panel.js',
+    'public/components/pairing-modal.js',
+    'public/components/qr-svg.js',
+    'public/index.html',
+  ]) {
     const content = fs.readFileSync(path.resolve(rel), 'utf8');
     assert.equal(content.includes('randomUUID'), false, `${rel} must not use crypto.randomUUID()`);
+    assert.equal(content.includes('navigator.clipboard'), false, `${rel} must not use navigator.clipboard`);
+    assert.equal(content.includes('crypto.subtle'), false, `${rel} must not use crypto.subtle`);
   }
 });
 

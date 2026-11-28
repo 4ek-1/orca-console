@@ -22,7 +22,7 @@
 ```sh
 npm install
 npm start                 # web: build + node dist/server.js (127.0.0.1:3000, env PORT/DATA_DIR)
-npm run reset-password    # รีเซ็ตรหัสผ่านบนคอมหลักแบบออฟไลน์ (ล้าง sessions, คงมือถือที่จับคู่)
+npm run reset-password    # รีเซ็ตรหัสผ่านบนคอมหลักแบบออฟไลน์ (ต้องปิดเซิร์ฟเวอร์ก่อน; ล้าง sessions/pending pairing, คงมือถือที่จับคู่)
 npm run build && npm run tauri:dev   # desktop dev
 npm test                  # build + node --test 4 ไฟล์
 cd src-tauri && cargo test

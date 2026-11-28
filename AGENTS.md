@@ -52,16 +52,15 @@ real IPs, owner paths, or `%USERPROFILE%` values other than the documented place
   `remote-access/mode`, settings fields `auth`/`remoteAccess`/`server`/`desktop` and the three data-source paths,
   backup import with settings, the revoke-devices option in change-password, and bulk device revoke in logout.
 - Keep Zero HTTP / Zero WebView IPC password reset: never add an HTTP route or Tauri IPC command to reset the password;
-  reset is allowed only through Native System Tray (`MENU_RESET_PASSWORD`) + Native Dialog or `npm run reset-password`
-  (clears `sessions.json`, keeps `devices.json`, restores `auth.requirePasswordOnPc = true`, enforces 60s cooldown / 3-in-15m limit via `security-audit.jsonl`).
+  reset is allowed only through Native System Tray (`MENU_RESET_PASSWORD`) + Native Dialog (stops backend, resets, restarts on existing port) or offline `npm run reset-password` (requires exclusive `server.lock`, exits `6` if backend is running; clears `sessions.json` and `pending-pairing.json`, keeps `devices.json`, restores `auth.requirePasswordOnPc = true`, enforces 60s cooldown / 3-in-15m limit via fail-safe window-preserving `security-audit.jsonl`).
 - Keep the trusted client-IP rules: rightmost `X-Forwarded-For` for Tailscale modes,
   `CF-Connecting-IP` only in Cloudflare mode; never trust the left side of a proxy header.
 - Keep rate limiting and lockout: 5 failures in 10 minutes → 15-minute lockout, shared by login,
-  pairing redeem, the current-password check in change-password, and turning OFF `auth/pc-policy`, plus progressive delay and
+  pairing redeem, the current-password check in change-password, and turning OFF `auth/pc-policy` (which also rejects ON→OFF when `!hasPassword` inside `settings.lock`), plus progressive delay and
   the remote global bucket.
-- Store only hashes: sessions and device passes are SHA-256, pairing codes live in memory as a hash.
+- Store only hashes: sessions, device passes, and `pending-pairing.json` store SHA-256 hashes only.
   Never write or log raw tokens/passwords.
-- Backup export must never contain `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json` or `security-audit.jsonl`;
+- Backup export must never contain `passwordHash`, `passwordSalt`, `sessions.json`, `devices.json`, `pending-pairing.json` or `security-audit.jsonl`;
   import must never overwrite this machine's credentials or `auth.requirePasswordOnPc`.
 - External JSON reads go through `validateAllowedReadPath` (allowed roots, `.json` only, no UNC/device
   paths/symlink escape). Never write to Sunday's files.
