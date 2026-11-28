@@ -154,7 +154,9 @@ pub fn refresh(app: &AppHandle) {
     let snapshot = server_manager::read_remote_access_snapshot(&server_manager::resolve_data_dir());
     let has_url = snapshot.active_url.is_some();
 
-    let _ = handles.status.set_text(format_status(snapshot.port, &snapshot.mode));
+    let _ = handles
+        .status
+        .set_text(format_status(snapshot.port, &snapshot.mode));
     let _ = handles.copy.set_enabled(has_url);
     let _ = handles.copy.set_text(copy_link_label(has_url));
 

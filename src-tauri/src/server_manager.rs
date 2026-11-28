@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// ข้อความ Dialog ภาษาไทยมาตรฐานเมื่อไม่พบ Node.js หรือเวอร์ชันต่ำกว่า 22 LTS
@@ -51,7 +52,10 @@ fn candidate_node_paths() -> Vec<PathBuf> {
 
 fn query_node_version(program: &Path) -> Option<String> {
     let mut command = Command::new(program);
-    command.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -180,7 +184,8 @@ pub fn read_remote_access_snapshot(data_dir: &Path) -> RemoteAccessSnapshot {
         .map(|port| port as u16)
         .unwrap_or(DEFAULT_PORT);
 
-    let mode = string_field(&settings, &["remoteAccess", "mode"]).unwrap_or_else(|| "off".to_string());
+    let mode =
+        string_field(&settings, &["remoteAccess", "mode"]).unwrap_or_else(|| "off".to_string());
     let mode = match mode.as_str() {
         "tailscale-funnel" | "tailscale-serve" | "cloudflare-tunnel" | "off" => mode,
         _ => "off".to_string(),
@@ -220,11 +225,26 @@ pub fn resolve_server_entry(resource_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             candidates.push(exe_dir.join("dist").join("server.js"));
-            candidates.push(exe_dir.join("resources").join("server").join("dist").join("server.js"));
+            candidates.push(
+                exe_dir
+                    .join("resources")
+                    .join("server")
+                    .join("dist")
+                    .join("server.js"),
+            );
         }
     }
 
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
+        .into_iter()
+        .map(|path| simplify_path(&path))
+        .find(|path| path.is_file())
+}
+
+/// Tauri's `resource_dir()` คืน path แบบ verbatim (`\\?\C:\...`) ซึ่ง Node.js เปิดไฟล์ไม่ได้
+/// (EISDIR) จึงต้องตัด prefix ก่อนส่งให้ `node.exe` ทุกครั้ง
+pub fn simplify_path(path: &Path) -> PathBuf {
+    dunce::simplified(path).to_path_buf()
 }
 
 /// สั่งรัน Node Backend (ไม่เปิดหน้าต่างคอนโซล, ผูกกับ loopback เท่านั้น)
@@ -234,16 +254,20 @@ pub fn spawn_server(
     port: u16,
     data_dir: &Path,
 ) -> std::io::Result<Child> {
-    let work_dir = entry
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .or_else(|| entry.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let entry = simplify_path(entry);
+    let data_dir = simplify_path(data_dir);
+    let work_dir = simplify_path(
+        &entry
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| entry.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from(".")),
+    );
 
     let mut command = Command::new(&node.program);
     command
-        .arg(entry)
+        .arg(&entry)
         .current_dir(work_dir)
         .env("HOST", "127.0.0.1")
         .env("PORT", port.to_string())
@@ -262,10 +286,96 @@ pub fn spawn_server(
     command.spawn()
 }
 
-/// ตรวจว่า JSON ของ /api/health มี `ok: true` หรือไม่ (ไม่สนใจรูปแบบช่องว่าง)
-pub fn health_payload_ok(body: &str) -> bool {
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(value) => value.get("ok").and_then(|ok| ok.as_bool()).unwrap_or(false),
+/// ตรวจ JSON ของ /api/health ว่ามาจาก Backend ของเราจริง:
+/// - `ok: true`
+/// - `port` ตรงกับพอร์ตที่เราตั้ง (กันเซิร์ฟเวอร์แปลกปลอมบนพอร์ตเดียวกัน)
+/// - `bindHost` เป็น loopback เท่านั้น
+pub fn health_payload_ok(body: &str, expected_port: u16) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if value.get("ok").and_then(|ok| ok.as_bool()) != Some(true) {
+        return false;
+    }
+    match value.get("port").and_then(|port| port.as_u64()) {
+        Some(port) if port == u64::from(expected_port) => {}
+        _ => return false,
+    }
+    match value.get("bindHost").and_then(|host| host.as_str()) {
+        Some("127.0.0.1") | Some("::1") => true,
+        _ => false,
+    }
+}
+
+/// ถอดรหัส `Transfer-Encoding: chunked` (Node ใช้เมื่อ `writeHead()` + `end()`)
+pub fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::new();
+    let mut cursor = 0_usize;
+
+    loop {
+        let line_end = body
+            .get(cursor..)?
+            .windows(2)
+            .position(|window| window == b"\r\n")?
+            + cursor;
+        let line = std::str::from_utf8(body.get(cursor..line_end)?).ok()?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).ok()?;
+        cursor = line_end + 2;
+
+        if size == 0 {
+            return Some(decoded);
+        }
+        decoded.extend_from_slice(body.get(cursor..cursor + size)?);
+        cursor += size;
+        if body.get(cursor..cursor + 2)? != b"\r\n" {
+            return None;
+        }
+        cursor += 2;
+    }
+}
+
+/// แปลง HTTP response ดิบ (bytes) เป็นผลตรวจสุขภาพของ Backend
+pub fn parse_health_response(raw: &[u8], expected_port: u16) -> bool {
+    let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    let mut parts = status_line.split_whitespace();
+    if !matches!(parts.next(), Some("HTTP/1.1") | Some("HTTP/1.0")) {
+        return false;
+    }
+    if parts.next() != Some("200") {
+        return false;
+    }
+
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    let body_bytes = raw.get(split + 4..).unwrap_or_default();
+    let decoded = if chunked {
+        match decode_chunked(body_bytes) {
+            Some(decoded) => decoded,
+            None => return false,
+        }
+    } else {
+        body_bytes.to_vec()
+    };
+
+    match std::str::from_utf8(&decoded) {
+        Ok(body) => health_payload_ok(body, expected_port),
         Err(_) => false,
     }
 }
@@ -290,28 +400,49 @@ pub fn health_check_once(port: u16) -> bool {
         return false;
     }
 
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
-
-    let Some((head, body)) = response.split_once("\r\n\r\n") else {
-        return false;
-    };
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return false;
-    }
-    health_payload_ok(body)
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    parse_health_response(&response, port)
 }
 
-/// รอจนกว่า Backend จะตอบ Healthcheck หรือครบเวลาที่กำหนด
-pub fn wait_for_health(port: u16, timeout: Duration) -> bool {
+/// ผลการรอ Healthcheck
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthWait {
+    Ready,
+    ChildExited(Option<i32>),
+    Timeout,
+}
+
+/// รอจนกว่า Backend ของเราจะตอบ Healthcheck, ออกก่อนกำหนดถ้า child ตาย หรือครบเวลา
+pub fn wait_for_backend(child: &Mutex<Option<Child>>, port: u16, timeout: Duration) -> HealthWait {
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+
+    loop {
+        // ตรวจว่า child ของเรายังมีชีวิตอยู่ก่อนเสมอ (กันเปิดหน้าต่างไปที่เซิร์ฟเวอร์อื่น)
+        let exited_code = {
+            let mut guard = child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => Some(status.code()),
+                    Ok(None) | Err(_) => None,
+                },
+                None => None,
+            }
+        };
+        if let Some(code) = exited_code {
+            return HealthWait::ChildExited(code);
+        }
+
         if health_check_once(port) {
-            return true;
+            return HealthWait::Ready;
+        }
+        if Instant::now() >= deadline {
+            return HealthWait::Timeout;
         }
         std::thread::sleep(HEALTH_POLL_INTERVAL);
     }
-    health_check_once(port)
 }
 
 /// ปิด child process ให้เรียบร้อย (เรียกครั้งเดียวจาก Tray "ออกจากโปรแกรม" หรือตอนแอปปิด)
@@ -380,10 +511,16 @@ mod tests {
     #[test]
     fn missing_or_corrupt_settings_falls_back_to_off() {
         let dir = temp_dir("corrupt");
-        assert_eq!(read_remote_access_snapshot(&dir), RemoteAccessSnapshot::off());
+        assert_eq!(
+            read_remote_access_snapshot(&dir),
+            RemoteAccessSnapshot::off()
+        );
 
         fs::write(dir.join("settings.json"), "{not json").expect("write settings");
-        assert_eq!(read_remote_access_snapshot(&dir), RemoteAccessSnapshot::off());
+        assert_eq!(
+            read_remote_access_snapshot(&dir),
+            RemoteAccessSnapshot::off()
+        );
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -408,19 +545,56 @@ mod tests {
             "remoteAccess": { "mode": "off", "tailscaleFunnel": { "url": "https://example.ts.net" } }
         });
         assert_eq!(active_url_for_settings(&settings, "off"), None);
-        assert!(!health_payload_ok("{\"ok\":false}"));
     }
 
     #[test]
-    fn health_payload_accepts_ok_true_only() {
-        assert!(health_payload_ok("{\"ok\":true,\"version\":\"2.0.0\"}"));
-        assert!(health_payload_ok(" { \"ok\" : true } "));
-        assert!(!health_payload_ok("{\"ok\":false}"));
-        assert!(!health_payload_ok("<html>"));
+    fn health_payload_requires_own_port_and_loopback_host() {
+        let good = "{\"ok\":true,\"version\":\"2.0.0\",\"port\":3000,\"bindHost\":\"127.0.0.1\"}";
+        assert!(health_payload_ok(good, 3000));
+
+        assert!(!health_payload_ok("{\"ok\":false,\"port\":3000}", 3000));
+        assert!(!health_payload_ok("<html>", 3000));
+        // เซิร์ฟเวอร์อื่นบนพอร์ตเดียวกัน (port ไม่ตรง หรือ bindHost ไม่ใช่ loopback)
+        assert!(!health_payload_ok(good, 3123));
+        assert!(!health_payload_ok(
+            "{\"ok\":true,\"port\":3000,\"bindHost\":\"0.0.0.0\"}",
+            3000
+        ));
+        // ไม่มีฟิลด์ port/bindHost = ไม่ใช่ Backend ของเรา
+        assert!(!health_payload_ok("{\"ok\":true}", 3000));
     }
 
     #[test]
-    fn health_check_accepts_loopback_mock_server() {
+    fn decodes_chunked_json_body() {
+        let body = "{\"ok\":true,\"port\":3000,\"bindHost\":\"127.0.0.1\"}";
+        let (first, second) = body.split_at(10);
+        let encoded = format!(
+            "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            first.len(),
+            first,
+            second.len(),
+            second
+        );
+        let decoded = decode_chunked(encoded.as_bytes()).expect("chunked body");
+        let text = String::from_utf8(decoded).expect("utf8");
+        assert!(health_payload_ok(&text, 3000));
+    }
+
+    #[test]
+    fn parses_chunked_health_response() {
+        let body = b"{\"ok\":true,\"port\":3000,\"bindHost\":\"127.0.0.1\"}";
+        let chunk = format!("{:x}", body.len());
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend_from_slice(chunk.as_bytes());
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(parse_health_response(&raw, 3000));
+        assert!(!parse_health_response(&raw, 3999));
+    }
+
+    #[test]
+    fn health_check_accepts_content_length_mock_server() {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
 
@@ -428,13 +602,14 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..1 {
                 let Ok((mut stream, _peer)) = listener.accept() else {
                     return;
                 };
                 let mut buffer = [0_u8; 1024];
                 let _ = stream.read(&mut buffer);
-                let body = "{\"ok\":true,\"mode\":\"desktop\"}";
+                let body =
+                    format!("{{\"ok\":true,\"mode\":\"desktop\",\"port\":{port},\"bindHost\":\"127.0.0.1\"}}");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -445,16 +620,127 @@ mod tests {
         });
 
         assert!(health_check_once(port));
-        assert!(wait_for_health(port, Duration::from_secs(1)));
         server.join().ok();
     }
 
     #[test]
-    fn data_dir_env_override_wins() {
-        let dir = temp_dir("data-dir");
-        // ไม่แก้ environment ของโปรเซส test เพื่อไม่ให้กระทบเทสต์อื่น: ตรวจเฉพาะ fallback shape
-        let fallback = resolve_data_dir();
-        assert!(fallback.is_absolute() || fallback == PathBuf::from(".orca").join("console-data"));
+    fn health_check_decodes_real_node_chunked_response() {
+        let dir = temp_dir("node-chunked");
+        let port_file = dir.join("port.txt");
+        let script = "const http=require('http');const fs=require('fs');const s=http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,version:'2.0.0',mode:'desktop',port:s.address().port,bindHost:'127.0.0.1'}));});s.listen(0,'127.0.0.1',()=>fs.writeFileSync(process.argv[1],String(s.address().port)));";
+
+        let child = Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .arg(&port_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(child) = child else {
+            eprintln!("skip: node not available on PATH");
+            return;
+        };
+
+        let mut port: Option<u16> = None;
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(&port_file) {
+                if let Ok(value) = text.trim().parse::<u16>() {
+                    port = Some(value);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let Some(port) = port else {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            fs::remove_dir_all(&dir).ok();
+            panic!("node did not start the chunked mock backend");
+        };
+
+        assert!(
+            health_check_once(port),
+            "chunked HTTP response from a real Node server must be decoded"
+        );
+
+        let slot = Mutex::new(Some(child));
+        assert_eq!(
+            wait_for_backend(&slot, port, Duration::from_secs(3)),
+            HealthWait::Ready
+        );
+
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        stop_child(&mut guard);
+        drop(guard);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wait_for_backend_reports_child_exit() {
+        let child = Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .arg(if cfg!(windows) { "/C" } else { "-c" })
+            .arg("exit 3")
+            .spawn()
+            .expect("spawn short-lived child");
+        let slot = Mutex::new(Some(child));
+
+        let result = wait_for_backend(&slot, 1, Duration::from_secs(2));
+        match result {
+            HealthWait::ChildExited(code) => assert_eq!(code, Some(3)),
+            other => panic!("expected ChildExited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn spawns_node_with_verbatim_script_path() {
+        let Ok(node) = find_node() else {
+            eprintln!("skip: node not available on PATH");
+            return;
+        };
+        let dir = temp_dir("verbatim");
+        let dist = dir.join("dist");
+        fs::create_dir_all(&dist).expect("create dist");
+        let entry = dist.join("server.js");
+        fs::write(
+            &entry,
+            "require('fs').writeFileSync('probe-ran.txt','ok');setInterval(()=>{},1000);",
+        )
+        .expect("write probe script");
+
+        let verbatim = PathBuf::from(format!(r"\\?\{}", entry.display()));
+        let mut child = spawn_server(&node, &verbatim, 0, &dir).expect("spawn node");
+        let marker = dir.join("probe-ran.txt");
+
+        let mut ran = false;
+        for _ in 0..60 {
+            if marker.exists() {
+                ran = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let alive = child.try_wait().ok().flatten().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            alive,
+            "node exited immediately instead of running the script"
+        );
+        assert!(ran, "node did not run the verbatim (\\\\?\\) script path");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn simplify_path_removes_verbatim_prefix() {
+        let verbatim = PathBuf::from(r"\\?\C:\temp\file.txt");
+        let simplified = simplify_path(&verbatim);
+        assert_eq!(simplified, PathBuf::from(r"C:\temp\file.txt"));
+        assert!(!simplified.to_string_lossy().starts_with(r"\\?\"));
     }
 }

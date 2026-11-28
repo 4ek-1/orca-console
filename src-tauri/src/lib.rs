@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager, RunEvent, WindowEvent};use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
+use tauri::ipc::CapabilityBuilder;
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 /// สถานะร่วมของ Desktop Shell
@@ -68,6 +71,53 @@ fn show_server_error_and_exit(app: &AppHandle) {
     app.exit(1);
 }
 
+/// สคริปต์ที่ฉีดก่อนหน้าเว็บโหลด (W4 ใช้ global เหล่านี้ตรวจว่าเป็นแอป Windows)
+fn desktop_init_script() -> String {
+    format!(
+        r#"(function () {{
+  window.__ORCA_DESKTOP__ = true;
+  window.__ORCA_APP_VERSION__ = "{version}";
+  function orcaInvoke(command) {{
+    var internals = window.__TAURI_INTERNALS__;
+    if (!internals || typeof internals.invoke !== "function") {{
+      return Promise.reject(new Error("desktop bridge unavailable"));
+    }}
+    return internals.invoke(command, {{}});
+  }}
+  window.__ORCA_CHECK_UPDATES__ = function () {{
+    orcaInvoke("desktop_prompt_update_check").catch(function () {{}});
+  }};
+  window.__ORCA_OPEN_DATA_DIR__ = function () {{
+    return orcaInvoke("desktop_open_data_dir");
+  }};
+}})();"#,
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// สิทธิ์ขั้นต่ำสำหรับ WebView ที่โหลด UI จาก Backend บน loopback
+const REMOTE_PERMISSIONS: &[&str] = &[
+    "core:default",
+    "autostart:default",
+    "updater:default",
+    "dialog:default",
+    "opener:default",
+    "clipboard-manager:allow-write-text",
+];
+
+/// ให้สิทธิ์ IPC เฉพาะพอร์ตที่ Backend ใช้จริง (ไม่ hardcode 3000)
+fn grant_loopback_remote_capability(app: &AppHandle, port: u16) {
+    let mut capability = CapabilityBuilder::new("loopback-remote")
+        .remote(format!("http://127.0.0.1:{port}/*"))
+        .window("main");
+    for permission in REMOTE_PERMISSIONS {
+        capability = capability.permission(*permission);
+    }
+    if let Err(error) = app.add_capability(capability) {
+        eprintln!("cannot grant loopback remote capability: {error}");
+    }
+}
+
 /// สร้างหน้าต่าง WebView2 หลัง Healthcheck ผ่านแล้วเท่านั้น
 fn open_main_window(app: AppHandle, port: u16) {
     let start_minimized = app.state::<AppState>().start_minimized;
@@ -85,16 +135,14 @@ fn open_main_window(app: AppHandle, port: u16) {
             return;
         };
 
-        let builder = tauri::WebviewWindowBuilder::new(
-            &handle,
-            "main",
-            tauri::WebviewUrl::External(url),
-        )
-        .title("Orca Console")
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(960.0, 640.0)
-        .visible(!start_minimized)
-        .center();
+        let builder =
+            tauri::WebviewWindowBuilder::new(&handle, "main", tauri::WebviewUrl::External(url))
+                .title("Orca Console")
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(960.0, 640.0)
+                .initialization_script(desktop_init_script())
+                .visible(!start_minimized)
+                .center();
 
         match builder.build() {
             Ok(window) => {
@@ -170,7 +218,18 @@ fn bootstrap(app: AppHandle) {
         *guard = Some(child);
     }
 
-    if !server_manager::wait_for_health(port, server_manager::HEALTH_TIMEOUT) {
+    let wait_result = {
+        let state = app.state::<AppState>();
+        server_manager::wait_for_backend(&state.child, port, server_manager::HEALTH_TIMEOUT)
+    };
+
+    if wait_result != server_manager::HealthWait::Ready {
+        match wait_result {
+            server_manager::HealthWait::ChildExited(code) => {
+                eprintln!("backend exited before healthcheck (exit code: {code:?})");
+            }
+            _ => eprintln!("backend healthcheck failed on 127.0.0.1:{port}"),
+        }
         {
             let state = app.state::<AppState>();
             let mut guard = state
@@ -179,11 +238,11 @@ fn bootstrap(app: AppHandle) {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             server_manager::stop_child(&mut guard);
         }
-        eprintln!("backend healthcheck failed on 127.0.0.1:{port}");
         show_server_error_and_exit(&app);
         return;
     }
 
+    grant_loopback_remote_capability(&app, port);
     tray::refresh(&app);
     open_main_window(app.clone(), port);
 }
@@ -242,6 +301,21 @@ async fn desktop_install_update(app: AppHandle) -> Result<(), String> {
     app.restart();
 }
 
+#[tauri::command]
+fn desktop_prompt_update_check(app: AppHandle) {
+    prompt_update_check(app);
+}
+
+#[tauri::command]
+fn desktop_open_data_dir(app: AppHandle) -> Result<(), String> {
+    let data_dir = server_manager::resolve_data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("สร้างโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))?;
+    app.opener()
+        .open_path(data_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|error| format!("เปิดโฟลเดอร์ข้อมูลไม่สำเร็จ: {error}"))
+}
+
 /// ตรวจหาอัปเดตแบบมี Dialog ภาษาไทย (ใช้จากเมนู System Tray)
 pub fn prompt_update_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -280,7 +354,10 @@ pub fn prompt_update_check(app: AppHandle) {
                     return;
                 }
 
-                if let Err(error) = update.download_and_install(|_chunk, _total| {}, || {}).await {
+                if let Err(error) = update
+                    .download_and_install(|_chunk, _total| {}, || {})
+                    .await
+                {
                     eprintln!("update install failed: {error}");
                     show_dialog(
                         &app,
@@ -334,6 +411,13 @@ pub fn run() {
     let start_minimized = std::env::args().any(|argument| argument == "--minimized");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -353,7 +437,9 @@ pub fn run() {
             desktop_autostart_get,
             desktop_autostart_set,
             desktop_check_update,
-            desktop_install_update
+            desktop_install_update,
+            desktop_prompt_update_check,
+            desktop_open_data_dir
         ])
         .setup(|app| {
             tray::create_tray(app.handle())?;
