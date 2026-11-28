@@ -2201,6 +2201,8 @@ test('disable-PC-password dialog stays open on a rejected password, shows the er
   };
   const dialog: any = {
     querySelector: (sel: string) => (sel === '[data-pc-policy-password]' ? input : sel === '[data-pc-policy-error]' ? error : null),
+    querySelectorAll: () => [],
+    setAttribute: () => {},
   };
 
   let modalOptions: any = null;
@@ -2284,4 +2286,74 @@ test('disable-PC-password dialog cancel re-renders so the checkbox returns to ch
   root.onchange({ target: { checked: false, matches: (sel: string) => sel === '[data-pc-password-policy]' } });
   await new Promise((r) => setImmediate(r));
   assert.equal(renders, 1);
+});
+
+test('disable-PC-password dialog cannot be dismissed while the request is pending; the switch ends in the server state', async () => {
+  const context: any = { OrcaQR: { toSvg: () => '' } };
+  vm.runInNewContext(fs.readFileSync(path.resolve('public/components/settings-panel.js'), 'utf8'), context);
+
+  const input: any = { value: '', disabled: false, focus() {} };
+  const submit: any = { disabled: false };
+  const cancel: any = { disabled: false };
+  const error: any = { textContent: '', classList: { add() {}, remove() {} } };
+  const attrs: Record<string, string> = {};
+  const dialog: any = {
+    querySelector: (sel: string) => (sel === '[data-pc-policy-password]' ? input : sel === '[data-pc-policy-error]' ? error : null),
+    querySelectorAll: () => [input, submit, cancel],
+    setAttribute: (k: string, v: string) => { attrs[k] = v; },
+  };
+
+  let modalOptions: any = null;
+  let closed: any = null;
+  let resolveModal: (v: any) => void = () => {};
+  let release: (ok: boolean) => void = () => {};
+  let serverRequiresPassword = true; // the real (server) state
+  let renders = 0;
+  const app: any = Object.assign(settingsTabApp(true), {
+    modal: (options: any) => {
+      modalOptions = options;
+      return new Promise((resolve) => {
+        resolveModal = resolve;
+        options.onMount(dialog, { close: (v: any) => { closed = v; resolve(v); }, attempt: () => {} });
+      });
+    },
+    // deferred server response
+    setPcPasswordPolicy: (on: boolean, _pw: string) => new Promise<boolean>((resolve) => {
+      release = (ok) => { if (ok) serverRequiresPassword = on; resolve(ok); };
+    }),
+    toast: () => {},
+    renderView: () => { renders += 1; },
+  });
+  const root: any = {};
+  context.OrcaSettingsPanel.bind(root, app);
+  const modalPromise: Promise<void> = (root.onchange({ target: { checked: false, matches: (s: string) => s === '[data-pc-password-policy]' } }), Promise.resolve());
+  void modalPromise;
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  input.value = 'right-password';
+  assert.equal(modalOptions.beforeClose('confirm', dialog), false);
+  assert.equal(input.disabled && submit.disabled && cancel.disabled, true, 'controls are disabled while pending');
+  assert.equal(attrs['aria-busy'], 'true');
+
+  // Cancel / X / Esc / backdrop all call beforeClose(null): must be refused while pending
+  assert.equal(modalOptions.beforeClose(null, dialog), false, 'cancel is refused while pending');
+  assert.equal(modalOptions.beforeClose('confirm', dialog), false, 'second submit is ignored');
+  assert.equal(closed, null);
+  assert.equal(serverRequiresPassword, true);
+
+  // the delayed success arrives: dialog closes, state is the server's (OFF), no stale re-render
+  release(true);
+  await flush();
+  assert.equal(closed, 'done');
+  assert.equal(serverRequiresPassword, false);
+  assert.equal(attrs['aria-busy'], 'false');
+  assert.equal(input.disabled || submit.disabled || cancel.disabled, false, 'controls re-enabled afterwards');
+  await flush();
+  assert.equal(renders, 0, 'success re-render is done by setPcPasswordPolicy from server state');
+
+  // after the request has finished, cancelling is allowed again (a fresh dialog, request fails)
+  closed = null;
+  root.onchange({ target: { checked: false, matches: (s: string) => s === '[data-pc-password-policy]' } });
+  assert.equal(modalOptions.beforeClose(null, dialog), null, 'cancel works when idle');
+  void resolveModal;
 });

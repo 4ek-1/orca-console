@@ -396,23 +396,35 @@
       onMount: function (dialog, api) { ctx = api; },
       // The dialog stays open until the server accepts the password; every failure
       // (wrong password, lockout, rate limit) is shown inline and the field is cleared.
+      // While the request is pending nothing can dismiss it (Cancel, X, Esc, backdrop
+      // all pass through here), so a late success can never land after the dialog is gone.
       beforeClose: function (value, root) {
+        if (busy) return false;
         if (value !== 'confirm') return value;
         var input = root.querySelector('[data-pc-policy-password]');
         var error = root.querySelector('[data-pc-policy-error]');
+        function setBusy(on) {
+          busy = on;
+          var controls = root.querySelectorAll('button, input');
+          for (var i = 0; i < controls.length; i++) controls[i].disabled = on;
+          if (typeof root.setAttribute === 'function') root.setAttribute('aria-busy', on ? 'true' : 'false');
+        }
         function fail(message) {
           error.textContent = message;
           error.classList.remove('hidden');
-          if (input) { input.value = ''; input.focus(); }
+          if (input) { input.value = ''; }
         }
-        if (busy) return false;
         var password = input ? input.value : '';
-        if (!password) { fail('กรุณากรอกรหัสผ่านปัจจุบัน'); return false; }
-        busy = true;
+        if (!password) { fail('กรุณากรอกรหัสผ่านปัจจุบัน'); if (input) input.focus(); return false; }
         error.classList.add('hidden');
-        app.setPcPasswordPolicy(false, password, fail).then(function (ok) {
-          busy = false;
+        setBusy(true);
+        app.setPcPasswordPolicy(false, password, fail).catch(function (e) {
+          fail((e && e.message) || 'ปิดการถามรหัสผ่านไม่สำเร็จ');
+          return false;
+        }).then(function (ok) {
+          setBusy(false);
           if (ok && ctx) ctx.close('done');
+          else if (input) input.focus();
         });
         return false;
       }
