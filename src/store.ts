@@ -271,17 +271,32 @@ async function canonicalRootKey(root: string): Promise<string> {
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
+export interface StoreOptions {
+  /** บังคับเลือกกลไก lock guard สำหรับทดสอบข้ามแพลตฟอร์มบน Windows CI ('auto' = เลือกตาม OS) */
+  lockGuardStrategy?: 'auto' | 'win32-pipe' | 'directory';
+  /** กำหนด timeout ของ lock guard (มิลลิวินาที) */
+  lockGuardTimeoutMs?: number;
+  /** hook ภายในสำหรับทดสอบ race ของ stale-guard reaper แบบ deterministic */
+  beforeFallbackGuardReapClaim?: () => Promise<void>;
+}
+
 export class Store {
   readonly root: string;
   private settingsCorrupt = false;
+  private readonly lockGuardStrategy: 'auto' | 'win32-pipe' | 'directory';
+  private readonly lockGuardTimeoutMs: number;
+  private readonly beforeFallbackGuardReapClaim?: () => Promise<void>;
   /**
    * สถานะธุรกรรม changePassword ที่กำลังเพิกถอนอุปกรณ์แบบ bulk อยู่ (null = ไม่มี)
    * ใช้บันทึก id ที่ถูกเพิกถอนรายเครื่องแทรกระหว่างทาง เพื่อไม่ให้ rollback คืนชีพอุปกรณ์นั้น
    */
   private activePasswordChangeRevocation: { snapshot: PairedDeviceRecord[]; tombstoneIds: Set<string> } | null = null;
 
-  constructor(root: string = defaultDataDir()) {
+  constructor(root: string = defaultDataDir(), options: StoreOptions = {}) {
     this.root = path.resolve(root);
+    this.lockGuardStrategy = options.lockGuardStrategy ?? 'auto';
+    this.lockGuardTimeoutMs = options.lockGuardTimeoutMs ?? 3_000;
+    this.beforeFallbackGuardReapClaim = options.beforeFallbackGuardReapClaim;
   }
 
   private file(...parts: string[]): string {
@@ -432,22 +447,206 @@ export class Store {
   }
 
   /**
-   * รัน critical section ของการตรวจสอบ/ยึด/กู้คืน/ปล่อย lockfile ใต้ OS guard เดียวกัน:
-   * - บน Windows ใช้ kernel named pipe (`exclusive: true`) ซึ่ง OS จะปลดให้อัตโนมัติทันทีหากโปรเซสตาย
-   * - บนแพลตฟอร์มอื่นใช้ atomic `mkdir` guard พร้อม stale-guard recovery
+   * ย้ายไดเรกทอรีอย่างปลอดภัยโดย retry เฉพาะ transient EPERM/EACCES/EBUSY บน Windows NTFS
+   * เมื่อโปรเซสอื่นเพิ่งเปิดไฟล์ภายในเพื่ออ่านชั่วคราว (ไม่ retry หาก ENOENT)
+   */
+  private async renameDirectorySafe(src: string, dst: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      try {
+        await fsp.rename(src, dst);
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') return false;
+        if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          continue;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * จองสิทธิ์ reaper สำหรับ instance ของ guardDir ที่ตายแล้วด้วยไฟล์ claim แบบ monotonic generation
+   * (`reap.<targetKey>.g<gen>.claim`, `flag: 'wx'`): ไม่มี reaper ใดลบ claim ของ reaper อื่น
+   */
+  private async claimDirectoryGuardReap(
+    guardDir: string,
+    targetKey: string,
+  ): Promise<{ claimPath: string; claimBody: string } | null> {
+    for (let gen = 1; gen <= 8; gen += 1) {
+      const claimPath = path.join(guardDir, `reap.${targetKey}.g${gen}.claim`);
+      const claimBody = JSON.stringify({
+        reaperPid: process.pid,
+        reaperToken: randomBytes(8).toString('hex'),
+        targetKey,
+        gen,
+      });
+      try {
+        await fsp.writeFile(claimPath, claimBody, { flag: 'wx', encoding: 'utf8' });
+        return { claimPath, claimBody };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') return null;
+        if (code !== 'EEXIST') return null;
+        const existingRaw = await fsp.readFile(claimPath, 'utf8').catch(() => null);
+        if (existingRaw === null) return null;
+        try {
+          const parsed = JSON.parse(existingRaw);
+          if (isObject(parsed) && typeof parsed.reaperPid === 'number') {
+            if (isProcessAlive(parsed.reaperPid)) return null;
+            continue;
+          }
+        } catch {
+          // ไฟล์ claim อาจกำลังถูกเขียน — ตรวจ grace period ก่อนข้ามไป generation ถัดไป
+        }
+        const stat = await fsp.stat(claimPath).catch(() => null);
+        if (stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS) continue;
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private async cleanupOwnReapClaim(claimPath: string, claimBody: string): Promise<void> {
+    const current = await fsp.readFile(claimPath, 'utf8').catch(() => null);
+    if (current === claimBody) {
+      await fsp.rm(claimPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * กู้คืน fallback guard directory ที่ค้างอย่างปลอดภัย:
+   * - หากมี owner.json ที่สมบูรณ์ (`{ pid, instanceId }`): ถือว่าค้างเฉพาะเมื่อ `!isProcessAlive(pid)` เท่านั้น
+   *   (ห้ามใช้อายุ/mtime ลบ guard ของโปรเซสที่ยังมีชีวิตอยู่เด็ดขาด)
+   * - ผูกการลบกับ instanceId เดิมผ่าน `reap.<instanceId>.g<gen>.claim` แล้วอ่าน owner.json ซ้ำหลังได้ claim
+   *   หาก guardDir ถูกแทนที่ด้วย owner ใหม่แล้ว ให้ลบเฉพาะ claim ของตนเองและยกเลิกโดยไม่แตะ guardDir
+   * - กรณี owner.json ยังไม่ถูกเขียนหรือเสียหาย: รอเกิน UNREADABLE_LOCK_STALE_MS แล้วตรวจซ้ำใต้ claim เดียวกัน
+   */
+  private async tryReapStaleGuardDir(guardDir: string, lockPath: string): Promise<boolean> {
+    const ownerPath = path.join(guardDir, 'owner.json');
+    const rawOwner = await fsp.readFile(ownerPath, 'utf8').catch(() => null);
+
+    let parsedOwner: { pid: number; instanceId: string } | null = null;
+    if (rawOwner !== null) {
+      try {
+        const parsed = JSON.parse(rawOwner);
+        if (
+          isObject(parsed)
+          && typeof parsed.pid === 'number'
+          && typeof parsed.instanceId === 'string'
+          && /^[a-z0-9_-]{4,64}$/i.test(parsed.instanceId)
+        ) {
+          parsedOwner = { pid: parsed.pid, instanceId: parsed.instanceId };
+        }
+      } catch {
+        parsedOwner = null;
+      }
+    }
+
+    if (parsedOwner) {
+      // เจ้าของยังมีชีวิตอยู่: ห้ามลบไม่ว่า guard จะเปิดมานานเท่าไร
+      if (isProcessAlive(parsedOwner.pid)) return false;
+
+      if (this.beforeFallbackGuardReapClaim) {
+        await this.beforeFallbackGuardReapClaim();
+      }
+
+      const claim = await this.claimDirectoryGuardReap(guardDir, parsedOwner.instanceId);
+      if (!claim) return false;
+
+      // ตรวจซ้ำหลังได้ claim ว่า guardDir ยังเป็น instance เดิมที่ตายแล้วจริง (ไม่ถูกแทนที่ด้วย owner ใหม่)
+      const recheckRaw = await fsp.readFile(ownerPath, 'utf8').catch(() => null);
+      let stillSameDeadInstance = false;
+      if (recheckRaw === rawOwner && recheckRaw !== null) {
+        stillSameDeadInstance = !isProcessAlive(parsedOwner.pid);
+      } else if (recheckRaw !== null) {
+        try {
+          const recheck = JSON.parse(recheckRaw);
+          stillSameDeadInstance = isObject(recheck)
+            && recheck.instanceId === parsedOwner.instanceId
+            && typeof recheck.pid === 'number'
+            && !isProcessAlive(recheck.pid);
+        } catch {
+          stillSameDeadInstance = false;
+        }
+      }
+
+      if (!stillSameDeadInstance) {
+        await this.cleanupOwnReapClaim(claim.claimPath, claim.claimBody);
+        return false;
+      }
+
+      const staleDir = `${lockPath}.guard.stale.${randomBytes(4).toString('hex')}`;
+      const moved = await this.renameDirectorySafe(guardDir, staleDir);
+      if (moved) {
+        await fsp.rm(staleDir, { recursive: true, force: true }).catch(() => undefined);
+        return true;
+      }
+      await this.cleanupOwnReapClaim(claim.claimPath, claim.claimBody);
+      return false;
+    }
+
+    // กรณี owner.json ยังไม่ปรากฏหรือเสียหาย (เช่น โปรเซสตายกลางช่วงสร้าง): ต้องรอพ้น grace period เสมอ
+    const stat = await fsp.stat(guardDir).catch(() => null);
+    if (!stat || Date.now() - stat.mtimeMs <= UNREADABLE_LOCK_STALE_MS) return false;
+    const observedMtimeMs = stat.mtimeMs;
+
+    if (this.beforeFallbackGuardReapClaim) {
+      await this.beforeFallbackGuardReapClaim();
+    }
+
+    const claim = await this.claimDirectoryGuardReap(guardDir, 'uninit');
+    if (!claim) return false;
+
+    const recheckOwner = await fsp.readFile(ownerPath, 'utf8').catch(() => null);
+    let recheckValidOwner = false;
+    if (recheckOwner !== null) {
+      try {
+        const parsed = JSON.parse(recheckOwner);
+        recheckValidOwner = isObject(parsed) && typeof parsed.pid === 'number' && typeof parsed.instanceId === 'string';
+      } catch {
+        recheckValidOwner = false;
+      }
+    }
+    const recheckStat = await fsp.stat(guardDir).catch(() => null);
+    if (recheckValidOwner || !recheckStat || recheckStat.mtimeMs !== observedMtimeMs) {
+      await this.cleanupOwnReapClaim(claim.claimPath, claim.claimBody);
+      return false;
+    }
+
+    const staleDir = `${lockPath}.guard.stale.${randomBytes(4).toString('hex')}`;
+    const moved = await this.renameDirectorySafe(guardDir, staleDir);
+    if (moved) {
+      await fsp.rm(staleDir, { recursive: true, force: true }).catch(() => undefined);
+      return true;
+    }
+    await this.cleanupOwnReapClaim(claim.claimPath, claim.claimBody);
+    return false;
+  }
+
+  /**
+   * รัน critical section ของการตรวจสอบ/ยึด/กู้คืน/ปล่อย lockfile ใต้ guard เดียวกัน:
+   * - บน Windows: ใช้ kernel named pipe (`exclusive: true`) ซึ่ง OS จะปลดให้อัตโนมัติทันทีหากโปรเซสตาย
+   * - บนแพลตฟอร์มอื่น (fallback directory guard): ใช้ `mkdir(guardDir)` + `owner.json` (`{ pid, instanceId, createdAt }`)
+   *   ถือว่าค้างเฉพาะเมื่อ `!isProcessAlive(pid)` และผูก stale recovery กับ `instanceId` เดิมผ่าน monotonic claim + re-read
    * ทุก contender (ทั้ง acquire, stale recovery และ release) ต้องผ่าน guard เดียวกันเพื่อไม่ให้เกิด TOCTOU
    */
   private async withLockGuard<T>(canonicalRoot: string, lockPath: string, task: () => Promise<T>): Promise<T> {
     const lockName = path.basename(lockPath);
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + this.lockGuardTimeoutMs;
+    const useWin32Pipe = this.lockGuardStrategy === 'win32-pipe'
+      || (this.lockGuardStrategy === 'auto' && process.platform === 'win32');
 
-    if (process.platform === 'win32') {
+    if (useWin32Pipe) {
       const hash = sha256Hex(`${canonicalRoot}::${lockName}`).slice(0, 32);
       const pipePath = `\\\\.\\pipe\\orca-console-lg-${hash}`;
       let guardServer: net.Server | null = null;
       while (!guardServer) {
         guardServer = await new Promise<net.Server | null>((resolve, reject) => {
-          const srv = net.createServer();
+          const srv = net.createServer((socket) => socket.destroy());
           srv.unref();
           srv.once('error', (error: NodeJS.ErrnoException) => {
             srv.close();
@@ -474,27 +673,68 @@ export class Store {
     }
 
     const guardDir = `${lockPath}.guard`;
+    const ownerPath = path.join(guardDir, 'owner.json');
+    const instanceId = randomBytes(12).toString('hex');
+    const ownerRecord = JSON.stringify({
+      pid: process.pid,
+      instanceId,
+      createdAt: Date.now(),
+    });
     let acquired = false;
     while (!acquired) {
       try {
         await fsp.mkdir(guardDir);
+        try {
+          await fsp.writeFile(ownerPath, ownerRecord, { flag: 'wx', encoding: 'utf8' });
+        } catch (writeError) {
+          await fsp.rmdir(guardDir).catch(() => undefined);
+          throw writeError;
+        }
         acquired = true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const stat = await fsp.stat(guardDir).catch(() => null);
-        if (stat && Date.now() - stat.mtimeMs > UNREADABLE_LOCK_STALE_MS) {
-          await fsp.rmdir(guardDir).catch(() => undefined);
-          continue;
-        }
+        const reaped = await this.tryReapStaleGuardDir(guardDir, lockPath);
+        if (reaped) continue;
         if (Date.now() >= deadline) throw new SettingsLockTimeoutError();
-        await new Promise((resolve) => setTimeout(resolve, 5 + Math.floor(Math.random() * 10)));
+        await new Promise((resolve) => setTimeout(resolve, 15 + Math.floor(Math.random() * 15)));
       }
     }
     try {
       return await task();
     } finally {
-      await fsp.rmdir(guardDir).catch(() => undefined);
+      const currentOwner = await fsp.readFile(ownerPath, 'utf8').catch(() => null);
+      if (currentOwner === ownerRecord) {
+        const releaseDir = `${lockPath}.guard.rel.${instanceId}`;
+        const moved = await this.renameDirectorySafe(guardDir, releaseDir);
+        if (moved) {
+          await fsp.rm(releaseDir, { recursive: true, force: true }).catch(() => undefined);
+        } else {
+          // Fallback เฉพาะกรณี Windows NTFS มีผู้อ่านเปิด handle ค้างใน guardDir:
+          // ยืนยันอีกครั้งว่ายังเป็น ownerRecord ของเรา (PID ยังมีชีวิตจึงไม่มี reaper ยุ่งได้) แล้วลบ owner.json + rmdir
+          const recheck = await fsp.readFile(ownerPath, 'utf8').catch(() => null);
+          if (recheck === ownerRecord) {
+            await fsp.rm(ownerPath, { force: true }).catch(() => undefined);
+            for (let attempt = 0; attempt < 20; attempt += 1) {
+              try {
+                await fsp.rmdir(guardDir);
+                break;
+              } catch (err) {
+                const code = (err as NodeJS.ErrnoException).code;
+                if (code === 'ENOENT') break;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              }
+            }
+          }
+        }
+      }
     }
+  }
+
+  /** Test-only helper เพื่อทดสอบการถือ/กู้คืน lock guard ของ server.lock และ settings.lock แบบ deterministic */
+  async withLockGuardForTest<T>(lockName: 'settings.lock' | 'server.lock', task: () => Promise<T>): Promise<T> {
+    await fsp.mkdir(this.root, { recursive: true });
+    const canonicalRoot = await canonicalRootKey(this.root);
+    return this.withLockGuard(canonicalRoot, this.file(lockName), task);
   }
 
   /**

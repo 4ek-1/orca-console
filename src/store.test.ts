@@ -2000,6 +2000,203 @@ test('Blocker 3: settings.lock recovers from a killed owner while respecting a l
   assert.equal(fs.existsSync(path.join(setContendDir, 'settings.lock')), false, 'settings.lock cleaned up after contention');
 });
 
+test('Blocker 3 fallback: non-Windows directory guard preserves slow live owner and prevents concurrent reapers from removing a fresh guard', async () => {
+  // Exercise BOTH server.lock and settings.lock through the forced fallback directory guard on Windows CI
+  for (const lockName of ['server.lock', 'settings.lock'] as const) {
+    // (1) Slow live holder whose guard directory is backdated 60s (far past UNREADABLE_LOCK_STALE_MS)
+    //     MUST NOT lose its guard to a contender checking age/mtime
+    const liveDir = await tempDir();
+    const guardDir = path.join(liveDir, `${lockName}.guard`);
+    const ownerPath = path.join(guardDir, 'owner.json');
+    const liveHolder = new Store(liveDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 2_000 });
+    const contender = new Store(liveDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 180 });
+
+    let holderReady!: () => void;
+    const holderEntered = new Promise<void>((resolve) => { holderReady = resolve; });
+    let releaseHolder!: () => void;
+    const holderCanExit = new Promise<void>((resolve) => { releaseHolder = resolve; });
+
+    let recordedOwnerBefore = '';
+    let recordedOwnerAfter = '';
+    const holderPromise = liveHolder.withLockGuardForTest(lockName, async () => {
+      recordedOwnerBefore = await readFile(ownerPath, 'utf8');
+      const oldDate = new Date(Date.now() - 60_000);
+      await fsp.utimes(ownerPath, oldDate, oldDate);
+      await fsp.utimes(guardDir, oldDate, oldDate);
+      holderReady();
+      await holderCanExit;
+      recordedOwnerAfter = await readFile(ownerPath, 'utf8');
+    });
+
+    await holderEntered;
+    await assert.rejects(
+      contender.withLockGuardForTest(lockName, async () => 'stolen'),
+      (err: any) => err && err.name === 'SettingsLockTimeoutError',
+      `contender must not steal 60s-old live ${lockName} directory guard`,
+    );
+    assert.equal(await readFile(ownerPath, 'utf8'), recordedOwnerBefore, `live ${lockName} owner.json must remain intact`);
+    releaseHolder();
+    await holderPromise;
+    assert.equal(recordedOwnerAfter, recordedOwnerBefore);
+    assert.equal(fs.existsSync(guardDir), false, `${lockName}.guard must be removed cleanly on release`);
+
+    // Contender succeeds immediately once live holder released
+    const afterRelease = await contender.withLockGuardForTest(lockName, async () => 'acquired-after-release');
+    assert.equal(afterRelease, 'acquired-after-release');
+
+    // (2) Deterministic concurrent-reaper race:
+    //     Reaper B reads dead owner "dead-guard-1", confirms dead PID, and pauses right before claim/reap.
+    //     Meanwhile Reaper A reaps "dead-guard-1" and Fresh Owner C acquires a brand-new guard.
+    //     When Reaper B resumes while Fresh Owner C still holds the guard, Reaper B MUST NOT remove C's guard!
+    const raceDir = await tempDir();
+    const raceGuardDir = path.join(raceDir, `${lockName}.guard`);
+    const raceOwnerPath = path.join(raceGuardDir, 'owner.json');
+    const doomed = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const deadPid = doomed.pid!;
+    await fsp.mkdir(raceGuardDir, { recursive: true });
+    await writeFile(
+      raceOwnerPath,
+      JSON.stringify({ pid: deadPid, instanceId: 'dead-guard-1', createdAt: 1_000 }),
+      'utf8',
+    );
+    await new Promise<void>((resolve) => {
+      doomed.once('exit', () => resolve());
+      doomed.kill('SIGKILL');
+    });
+
+    let reaperBPausedResolve!: () => void;
+    const reaperBPaused = new Promise<void>((resolve) => { reaperBPausedResolve = resolve; });
+    let resumeReaperB!: () => void;
+    const reaperBGate = new Promise<void>((resolve) => { resumeReaperB = resolve; });
+    let hookInvocations = 0;
+
+    const reaperB = new Store(raceDir, {
+      lockGuardStrategy: 'directory',
+      lockGuardTimeoutMs: 250,
+      beforeFallbackGuardReapClaim: async () => {
+        hookInvocations += 1;
+        if (hookInvocations === 1) {
+          reaperBPausedResolve();
+          await reaperBGate;
+        }
+      },
+    });
+    const reaperAAndOwnerC = new Store(raceDir, { lockGuardStrategy: 'directory', lockGuardTimeoutMs: 2_000 });
+
+    const reaperBPromise = reaperB.withLockGuardForTest(lockName, async () => 'reaper-b-stole-it');
+    await reaperBPaused;
+
+    // Reaper A recovers dead-guard-1 and Fresh Owner C acquires and holds guardDir
+    let ownerCReady!: () => void;
+    const ownerCHolding = new Promise<void>((resolve) => { ownerCReady = resolve; });
+    let releaseOwnerC!: () => void;
+    const ownerCGate = new Promise<void>((resolve) => { releaseOwnerC = resolve; });
+    let freshOwnerJson = '';
+    const ownerCPromise = reaperAAndOwnerC.withLockGuardForTest(lockName, async () => {
+      freshOwnerJson = await readFile(raceOwnerPath, 'utf8');
+      assert.notEqual(JSON.parse(freshOwnerJson).instanceId, 'dead-guard-1');
+      ownerCReady();
+      await ownerCGate;
+      assert.equal(await readFile(raceOwnerPath, 'utf8'), freshOwnerJson, `Fresh Owner C ${lockName}.guard must stay intact`);
+      const entries = await fsp.readdir(raceGuardDir);
+      assert.deepEqual(entries, ['owner.json'], `no stray reap claim file may remain inside Fresh Owner C ${lockName}.guard`);
+    });
+
+    await ownerCHolding;
+    // Now let paused Reaper B run its reap attempt while Fresh Owner C still holds guardDir
+    resumeReaperB();
+    await assert.rejects(
+      reaperBPromise,
+      (err: any) => err && err.name === 'SettingsLockTimeoutError',
+      `paused Reaper B must not remove Fresh Owner C's ${lockName}.guard`,
+    );
+
+    releaseOwnerC();
+    await ownerCPromise;
+    assert.equal(fs.existsSync(raceGuardDir), false);
+  }
+
+  // (3) Multi-process simultaneous stale-lock contention using the forced fallback directory guard
+  const storeModulePath = path.resolve('dist/store.js');
+  const dirSrv = await tempDir();
+  const doomedSrv = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const deadSrvPid = doomedSrv.pid!;
+  await writeFile(
+    path.join(dirSrv, 'server.lock'),
+    JSON.stringify({ pid: deadSrvPid, token: 'dead-dir-srv', owner: 'server', startedAt: Date.now() }),
+    'utf8',
+  );
+  await new Promise<void>((resolve) => {
+    doomedSrv.once('exit', () => resolve());
+    doomedSrv.kill('SIGKILL');
+  });
+
+  const dirSrvScript = [
+    'const fs = require("fs"), path = require("path");',
+    'const { Store } = require(process.argv[1]);',
+    'const dir = process.argv[2];',
+    '(async () => {',
+    '  const s = new Store(dir, { lockGuardStrategy: "directory" });',
+    '  const release = await s.acquireServerOwnership();',
+    '  if (!release) { process.stdout.write("LOST\\n"); return; }',
+    '  const lockPath = path.join(dir, "server.lock");',
+    '  const before = fs.readFileSync(lockPath, "utf8");',
+    '  await new Promise((r) => setTimeout(r, 150));',
+    '  const after = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, "utf8") : "MISSING";',
+    '  await release();',
+    '  process.stdout.write(before === after ? "WON_INTACT\\n" : "STOLEN\\n");',
+    '})().catch((e) => { console.error(e); process.exit(1); });',
+  ].join('\n');
+
+  const dirSrvOutcomes = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      execFileAsync(process.execPath, ['-e', dirSrvScript, storeModulePath, dirSrv])
+        .then((o) => o.stdout.trim()),
+    ),
+  );
+  assert.equal(dirSrvOutcomes.filter((o) => o === 'WON_INTACT').length, 1, `directory guard server.lock expected 1 winner, got ${JSON.stringify(dirSrvOutcomes)}`);
+  assert.equal(dirSrvOutcomes.filter((o) => o === 'LOST').length, 4);
+  assert.equal(fs.existsSync(path.join(dirSrv, 'server.lock')), false);
+
+  const dirSet = await tempDir();
+  const doomedSet = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const deadSetPid = doomedSet.pid!;
+  await writeFile(
+    path.join(dirSet, 'settings.lock'),
+    JSON.stringify({ pid: deadSetPid, token: 'dead-dir-set', createdAt: Date.now() }),
+    'utf8',
+  );
+  await new Promise<void>((resolve) => {
+    doomedSet.once('exit', () => resolve());
+    doomedSet.kill('SIGKILL');
+  });
+
+  const dirSetScript = [
+    'const { Store } = require(process.argv[1]);',
+    'const dir = process.argv[2];',
+    'const idx = process.argv[3];',
+    '(async () => {',
+    '  const s = new Store(dir, { lockGuardStrategy: "directory" });',
+    '  try {',
+    '    await s.setupPasswordAtomic("dir-contend-pass-" + idx + "-1234");',
+    '    process.stdout.write("SETUP_OK\\n");',
+    '  } catch (e) {',
+    '    process.stdout.write((e && e.code ? e.code : String(e)) + "\\n");',
+    '  }',
+    '})().catch((e) => { console.error(e); process.exit(1); });',
+  ].join('\n');
+
+  const dirSetOutcomes = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) =>
+      execFileAsync(process.execPath, ['-e', dirSetScript, storeModulePath, dirSet, String(idx)])
+        .then((o) => o.stdout.trim()),
+    ),
+  );
+  assert.equal(dirSetOutcomes.filter((o) => o === 'SETUP_OK').length, 1, `directory guard settings.lock expected 1 setup winner, got ${JSON.stringify(dirSetOutcomes)}`);
+  assert.equal(dirSetOutcomes.filter((o) => o === 'SETUP_ALREADY_COMPLETED').length, 4);
+  assert.equal(fs.existsSync(path.join(dirSet, 'settings.lock')), false);
+});
+
 test('Blocker 2: cross-process reset enforces offline ownership (exit 6), invalidates persisted pairing codes, revokes old sessions, preserves devices, and serializes with changePassword', async () => {
   // (1) Persisted pending-pairing.json stores only SHA-256 hash and is invalidated across Store instances on reset
   const { dir, store: storeA } = await newStore();
