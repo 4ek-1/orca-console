@@ -6,7 +6,7 @@
 
 ## 3.1 ลำดับงานหลังแบบผ่าน (Execution Sequence & Model Policy)
 
-1. **คำตัดสินของเจ้าของครบทั้ง 12 ข้อ + ยืนยันค่าเริ่มต้นย่อยข้อ 4.1–4.2 ครบแล้ว** ใน [07-owner-decisions.md](./07-owner-decisions.md)
+1. **คำตัดสินของเจ้าของครบทั้ง 12 ข้อ + ยืนยันค่าเริ่มต้นย่อยข้อ 4.1–4.3 ครบแล้ว** ใน [07-owner-decisions.md](./07-owner-decisions.md)
 2. **เฟส 1 — งานติดตั้งเครื่องมือบน Windows (แผนกระบบ: มันเดย์ / Monday)** — ส่วนใหญ่ติดตั้งแล้ว (VS2022 17.14, Rust 1.100, tauri-cli 2.12.6, Tailscale 1.104.7) เหลือยืนยัน ExecutionPolicy ทั้ง PS 5.1/PS 7, สร้าง Minisign keypair, โฟลเดอร์ `console-data` (และ `cloudflared` เฉพาะเมื่อเจ้าของเลือกใช้ Cloudflare)
    - **คนทำ:** OpenCode `deepseek-v4.1-flash-low` (ยกระดับสูงสุด `high`, Swarm ≤ 5) — ทำตาม [05-monday-setup.md](./05-monday-setup.md)
    - **คนตรวจ:** Codex `gpt-6.2-sol` (`medium`) — รันสคริปต์ 5.4 ที่แก้แล้ว
@@ -284,19 +284,21 @@ export interface RemoteAccessStatus {
   bindHost: string;            // '127.0.0.1' เสมอ
   port: number;
   activeUrl: string | null;
-  /** ข้อความเตือนภาษาไทยเมื่อประตูที่เปิดจริงไม่ตรงกับ mode ที่บันทึกไว้ หรือเมื่อมีประตูที่ยืนยันสถานะไม่ได้ */
+  /** ข้อความเตือนภาษาไทยเมื่อประตูที่เปิดจริงไม่ตรงกับ mode ที่บันทึกไว้ และ/หรือเมื่อมีประตูที่ยืนยันสถานะไม่ได้ (เชื่อมหลายข้อความด้วย ' · '; ละฟิลด์/undefined เมื่อไม่มีปัญหา) */
   mismatch?: string;
-  /** รายชื่อประตูที่ probe คืน 'unknown' (ห้ามนับว่าปิดแล้วเด็ดขาด) */
+  /** รายชื่อประตูที่ probe คืน 'unknown' (คืนเป็นอาเรย์เสมอ: [] เมื่อยืนยันครบ หรือสมาชิกจาก 'tailscale-funnel' / 'tailscale-serve'; ห้ามนับว่าปิดแล้วเด็ดขาด) */
   unverifiedDoors?: RemoteAccessMode[];
   tailscale: {
     installed: boolean;
-    /** แยกกรณีไม่พบไฟล์ CLI (not-installed) ออกจาก probe ล้มเหลว/timeout (unknown) */
+    /** แยกกรณีพบ CLI ('installed'), ไม่พบไฟล์ CLI ('not-installed'), ออกจาก probe ล้มเหลว/timeout ('unknown') */
     installation?: TailscaleInstallation;
     version: string | null;
     loggedIn: boolean;
     funnelEnabled: boolean;    // true เฉพาะเมื่อ funnelState === 'open'
     serveEnabled: boolean;     // true เฉพาะเมื่อ serveState === 'open'
+    /** สถานะจริงของประตู Funnel ('open' | 'closed' | 'unknown') */
     funnelState?: DoorObservation;
+    /** สถานะจริงของประตู Serve ('open' | 'closed' | 'unknown') */
     serveState?: DoorObservation;
     dnsName: string | null;
   };
@@ -324,11 +326,13 @@ export interface AutoPickResult {
   ineligibleItems: Array<{ choice: Choice; status: 'reserve' | 'stop' | 'blocked'; reason: string }>;
   changed: boolean;
   reasons: string[];
+  /** เกณฑ์โควตาจากซันเดย์ที่ใช้ในการจัดลำดับ (หรือ quota.thresholds ?? null เมื่อคงลำดับเดิมเพราะอ่านเกณฑ์/โควตาไม่ได้หรือข้อมูลเก่า) */
+  thresholdsUsed: SundayThresholds | null;
 }
 ```
 ฟังก์ชันหลักที่ W2 ต้อง export:
 - `syncDepartments(...)`, `saveDepartmentsConfig(...)` (คงเดิม)
-- `loadSundayThresholds(settings: Settings, pathValidator: (p: string) => string): SundayThresholds | null` — อ่านจาก `settings.sundayThresholdsPath` (ผ่าน allowed-root guard, **ห้าม hardcode ค่า fallback**)
+- `loadSundayThresholds(settings: Settings, pathValidator?: (p: string) => string): SundayThresholds | null` — อ่าน **เฉพาะจากไฟล์แยก `settings.sundayThresholdsPath` (`thresholds.json`) เท่านั้น** ผ่าน allowed-root guard (**ไม่มี fallback ไปอ่านฟิลด์ `thresholds` ใน `latest.json` หรือแหล่งอื่น และห้าม hardcode ค่า fallback**)
 - `getQuotaSnapshot(settings: Settings, options?: { forceRefresh?: boolean; cliRunner?; pathValidator?: (p: string) => string }): Promise<QuotaSnapshot>`
 - `reorderByQuota(choices: Choice[], quota: QuotaSnapshot, opts: { coordinatorProvider?: string; blockedRules: BlockedRule[] }): AutoPickResult` — ใช้ `quota.thresholds` ที่อ่านจากซันเดย์เท่านั้น (**ไม่มีตัวเลขเกณฑ์ hardcode ในฟังก์ชัน!**)
 - `getRemoteAccessStatus(settings: Settings, cliRunner?, listenPort?: number): Promise<RemoteAccessStatus>` — ใช้ `execFile` เท่านั้น; เมื่อส่ง `listenPort` มาให้ใช้เป็นพอร์ตจริงที่เซิร์ฟเวอร์กำลังฟัง (ค่าสำรองเมื่อไม่ส่งคือ `settings.server.port`)
@@ -484,16 +488,18 @@ export function getClientKey(
 | `POST /api/devices/revoke-all` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าผ่าน proxy) | *(bodyless หรือ `{}` `application/json`)* | `{ ok: true, revokedCount }` | เพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด |
 | `GET /api/remote-access` | Authenticated | - | `{ status: RemoteAccessStatus, canManageRemoteAccess }` | ส่ง `ctx.listenPort` เข้า `getRemoteAccessStatus`; สถานะทั้ง 4 โหมด, URL ที่ใช้งาน, คำแนะนำเมื่อ Tailscale ยังไม่ล็อกอินหรือ Cloudflare ยังไม่ตั้งค่า |
 | `POST /api/remote-access/mode` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy) | `{ mode, cloudflareTunnel? }` (`application/json`) | `{ ok: true, status: RemoteAccessStatus }` | ส่ง `ctx.listenPort` เข้า `applyRemoteAccessMode`; สลับประตู `off` / `tailscale-funnel` / `tailscale-serve` / `cloudflare-tunnel` โดยไม่แก้โปรแกรม |
-| `POST /api/logout` | Authenticated | `{ allDevices? }` (optional `application/json`) | `{ ok: true }` | ลบ session ปัจจุบัน (หรือถ้าเป็น per-device pass ให้ลบ cookie/หรือเพิกถอนตามตัวเลือก) |
+| `POST /api/logout` | Authenticated | `{ allPasswordSessions?, allDevices? }` (optional `application/json`, ≤ 16 KB, หรือ bodyless) | `{ ok: true }` (+ `Set-Cookie` ล้าง `orca_session` `Max-Age=0`) | • `allPasswordSessions: true` (ปุ่ม "ออกจากระบบทุกเซสชันรหัสผ่าน" ใช้ได้ทั้ง PC และมือถือ): ล้างเซสชันรหัสผ่านทั้งหมดใน `sessions.json` รวมของผู้เรียก + ล้าง cookie โดย **ไม่แตะ `devices.json`** (อุปกรณ์ที่จับคู่ไว้ยังใช้งานต่อได้) และจบคำขอทันที<br>• ค่าเริ่มต้น (ไม่ส่งธง): ลบเฉพาะเซสชันรหัสผ่านปัจจุบันใน `sessions.json` (เมื่อล็อกอินด้วยรหัสผ่าน) + ล้าง cookie (ไม่เพิกถอน per-device pass)<br>• `allDevices: true`: ล้างเซสชันรหัสผ่านทั้งหมด และเพิกถอนอุปกรณ์ที่จับคู่ทั้งหมด **เฉพาะเมื่อ `ctx.loopbackDirect === true`** (หากเรียกจากมือถือ/proxy จะไม่แตะ `devices.json`) |
 | `POST /api/change-password` | Authenticated (**Rate limit 5/10m→15m + shared scrypt semaphore max 2**; `signOutAllDevices` = **Loopback-direct เท่านั้น**) | `{ currentPassword, newPassword, signOutAllDevices? }` (`application/json`, ≤ 16 KB; รองรับ alias `revokePairedDevices` / `allDevices`) | `{ ok: true, revokedDeviceCount }` | ตรวจ `signOutAllDevices` off-PC → **`403`** ก่อน rate limit/scrypt; จากนั้นตรวจ `rateLimiter.check` + shared scrypt semaphore (`429`); รหัสเดิมผิด (`INVALID_CURRENT_PASSWORD`) เรียก `rateLimiter.recordFailure` (ครบ 5/10m → `429` `Retry-After: 900`, ครั้ง 3–4 หน่วง 1s/3s แล้วตอบ `400`); สำเร็จเรียก `recordSuccess`; แปลง `ChangePasswordResult.code` โดยตรง: `INVALID_CURRENT_PASSWORD` / `INVALID_NEW_PASSWORD` / `PASSWORD_NOT_SET` / `SETTINGS_INVALID_PATH` → **`400`** `{ error, code }`; `DEVICES_READ_FAILED` / `SETTINGS_WRITE_FAILED` / `DEVICES_REVOKE_FAILED` / `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` / `ROLLBACK_FAILED` → **`500`** `{ error, code, rollback? }`; `SettingsCorruptError` → **`503`** |
 | `GET /api/state` | Authenticated | - | `{ settings, profiles, active, options, optionsError, departments, warnings, quota, remoteAccess, devices, canManageRemoteAccess }` | โหลดสถานะเริ่มต้นทั้งหมดในครั้งเดียว |
 | `POST /api/profiles/new`, `POST /api/profiles`, `DELETE /api/profiles/:id`, `POST /api/active`, `POST /api/warnings` | Authenticated | ตามเดิม (`application/json` สำหรับ POST) | ตามเดิม | ซิงก์ `active-profile.json` แบบ atomic |
-| `POST /api/settings` | Authenticated (**`remoteAccess`, `server`, `desktop` และ `optionsPath`/`sundayThresholdsPath`/`sundayLatestReadingPath` = Loopback-direct เท่านั้น → `403`**) | `Partial<Settings>` (`application/json`) | `{ ok: true, settings }` | ปฏิเสธ `body.remoteAccess !== undefined`, `body.server !== undefined`, หรือ `body.desktop !== undefined` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect`; ฟิลด์อื่น (`coordinatorProvider`, `globalBlocked`) ยังแก้จากมือถือได้; path ทั้งสามเปลี่ยนค่าได้เฉพาะ loopback-direct (**`403`** เมื่อค่าเปลี่ยน — ส่งค่าเดิมกลับมาบนมือถือได้); ตรวจ allowed read paths (`400` เมื่อ UNC/นอกขอบเขต) + ซิงก์ `active-profile.json` |
+| `POST /api/settings` | Authenticated (**`remoteAccess`, `server`, `desktop` และเปลี่ยนค่า `optionsPath`/`sundayThresholdsPath`/`sundayLatestReadingPath` = Loopback-direct เท่านั้น → `403`**) | `Partial<Settings>` (`application/json`) | `{ ok: true, settings }` | ปฏิเสธ `body.remoteAccess !== undefined`, `body.server !== undefined`, หรือ `body.desktop !== undefined` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect`; เส้นทางไฟล์ซันเดย์ทั้งสาม (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) เปลี่ยนค่าได้เฉพาะ loopback-direct (**`403`** เมื่อ `!ctx.loopbackDirect` และค่าที่ส่งมาต่างจากค่าปัจจุบัน โดยไม่แก้ `settings.json`; หากส่งค่าเดิมเท่าเดิมกลับมาพร้อมแก้ฟิลด์อื่นอย่าง `coordinatorProvider` หรือ `globalBlocked` ยังตอบ `200`); ตรวจ allowed read paths (`400` เมื่อ UNC/นอกขอบเขต) + ซิงก์ `active-profile.json` |
 | `GET /api/departments`, `POST /api/departments/config` | Authenticated | ตามเดิม (`application/json` สำหรับ POST) | ตามเดิม | รายชื่อแผนกอัตโนมัติ + จัดการเอง |
 | `GET /api/quota`, `POST /api/autopick/preview` | Authenticated | ตามเดิม (`application/json` สำหรับ POST) | `QuotaSnapshot` / `AutoPickResult` | ใช้เกณฑ์ไดนามิกจากซันเดย์ |
 | `GET /api/backup/export`, `POST /api/backup/import` | Authenticated (`import` ที่มี `settings` = **Loopback-direct เท่านั้น → `403`**) | ตามเดิม (`application/json` สำหรับ POST) | ตามเดิม | ไม่รวม `sessions.json`, `devices.json` และไม่รวม `passwordHash`/`passwordSalt`; ตรวจ allowed paths ตอน import |
 
-**คำตัดสินเจ้าของ 28 พ.ย. — `signOutAllDevices` เป็นคำสั่ง PC-only:** ตัวเลือกนี้ (และ alias `revokePairedDevices` / `allDevices`) ใช้ได้เฉพาะเครื่องคอมหลัก (`isLoopbackDirect === true`) เท่านั้น ถ้าส่งจากมือถือหรือผ่าน proxy ให้ตอบ **`403`** เหมือน `POST /api/devices/revoke-all`; การเปลี่ยนรหัสผ่านโดยไม่ส่งตัวเลือกนี้ยังทำได้จากมือถือ (โดยยังคงอยู่ใต้ rate limit + scrypt semaphore)
+**คำตัดสินเจ้าของ 28 พ.ย. — คำสั่งควบคุมที่เป็น PC-only (`isLoopbackDirect === true`, อื่นได้ `403`):**
+1. **`signOutAllDevices` ใน `POST /api/change-password`** (รวม alias `revokePairedDevices` / `allDevices`): ใช้ได้เฉพาะเครื่องคอมหลักเท่านั้น หากส่งจากมือถือหรือผ่าน proxy ให้ตอบ **`403`** เหมือน `POST /api/devices/revoke-all` (การเปลี่ยนรหัสผ่านโดยไม่ติ๊กตัวเลือกนี้ยังทำได้จากมือถือใต้ rate limit + scrypt semaphore)
+2. **เส้นทางไฟล์แหล่งข้อมูลซันเดย์ใน `POST /api/settings` (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`):** แก้ไขได้เฉพาะเครื่องคอมหลักเท่านั้น หากคำขอจากมือถือ/proxy ส่งค่าที่ต่างจากค่าปัจจุบันให้ตอบ **`403`** โดยไม่แก้ `settings.json` (แต่ยอมรับคำขอที่ส่งค่าเดิมเท่าเดิมกลับมาเพื่อให้ฟอร์มบนมือถือบันทึก `coordinatorProvider` ได้ และ UI มือถือแสดงช่องทั้งสามเป็น read-only)
 
 **คำตัดสินเจ้าของ 28 พ.ย. — `signOutAllDevices` เป็นคำสั่ง PC-only:** ตัวเลือกนี้ (และ alias `revokePairedDevices` / `allDevices`) ใช้ได้เฉพาะ direct loopback เท่านั้น ถ้าส่งจากมือถือหรือผ่าน proxy ให้ตอบ **`403`** เหมือน `POST /api/devices/revoke-all`; การเปลี่ยนรหัสผ่านโดยไม่ส่งตัวเลือกนี้ยังทำได้จากมือถือ
 
@@ -553,16 +559,16 @@ export function getClientKey(
        - `cloudflare-tunnel`: ตรวจว่า `cloudflared` ติดตั้งแล้ว และ `hostname`/`tunnelName`/`accessConfigured` ตั้งค่าแล้ว (ปฏิเสธลิงก์ `trycloudflare.com` / Quick Tunnel เด็ดขาด!) → รัน Named Tunnel `cloudflared tunnel run <tunnelName>` และรอหลักฐาน readiness ก่อนยืนยันสถานะ
 3. สร้าง `src/adapters/departments.ts`: รวมบอทจาก `orca bot list --json` + `departments.json` + custom/overrides/hidden
 4. สร้าง `src/adapters/quota.ts`:
-   - `loadSundayThresholds(settings, pathValidator)`: ตรวจ `settings.sundayThresholdsPath` ผ่าน `validateAllowedReadPath` แล้วอ่าน `thresholds.json` — **ห้ามมีตัวเลขเกณฑ์ hardcode (65/75/90/95/98) ในโค้ดเด็ดขาด**
+   - `loadSundayThresholds(settings, pathValidator)`: ตรวจ `settings.sundayThresholdsPath` ผ่าน `validateAllowedReadPath` แล้วอ่าน **เฉพาะไฟล์แยก `thresholds.json` เท่านั้น** — **ไม่มี fallback ไปอ่านฟิลด์ `thresholds` ที่ฝังอยู่ใน `latest.json` หรือแหล่งอื่น และห้ามมีตัวเลขเกณฑ์ hardcode (65/75/90/95/98) ในโค้ดเด็ดขาด**
    - อ่าน `latest.json` (ผ่าน `validateAllowedReadPath`) เก็บครบ `fiveHour`, `weekly`, **`monthly`** (`null` เมื่อไม่มีหน้าต่างเดือน) และ Antigravity 2 pools (`flash`/`argon`)
    - ประเมินสถานะทุกหน่วยตาม `thresholds`:
      - `stop` เมื่อ `fiveHour >= stop.fiveHour` || `weekly >= stop.weekly` || (`monthly !== null && monthly >= stop.monthly`) || หน้าต่างใดๆ `>= 100`
      - `reserve` (เฉพาะ `reserveProvider`) เมื่อไม่ถึง `stop` แต่ `fiveHour >= reserve.fiveHour` || `weekly >= reserve.weekly` → ตั้ง `workerBlockedByReserve: true`
      - `high` เมื่อ `fiveHour >= highFiveHour`, นอกนั้น `ready`
      - `0%` ที่ไร้ `resetsAt` → `unreadable`
-   - ถ้า `latest.json` เก่าเกิน `thresholds.maxCacheAgeMinutes` หรือหาย → fallback เรียก `orca account list --json` (cache 60 วิ) แล้วประเมินด้วย `thresholds` ที่อ่านมาจากไฟล์; ถ้า `thresholds.json` อ่านไม่ได้ → คืน `source: 'unavailable', thresholdsLoaded: false`
+   - ถ้า `thresholds.json` อ่านไม่ได้หรือรูปแบบผิด → คืน `{ source: 'unavailable', stale: false, thresholdsLoaded: false, thresholds: null, units: [], error }` ทันที (ไม่อ่าน `latest.json` มาเป็นเกณฑ์สำรองและไม่เรียก CLI); ถ้าอ่าน `thresholds.json` ได้แต่ `latest.json` เก่าเกิน `thresholds.maxCacheAgeMinutes` หรือหาย → fallback เรียก `orca account list --json` (cache 60 วิ) แล้วประเมินด้วย `thresholds` ที่อ่านมาจากไฟล์ `thresholds.json`
 5. สร้าง `src/adapters/autopick.ts`:
-   - implement สูตร Section 1.4.2 แบบ pure function โดยอ่านเกณฑ์ทั้งหมดจาก `quota.thresholds` (ไม่มีตัวเลข hardcode)
+   - implement สูตร Section 1.4.2 แบบ pure function โดยอ่านเกณฑ์ทั้งหมดจาก `quota.thresholds` (ไม่มีตัวเลข hardcode) และคืน `thresholdsUsed: SundayThresholds | null` ใน `AutoPickResult`
    - ค่ายผู้ประสานที่สถานะ `reserve` → ถูกจัดไป Tier 4 (`ineligible`, ห้าม worker/reviewer ใช้, เหตุผลระบุชัดว่าผู้ประสานยังทำงานต่อได้)
    - ทุกค่ายที่สถานะ `stop` (รวม 5ชม./สัปดาห์/เดือน/100%) → ถูกจัดไป Tier 4 (`ineligible`)
    - เมื่อ `quota.thresholdsLoaded === false` หรือ `quota.source === 'unavailable'` → คืนลำดับเดิมโดยไม่สลับ
@@ -573,7 +579,7 @@ export function getClientKey(
      2. ค่ายผู้ประสานที่ `fiveHour = 65` หรือ `weekly = 75` → ได้ `status: 'reserve'`, `workerBlockedByReserve: true` และถูกกันออกจาก workers (ดันไป `ineligibleItems`)
      3. ค่ายใดๆ ที่ `fiveHour = 90`, `weekly = 95`, `monthly = 98`, หรือหน้าต่างใด `= 100` → ได้ `status: 'stop'` และถูกกันออกทุกคน
      4. ค่ายที่ `monthly: null` → ไม่ติดเกณฑ์เดือนและไม่ถูกคำนวณเป็น 0%
-     5. เมื่อ `thresholds.json` อ่านไม่ได้ → คงลำดับเดิมไม่สลับ
+     5. เมื่อ `thresholds.json` อ่านไม่ได้ (แม้ `latest.json` จะมีอยู่หรือมีฟิลด์ `thresholds` ฝังอยู่) → ไม่ fallback ไปแหล่งอื่น คืน `thresholdsLoaded: false` / `source: 'unavailable'` และคงลำดับเดิมไม่สลับ
    - **เทสต์ Remote Access & Tailscale Status Fixtures (ใหม่ — คัดลอกจากตาราง F1–F19 ได้ตรง):**
      1. *Stateful shared-config transition:* สร้าง mock `cliRunner` ที่ให้ทั้ง `tailscale serve status --json` และ `tailscale funnel status --json` คืน `ServeConfig` ชุดเดียวกัน → สลับ `off` → `tailscale-funnel` (ยืนยัน `funnelState === 'open'`, `serveState === 'closed'`, `mismatch === undefined`, `options` เปิดเฉพาะ Funnel ไม่นับเป็น 2 ประตู) → `tailscale-serve` (ยืนยัน `reset` ก่อน, `serveState === 'open'`, `funnelState === 'closed'`) → `off` (ยืนยัน `reset`, ทั้งสองเป็น `'closed'`, `options[off].active === true`)
      2. *Fixture matrix F1–F19:* รันครบทุกแถวในตาราง Section 3.4.2 ยืนยัน `funnelState`, `serveState`, `unverifiedDoors`, และ `offOK` ตรงทุกแถว โดยเฉพาะ F13–F19 (ฟิลด์ผิดชนิด `{"Web":[],"TCP":"none","AllowFunnel":0}`, `AllowFunnel` ค่าไม่ใช่ boolean, พอร์ต `TCP` ผิดรูป, object ที่ไม่มีคีย์ที่รู้จัก, `""`/`null`/`[]`/JSON ขาดตอน, error ทั่วไป, split probe ล้มเหลว) ต้องได้ `ok: false`, `unverifiedDoors` ไม่ว่าง, และไม่บันทึก `mode: 'off'`
@@ -588,7 +594,7 @@ export function getClientKey(
      - รองรับ inject `nowMs` / `delayFn` เพื่อเทสต์ได้เร็วและแม่นยำไม่ต้องรอเวลาจริง
 2. สร้าง `src/routes.ts`: implement route handlers ครบตามตาราง Section 3.4.3 (รวม `/api/pairing/*`, `/api/devices*`, `/api/remote-access*`):
    - `POST /api/change-password`: ตรวจ `signOutAllDevices` (และ alias) off-PC → `403` ก่อน rate limit/scrypt; ใช้ shared `rateLimiter` + shared async `scrypt` semaphore (max 2) คุ้มกันการตรวจรหัสเดิม; รหัสเดิมผิดเรียก `recordFailure` (ครบ 5/10m → `429` `Retry-After: 900`), สำเร็จเรียก `recordSuccess`; แปลง `ChangePasswordResult.code` เป็น HTTP status (`400` / `500`, และ `503` สำหรับ `SettingsCorruptError`) โดยตรง **ห้ามเดาสาเหตุด้วยการตรวจรหัสผ่านซ้ำ**
-   - `POST /api/settings`: ปฏิเสธ `body.remoteAccess !== undefined`, `body.server !== undefined`, หรือ `body.desktop !== undefined` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect`
+   - `POST /api/settings`: ปฏิเสธ `body.remoteAccess !== undefined`, `body.server !== undefined`, หรือ `body.desktop !== undefined` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect` และปฏิเสธการเปลี่ยนค่า `optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath` ด้วย **`403`** เมื่อ `!ctx.loopbackDirect` (ยอมรับเฉพาะกรณีส่งค่าเดิมเท่าเดิมกลับมาเพื่อให้ฟอร์มมือถือบันทึกฟิลด์อื่นได้)
    - `GET /api/remote-access` และ `POST /api/remote-access/mode`: ส่ง `ctx.listenPort` ให้ `getRemoteAccessStatus` / `applyRemoteAccessMode` เสมอ
 3. สร้าง `src/server-v2.ts`:
    - Default `HOST = '127.0.0.1'`; ดึง `listenPort` จริงจาก `server.address().port` (fallback `options.listenPort ?? settings.server.port`)
@@ -614,7 +620,7 @@ export function getClientKey(
      6. **Real-PC Host/Origin/Sec-Fetch-Site/Content-Type (H3-8):** DNS rebinding (`Host: attacker.example:<port>`) ได้ `403` บน `/api/auth-state`, `/api/health`, `/api/setup`, `/api/pairing/create`, `/api/login`, `/`; cross-origin `text/plain` POST ไป `/api/setup` และ `/api/login` ได้ `403` และไม่เปลี่ยน state / ไม่ล็อก `loopback-direct`; `Origin: null` และ `Sec-Fetch-Site: cross-site`/`same-site` ได้ `403`; local `text/plain` POST ไป JSON route ได้ `415` ก่อน rate limit/scrypt; legitimate PC (WebView2 และ Rust healthcheck ที่ไม่มี `Origin`) ผ่าน `200`
      7. **Mode-Aware Forged-Header Matrix (H3-9):** ปลอม `CF-Connecting-IP` และเติม prefix ใน `X-Forwarded-For` ในครบทั้ง 4 โหมด (`tailscale-funnel`, `tailscale-serve`, `cloudflare-tunnel`, `off`) + non-loopback/LAN + XFF ขวาสุดผิดรูป → ทุกกรณีต้องถูกล็อก `429` (`Retry-After: 900`) ที่ครั้งที่ 5 และ `loopback-direct` บนคอมยังไม่ถูกล็อก
      8. **`POST /api/change-password` Rate Limit & Scrypt Semaphore (H3-10):** มือถือที่จับคู่แล้วส่ง `currentPassword` ผิด 5 ครั้งใน 10 นาที → หน่วงครั้งที่ 3–4 แล้วล็อก `429` (`Retry-After: 900`); ยิงพร้อมกัน 3 งานข้าม login/change-password → งานที่ 3 ได้ `429`
-     9. **`POST /api/settings` Loopback-Only `server` & `desktop` (H3-11):** มือถือที่จับคู่แล้วส่ง `{ server: { port: 9999 } }`, `{ desktop: { autoStart: false } }`, หรือ `{ remoteAccess: ... }` → ได้ **`403`** ทุกกรณี; ส่ง `{ coordinatorProvider }` / `{ globalBlocked }` ยังได้ `200`; direct loopback แก้ได้ทั้งหมด
+     9. **`POST /api/settings` Loopback-Only `server`, `desktop` & เส้นทางไฟล์ซันเดย์ (H3-11):** มือถือที่จับคู่แล้วส่ง `{ server: { port: 9999 } }`, `{ desktop: { autoStart: false } }`, `{ remoteAccess: ... }`, หรือเปลี่ยนค่า `optionsPath` / `sundayThresholdsPath` / `sundayLatestReadingPath` → ได้ **`403`** ทุกกรณีโดยไม่แก้ `settings.json`; ส่ง `{ coordinatorProvider }` / `{ globalBlocked }` หรือส่ง path ทั้งสามค่าเดิมเท่าเดิมพร้อม `{ coordinatorProvider }` ยังได้ `200`; direct loopback แก้ได้ทั้งหมด
 
 ### ชิ้นงาน W4: Frontend UI/UX v2 (Desktop + Mobile, ภาษาไทย), 4 Remote Modes, Pairing Modal & Offline QR
 ทำตาม wireframe และข้อความไทยใน [06-ux-ui.md](./06-ux-ui.md) ทุกประการ:
@@ -622,7 +628,7 @@ export function getClientKey(
 2. `public/components/qr-svg.js`: สร้าง SVG QR Code แบบ Offline 100% ในเครื่อง รองรับ URL ยาว (รวม `https://<node>.<tailnet>.ts.net/#pair=XXXX-...`) — ห้ามเรียก API/CDN ภายนอก
 3. `public/components/pairing-modal.js`: หน้าต่างแสดง QR จับคู่มือถือ + รหัสจับคู่ + ปุ่มคัดลอกรหัส + ปุ่มคัดลอกลิงก์จับคู่ + นับถอยหลัง 10 นาที + ปุ่มสร้างรหัสใหม่ / ยกเลิก
 4. `public/components/settings-panel.js`:
-   - ส่วนที่ 1: แหล่งข้อมูลซันเดย์ & ค่ายผู้ประสาน
+   - ส่วนที่ 1: แหล่งข้อมูลซันเดย์ (`optionsPath`, `sundayThresholdsPath`, `sundayLatestReadingPath`) & ค่ายผู้ประสาน — ช่อง path ทั้งสามแก้ไขได้เฉพาะบนคอมหลัก (`canManageRemoteAccess === true`) และแสดงเป็น `readonly` พร้อมคำอธิบายภาษาไทยเมื่อเปิดจากมือถือ/proxy
    - ส่วนที่ 2: **ช่องทางเข้าถึงระยะไกล (4 โหมด — แก้ได้เฉพาะบนคอมหลัก):**
      - การ์ด/ปุ่มเลือก: `Tailscale Funnel (ค่าเริ่มต้น)`, `Tailscale ส่วนตัว (Serve)`, `Cloudflare Tunnel (Named + Access)` *(แสดง disabled + ปุ่มดูคำแนะนำตั้งค่าเมื่อยังไม่พร้อม)*, `ปิด (เฉพาะคอมหลัก)`
      - ถ้าเปิดจากมือถือ (`!canManageRemoteAccess`): แสดงสถานะแบบอ่านอย่างเดียว + ข้อความ `"เปิด/ปิดหรือเปลี่ยนโหมดการเข้าถึงระยะไกลได้เฉพาะบนเครื่องคอมหลักเท่านั้น"`
@@ -630,7 +636,7 @@ export function getClientKey(
    - ส่วนที่ 3: **การจับคู่มือถือ & อุปกรณ์ที่จับคู่แล้ว:**
      - ปุ่ม **`[+ จับคู่มือถือ]`** (แสดง/เปิดใช้งานเฉพาะเมื่อ `canManageRemoteAccess === true` บนคอมหลัก) เปิด `pairing-modal.js`
      - รายชื่ออุปกรณ์ที่จับคู่: ชื่ออุปกรณ์, เวลาใช้งานล่าสุด, ป้าย `(เครื่องนี้)` ถ้าตรงกับเครื่องปัจจุบัน, และปุ่ม **`[เพิกถอนสิทธิ์]`** แยกแต่ละเครื่อง (+ ปุ่มเพิกถอนทั้งหมดบนคอมหลัก)
-   - ส่วนที่ 4–5: โปรแกรม Windows (เวอร์ชัน, autostart, `console-data`, อัปเดต) & ความปลอดภัย/สำรองข้อมูล
+   - ส่วนที่ 4–5: โปรแกรม Windows (เวอร์ชัน, autostart, `console-data`, อัปเดต) & ความปลอดภัย/สำรองข้อมูล (ช่องติ๊ก `"ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย"` ในหน้าเปลี่ยนรหัสผ่านแสดงเฉพาะบนคอมหลัก `isLoopbackDirect === true`; ปุ่ม `"ออกจากระบบทุกเซสชันรหัสผ่าน"` เรียก `POST /api/logout` ด้วย `{ allPasswordSessions: true }`)
 5. `public/components/quota-strip.js`: แสดงสถานะ `ready` / `high` / `reserve` (ผู้ประสานสำรอง — ห้าม worker) / `stop` (หยุดรอรีเซ็ต) และแสดงหน้าต่างเดือน (`monthly`) สำหรับค่ายที่มี (เช่น OpenCode Go)
 6. `public/components/choice-list.js`, `department-card.js`, `blocked-panel.js`, `departments-panel.js`: คงสเปกครบ (1+2..10, Auto-pick ป้ายเต็ม, Swarm guard 30%/0=ปิด, ห้ามใช้ส่วนกลาง+เฉพาะแผนก)
 7. `public/app.js`:
@@ -690,6 +696,6 @@ export function getClientKey(
      - เพิ่ม `listenPort: number` ใน `ApiRouteContext` และส่ง `ctx.listenPort` เข้า `getRemoteAccessStatus` / `applyRemoteAccessMode`
      - `readJsonBody`: ตรวจ `isJsonContentType(req)` (โยน `UnsupportedMediaTypeError` → `415` หากไม่ใช่ `application/json`)
      - `POST /api/change-password`: หลังตรวจ PC-only `signOutAllDevices` (`403`), ให้ตรวจ `rateLimiter.check` → จอง shared `scrypt` semaphore (max 2, คืนใน `finally`) → เรียก `store.changePassword`; เมื่อ `INVALID_CURRENT_PASSWORD` เรียก `rateLimiter.recordFailure` (ล็อก → `429` + `Retry-After`, มิฉะนั้นหน่วง `delayMs` แล้ว `400`), เมื่อสำเร็จเรียก `rateLimiter.recordSuccess`
-     - `POST /api/settings`: เมื่อ `!ctx.loopbackDirect` และ `body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined` → ตอบ **`403`** ทันที
+     - `POST /api/settings`: เมื่อ `!ctx.loopbackDirect` และ `body.remoteAccess !== undefined || body.server !== undefined || body.desktop !== undefined` หรือเปลี่ยนค่า `optionsPath` / `sundayThresholdsPath` / `sundayLatestReadingPath` → ตอบ **`403`** ทันที (ยอมรับเฉพาะการส่ง path ค่าเดิมเท่าเดิมกลับมาจากฟอร์มมือถือ)
   4. ใน `src/server-v2.test.ts`: เพิ่มเทสต์ครบตาม `H3-8`, `H3-9`, `H3-10`, `H3-11` และยืนยันว่า `H3-3` ตรวจ lockout `900s` (15 นาที)
   5. ตรวจรัน: `npm.cmd run build; node --test dist/server-v2.test.js`
