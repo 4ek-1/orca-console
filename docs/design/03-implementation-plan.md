@@ -124,6 +124,49 @@ export interface SundayThresholds {
   zeroPercentWithoutResetIsUnknown: boolean;
 }
 
+export interface ChangePasswordOptions {
+  keepSessionToken?: string;
+  revokeDevices?: boolean;      // true เมื่อผู้ใช้ติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย"
+}
+
+export type ChangePasswordErrorCode =
+  | 'PASSWORD_NOT_SET'          // ยังไม่ได้ตั้งรหัสผ่านใน settings.json
+  | 'INVALID_CURRENT_PASSWORD'  // รหัสผ่านปัจจุบันไม่ถูกต้อง
+  | 'INVALID_NEW_PASSWORD'      // รหัสผ่านใหม่ความยาวไม่อยู่ในช่วง 8..128
+  | 'SETTINGS_INVALID_PATH'     // settings.json มี path นอก allowed roots หรือ UNC (ปฏิเสธก่อนแตะดิสก์)
+  | 'SETTINGS_WRITE_FAILED'     // เขียนรหัสผ่านใหม่ลง settings.json ไม่สำเร็จ (ยังไม่ได้แตะ devices/sessions)
+  | 'DEVICES_READ_FAILED'       // อ่าน devices.json ไม่ได้ในช่วง preflight (ยังไม่ได้แตะไฟล์ใด)
+  | 'DEVICES_REVOKE_FAILED'     // ลบรายการอุปกรณ์ใน devices.json ไม่สำเร็จ (กู้คืนรหัสเดิมแล้ว)
+  | 'SESSIONS_REVOKE_FAILED'    // ล้าง sessions.json ไม่สำเร็จ (กู้คืนรหัสเดิม + อุปกรณ์ที่ยังไม่ถูกเพิกถอนแยกแล้ว)
+  | 'ROLLBACK_PARTIAL'          // เปลี่ยนรหัสไม่สำเร็จ และกู้คืนได้เพียงบางส่วน (เช่น กู้คืนรหัสเดิมได้แต่ devices.json ไม่ได้)
+  | 'ROLLBACK_FAILED';          // เปลี่ยนรหัสไม่สำเร็จ และกู้คืนรหัสเดิมลง settings.json ไม่สำเร็จ
+
+export interface ChangePasswordRollbackStatus {
+  /** true = กู้คืนรหัสผ่านเดิมลง settings.json สำเร็จ (หรือยังไม่เคยถูกเขียนทับ) */
+  passwordRestored: boolean;
+  /** 'not_needed' = ยังไม่เคยล้าง devices.json · 'restored' = กู้คืนรายการอุปกรณ์สำเร็จ · 'failed' = กู้คืน devices.json ไม่สำเร็จ */
+  devicesRestored: 'not_needed' | 'restored' | 'failed';
+  /** จำนวนอุปกรณ์ที่ถูกเพิกถอนรายเครื่องแทรกระหว่างทางและไม่ถูกคืนชีพตอน rollback */
+  preservedConcurrentRevocations: number;
+  /** รายละเอียดเพิ่มเติมเฉพาะข้อผิดพลาดตอน rollback (ไม่มี path ภายในเครื่องหรือ stack trace) */
+  details?: string[];
+}
+
+export type ChangePasswordResult =
+  | {
+      ok: true;
+      revokedDeviceCount: number;
+    }
+  | {
+      ok: false;
+      code: ChangePasswordErrorCode;
+      /** ข้อความภาษาไทยสำหรับแสดงผลให้ผู้ใช้ (ไม่มี stack trace หรือ path ภายในเครื่อง) */
+      message: string;
+      /** สาเหตุตั้งต้นเมื่อ code เป็น ROLLBACK_PARTIAL หรือ ROLLBACK_FAILED */
+      causeCode?: 'DEVICES_REVOKE_FAILED' | 'SESSIONS_REVOKE_FAILED';
+      rollback?: ChangePasswordRollbackStatus;
+    };
+
 // คง Choice, BlockedRule, EscalationConfig, SwarmConfig, AutoPickConfig, DepartmentProfile, Profile ตามเดิม
 export interface Settings {
   schemaVersion: 2;
@@ -145,9 +188,54 @@ export interface Settings {
 - `redeemPairingCodeAtomic(code: string, deviceName: string, userAgentSummary: string, nowMs?: number): { ok: true; token: string; device: PairedDevicePublic } | { ok: false; reason: 'invalid_or_expired' }` — ตรวจแบบ synchronous/atomic: ถ้าตรง hash และยังไม่หมดอายุและยังไม่ถูกใช้ → ลบรหัสค้างทันที (single-use) → ออก 256-bit random token → บันทึกเฉพาะ `SHA-256(token)` ลง `devices.json` แบบ atomic → คืน `token` + `device`
 - `verifyDeviceToken(rawToken: string, nowMs?: number): PairedDevicePublic | null` — เทียบ `SHA-256(rawToken)` ใน `devices.json` ด้วย `timingSafeEqual`; อัปเดต `lastUsedAt` (throttled ทุก ≥ 5 นาที)
 - `listPairedDevices(currentDeviceId?: string): PairedDevicePublic[]` — คืนรายการอุปกรณ์ **โดยไม่คืน `tokenHash`**
-- `revokePairedDevice(deviceId: string): boolean` — ลบออกจาก `devices.json` แบบ atomic ทันที
-- `revokeAllPairedDevices(): number` — ลบอุปกรณ์ทั้งหมดออกจาก `devices.json`
+- `revokePairedDevice(deviceId: string): boolean` — ลบออกจาก `devices.json` แบบ atomic ทันที (และหากมีธุรกรรม `changePassword` กำลังทำงานอยู่ ต้องบันทึก `deviceId` ลงชุด tombstone เพื่อไม่ให้ rollback คืนชีพอุปกรณ์นั้น)
+- `revokeAllPairedDevices(): number` — ลบอุปกรณ์ทั้งหมดออกจาก `devices.json` (และบันทึกทุก `id` ในธุรกรรม `changePassword` ที่ค้างอยู่ลง tombstone ด้วย)
+- `changePassword(currentPassword: string, newPassword: string, options?: ChangePasswordOptions): Promise<ChangePasswordResult>` — เปลี่ยนรหัสผ่านแบบ all-or-nothing ตามข้อกำหนดด้านล่าง
 - `exportBackup()` — **ไม่รวม `sessions.json` และไม่รวม `devices.json`**
+
+#### สัญญา `changePassword` แบบ All-or-Nothing (เมื่อติ๊ก "ออกจากระบบทุกเครื่องที่จับคู่ไว้ด้วย")
+- **นิยาม All-or-Nothing:**
+  - คำขอจะคืน `{ ok: true, revokedDeviceCount }` ก็ต่อเมื่อ **ทุกขั้นสำเร็จครบ**: (1) เขียนรหัสผ่านใหม่ลง `settings.json` (2) ถ้า `options.revokeDevices === true` ลบรายการอุปกรณ์ที่จับคู่ใน `devices.json` และ (3) ล้างเซสชันรหัสผ่านอื่นใน `sessions.json` (คง `options.keepSessionToken` ถ้าระบุ)
+  - หากล้มเหลวในช่วง **Preflight** (ก่อนขั้นที่ 2): ห้ามแก้ไฟล์ใด (`settings.json`, `devices.json`, `sessions.json` ต้องไม่ถูกแตะเลย)
+  - หากล้มเหลวในช่วง **Commit** (ขั้นที่ 3 หรือ 4): ต้องทำ **Rollback** คืนรหัสผ่านเดิมใน `settings.json` และ (ถ้าล้าง `devices.json` ไปแล้ว) คืนเฉพาะอุปกรณ์ที่ **ไม่ได้ถูกเพิกถอนรายเครื่องแทรกระหว่างทาง** ให้กลับสู่สถานะเดิม
+  - หากการกู้คืนบางส่วนล้มเหลว: ห้ามหยุดก่อนกู้คืนรหัสผ่านเดิม และต้องคืน `ChangePasswordResult` ที่มี `code` (`ROLLBACK_PARTIAL` หรือ `ROLLBACK_FAILED`), `causeCode`, และ `rollback` ให้ W3 แทนการโยน `Error` เปล่า (ยกเว้น `SettingsCorruptError` ตอนอ่าน `settings.json` ซึ่งยังคงโยนต่อเพื่อรักษา fail-closed `503`)
+- **ลำดับขั้นการทำงานแบบเป๊ะๆ (Exact Step Order — รันใต้ per-Store async mutex กัน 2 `changePassword` ซ้อนกัน):**
+  1. **Preflight (ห้ามเขียนไฟล์ใด):**
+     1. เรียก `getSettings()` (ถ้า `settings.json` เสียหาย → โยน `SettingsCorruptError`)
+     2. ตรวจว่ามี `settings.passwordHash` และ `settings.passwordSalt` → ถ้าไม่มีคืน `{ ok: false, code: 'PASSWORD_NOT_SET', message }`
+     3. ตรวจ `currentPassword` ด้วย `verifyPasswordAsync` → ถ้าไม่ตรงคืน `{ ok: false, code: 'INVALID_CURRENT_PASSWORD', message }`
+     4. ตรวจความยาว `newPassword` (`8..128`) → ถ้านอกช่วงคืน `{ ok: false, code: 'INVALID_NEW_PASSWORD', message }`
+     5. แฮชรหัสใหม่ด้วย `hashPasswordAsync(newPassword)`
+     6. ประกอบ `nextSettings` (อัปเดตเฉพาะ `passwordHash`/`passwordSalt`) และตรวจทุก read path ด้วย `assertSettingsPathsAllowed(nextSettings)` → ถ้าไม่ผ่านคืน `{ ok: false, code: 'SETTINGS_INVALID_PATH', message }` (**ต้องไม่เพิกถอนอุปกรณ์ใด**)
+     7. ถ้า `options.revokeDevices === true` → เรียก `readDevices()` เพื่อยืนยันว่า `devices.json` อ่านได้ไม่เสียหาย → ถ้าล้มเหลวคืน `{ ok: false, code: 'DEVICES_READ_FAILED', message }` (**ต้องไม่เปลี่ยนรหัสผ่าน**)
+  2. **Commit 1 — เขียนรหัสผ่านใหม่ (`settings.json`):**
+     - จำ `previousCreds = { passwordHash: settings.passwordHash, passwordSalt: settings.passwordSalt }`
+     - เรียก `await writeSettingsAndSync(nextSettings)` → ถ้าล้มเหลว คืน `{ ok: false, code: 'SETTINGS_WRITE_FAILED', message }` (ยังไม่ได้แตะ `devices.json` หรือ `sessions.json`)
+  3. **Commit 2 — เพิกถอนอุปกรณ์ที่จับคู่ (เฉพาะเมื่อ `options.revokeDevices === true`):**
+     - **อ่าน `devices.json` ใหม่แบบ synchronous ทันทีหลัง `await writeSettingsAndSync` จบ** (ห้ามใช้ผลอ่านจากขั้นที่ 1! เพื่อไม่ให้ snapshot เก่าไปทับการเพิกถอนรายเครื่องที่เกิดแทรกระหว่างรอเขียน `settings.json`)
+     - ตั้งสถานะธุรกรรมบน `Store`: `activePasswordChangeRevocation = { snapshot: freshDevices.slice(), tombstoneIds: new Set<string>() }`
+     - ถ้า `freshDevices.length > 0` → เขียน `{ schemaVersion: 1, devices: [] }` ลง `devices.json` แบบ atomic sync แล้วตั้ง `devicesRevoked = true`, `revokedDeviceCount = freshDevices.length` (ถ้าว่างอยู่แล้วตั้ง `devicesRevoked = false`, `revokedDeviceCount = 0`)
+     - ถ้าขั้นนี้อ่านหรือเขียน `devices.json` ล้มเหลว → ตั้ง `causeCode = 'DEVICES_REVOKE_FAILED'` แล้วไป **Rollback**
+  4. **Commit 3 — ล้างเซสชันรหัสผ่านอื่น (`sessions.json`):**
+     - เรียก `await revokeAllSessionsExcept(options.keepSessionToken)`
+     - ถ้าล้มเหลว → ตั้ง `causeCode = 'SESSIONS_REVOKE_FAILED'` แล้วไป **Rollback**
+  5. **สำเร็จ:** ล้าง `activePasswordChangeRevocation = null` ใน `finally` และคืน `{ ok: true, revokedDeviceCount }`
+- **กฎไม่คืนชีพอุปกรณ์ที่ถูกเพิกถอนแทรกระหว่างทาง (Concurrent Revoke Preservation):**
+  - **หน้าต่างที่ 1 (ระหว่าง `await writeSettingsAndSync` ในขั้นที่ 2):** ขั้นที่ 3 อ่าน `freshDevices` ใหม่แบบ synchronous หลัง `await` จบ อุปกรณ์ที่ถูก `revokePairedDevice(id)` ไปแล้วจึงไม่อยู่ใน `snapshot` ตั้งแต่ต้น
+  - **หน้าต่างที่ 2 (ระหว่าง `await revokeAllSessionsExcept` ในขั้นที่ 4):**
+    - เมื่อ `revokePairedDevice(id)` ถูกเรียกขณะ `activePasswordChangeRevocation !== null`: ให้ลบจาก `devices.json` (ถ้ามี) **และ** เพิ่ม `id` ลง `tombstoneIds`; หาก `id` ไม่อยู่บนดิสก์ (เพราะถูก bulk-clear ในขั้นที่ 3) แต่อยู่ใน `snapshot` ให้คืน `true` เพื่อยืนยันว่าการเพิกถอนสำเร็จและจะไม่ถูก rollback คืนชีพ
+    - เมื่อ `revokeAllPairedDevices()` ถูกเรียกขณะ `activePasswordChangeRevocation !== null`: เพิ่มทุก `id` ใน `snapshot` ลง `tombstoneIds` เช่นกัน
+- **ลำดับการ Rollback แบบเป๊ะๆ (Exact Rollback Order — แยก `try/catch` อิสระทั้ง 2 ขั้น):**
+  ล้าง `activePasswordChangeRevocation = null` ในบล็อก `finally` เสมอ:
+  1. **R1 — กู้คืนรหัสผ่านเดิมก่อนเสมอ (independent `try/catch`):** อ่าน `settings.json` ล่าสุดบนดิสก์ (เพื่อไม่ทับฟิลด์อื่นที่ถูกแก้คู่ขนาน), คืนเฉพาะ `passwordHash` และ `passwordSalt` เป็น `previousCreds`, เขียนแบบ atomic → บันทึก `passwordRestored: true | false` (**ห้าม `throw` ออกจาก R1 เพื่อไม่ให้ข้าม R2**)
+  2. **R2 — กู้คืนรายการอุปกรณ์เฉพาะเมื่อ `devicesRevoked === true` (independent `try/catch`):**
+     - กรอง `restorable = snapshot.filter((d) => !tombstoneIds.has(d.id))` และคำนวณ `preservedConcurrentRevocations = snapshot.length - restorable.length`
+     - อ่าน `devices.json` ปัจจุบัน (ถ้าอ่านได้) แล้วรวมอุปกรณ์ใหม่ที่อาจจับคู่เพิ่มระหว่างทาง (ที่ไม่อยู่ใน `tombstoneIds` และไม่ซ้ำ `id`) เข้ากับ `restorable` แล้วเขียนแบบ atomic → บันทึก `devicesRestored: 'restored' | 'failed'` (ถ้า `devicesRevoked === false` ตั้ง `devicesRestored: 'not_needed'`, `preservedConcurrentRevocations: 0`)
+     - **ข้อบังคับ:** ความล้มเหลวของ R2 (`devices.json` เขียนไม่ได้) **ห้าม** ทำให้ข้ามการกู้คืนรหัสผ่านเดิมใน R1 — รหัสผ่านเดิมต้องถูกกู้คืนและยังล็อกอินได้แม้ R2 ล้มเหลว
+  3. **R3 — คืนผลลัพธ์ `ChangePasswordResult`:**
+     - `passwordRestored === true && devicesRestored !== 'failed'` → คืน `{ ok: false, code: causeCode, message, rollback }`
+     - `passwordRestored === true && devicesRestored === 'failed'` → คืน `{ ok: false, code: 'ROLLBACK_PARTIAL', causeCode, message, rollback }`
+     - `passwordRestored === false` → คืน `{ ok: false, code: 'ROLLBACK_FAILED', causeCode, message, rollback }`
 
 ### 3.4.2 สัญญาของ W2 (`src/adapters/*`)
 ```ts
@@ -178,10 +266,13 @@ export interface QuotaSnapshot {
   units: QuotaUnitSnapshot[];
 }
 
+export type DoorObservation = 'open' | 'closed' | 'unknown';
+export type TailscaleInstallation = 'installed' | 'not-installed' | 'unknown';
+
 export interface RemoteAccessOptionState {
   mode: RemoteAccessMode;
   available: boolean;          // false เมื่อยังไม่ได้ติดตั้ง/ตั้งค่า (เช่น Cloudflare ไม่มีโดเมน)
-  active: boolean;
+  active: boolean;             // สะท้อนสถานะประตูที่เปิดจริงขณะนี้ (สำหรับ 'off' เป็น true เมื่อทุกประตูเป็น 'closed' และ unverifiedDoors ว่างเท่านั้น)
   url: string | null;
   reason?: string;             // ข้อความไทยอธิบายเหตุผลเมื่อยังไม่พร้อม
   setupSteps?: string[];       // ขั้นตอนภาษาไทยทีละข้อ (เช่น วิธีล็อกอิน Tailscale / เปิด Funnel / ตั้ง Cloudflare)
@@ -193,12 +284,20 @@ export interface RemoteAccessStatus {
   bindHost: string;            // '127.0.0.1' เสมอ
   port: number;
   activeUrl: string | null;
+  /** ข้อความเตือนภาษาไทยเมื่อประตูที่เปิดจริงไม่ตรงกับ mode ที่บันทึกไว้ หรือเมื่อมีประตูที่ยืนยันสถานะไม่ได้ */
+  mismatch?: string;
+  /** รายชื่อประตูที่ probe คืน 'unknown' (ห้ามนับว่าปิดแล้วเด็ดขาด) */
+  unverifiedDoors?: RemoteAccessMode[];
   tailscale: {
     installed: boolean;
+    /** แยกกรณีไม่พบไฟล์ CLI (not-installed) ออกจาก probe ล้มเหลว/timeout (unknown) */
+    installation?: TailscaleInstallation;
     version: string | null;
     loggedIn: boolean;
-    funnelEnabled: boolean;
-    serveEnabled: boolean;
+    funnelEnabled: boolean;    // true เฉพาะเมื่อ funnelState === 'open'
+    serveEnabled: boolean;     // true เฉพาะเมื่อ serveState === 'open'
+    funnelState?: DoorObservation;
+    serveState?: DoorObservation;
     dnsName: string | null;
   };
   cloudflare: {
@@ -210,6 +309,13 @@ export interface RemoteAccessStatus {
     running: boolean;
   };
   options: RemoteAccessOptionState[];
+}
+
+export interface ApplyRemoteAccessResult {
+  ok: boolean;
+  status: RemoteAccessStatus;
+  updatedRemoteAccess: RemoteAccessSettings;
+  error?: string;
 }
 
 export interface AutoPickResult {
@@ -226,7 +332,93 @@ export interface AutoPickResult {
 - `getQuotaSnapshot(settings: Settings, options?: { forceRefresh?: boolean; cliRunner?; pathValidator?: (p: string) => string }): Promise<QuotaSnapshot>`
 - `reorderByQuota(choices: Choice[], quota: QuotaSnapshot, opts: { coordinatorProvider?: string; blockedRules: BlockedRule[] }): AutoPickResult` — ใช้ `quota.thresholds` ที่อ่านจากซันเดย์เท่านั้น (**ไม่มีตัวเลขเกณฑ์ hardcode ในฟังก์ชัน!**)
 - `getRemoteAccessStatus(settings: Settings, cliRunner?): Promise<RemoteAccessStatus>` — ใช้ `execFile` เท่านั้น
-- `applyRemoteAccessMode(targetMode: RemoteAccessMode, settings: Settings, cliRunner?): Promise<{ ok: boolean; status: RemoteAccessStatus; updatedRemoteAccess: RemoteAccessSettings; error?: string }>` — ปิดประตูเก่า (`tailscale funnel reset` / `tailscale serve reset` / หยุด `cloudflared`) ก่อนเปิดประตูใหม่, ปฏิเสธ `cloudflare-tunnel` ที่ยังไม่ตั้งค่าด้วย error ภาษาไทยชัดเจน, ไม่ใช้ Quick Tunnel
+- `applyRemoteAccessMode(targetMode: RemoteAccessMode, settings: Settings, cliRunner?): Promise<ApplyRemoteAccessResult>` — ปิดประตูเก่า (`tailscale funnel reset` / `tailscale serve reset` / หยุด `cloudflared`) **และยืนยันว่าทุกประตูปิดจริง** ก่อนเปิดประตูใหม่หรือยืนยัน `off`, ปฏิเสธ `cloudflare-tunnel` ที่ยังไม่ตั้งค่าด้วย error ภาษาไทยชัดเจน, ไม่ใช้ Quick Tunnel
+
+#### กฎการอ่าน `tailscale status` เมื่อสลับหรือปิดประตู (Strict Validation & Funnel vs Serve Separation)
+
+1. **ลำดับการอ่านสถานะประตู Tailscale (`observeDoors`):**
+   - เรียก `tailscale version` ผ่าน `execFile`:
+     - สำเร็จและ `stdout.trim() !== ''` → `installation = 'installed'`
+     - ล้มเหลวด้วย `ENOENT` → `installation = 'not-installed'`, `funnelState = 'closed'`, `serveState = 'closed'` (ไม่มีไบนารี = ยืนยันได้ว่าไม่มีประตู Tailscale)
+     - ล้มเหลวด้วยสาเหตุอื่น (timeout / exit code อื่น / `stdout` ว่าง) → `installation = 'unknown'`, `funnelState = 'unknown'`, `serveState = 'unknown'`
+   - เมื่อ `installation === 'installed'`:
+     - เรียก `tailscale status --json` เพื่ออ่าน `BackendState === 'Running'` (`loggedIn`) และ `Self.DNSName` (ตัด `.` ท้ายออกเป็น `dnsName`)
+     - เรียก `tailscale serve status --json` (`serveOutcome`) และ `tailscale funnel status --json` (`funnelOutcome`) ผ่าน `execFile`
+     - นำทั้งสองผลลัพธ์ผ่าน parser กลางตัวเดียวกัน `parseTailscaleServeConfig(outcome) -> { funnel: DoorObservation; serve: DoorObservation }` (รองรับทั้งกรณี upstream Tailscale ที่คืน `ipn.ServeConfig` JSON รูปทรงเดียวกันจากทั้งสองคำสั่ง และกรณี mock แยกคำสั่ง) แล้วรวมผลแบบ fail-safe:
+       - `serveState = (serveProbe.serve === 'open' || funnelProbe.serve === 'open') ? 'open' : (serveProbe.serve === 'unknown' ? 'unknown' : 'closed')`
+       - `funnelState = (funnelProbe.funnel === 'open' || serveProbe.funnel === 'open') ? 'open' : (funnelProbe.funnel === 'unknown' ? 'unknown' : 'closed')`
+
+2. **รูปทรงข้อมูลที่นับเป็น `"closed"` ได้เท่านั้น (Exact Closed Shapes):**
+   ห้ามนับรูปทรงอื่นนอกเหนือจาก 3 กรณีนี้ว่าปิดแล้ว:
+   - **(ก)** `tailscale version` คืน `ENOENT` (`installation === 'not-installed'`)
+   - **(ข)** คำสั่ง `status --json` จบด้วย exit `0` และ `stdout` เป็น plain JSON object ที่ผ่านการตรวจ schema ของ `ServeConfig` โดยมี **0 listener ที่เปิดอยู่**:
+     - `{}` (อ็อบเจกต์ว่าง)
+     - อ็อบเจกต์ที่มีเฉพาะคีย์ที่รู้จัก (`TCP`, `Web`, `AllowFunnel`, `Foreground`, `Services`, `ETag`) โดย `TCP`, `Web`, `Foreground`, `Services` แต่ละตัวเป็น `undefined` / `null` / `{}` และใน `AllowFunnel` ไม่มีค่าใดเป็น `true` (เช่น `{"TCP":{},"Web":{},"AllowFunnel":{}}`, `{"TCP":null,"Web":null,"AllowFunnel":null}`, `{"AllowFunnel":{"pc-home.tailnet.ts.net:443":false}}`)
+   - **(ค)** คำสั่งจบด้วย non-zero (หรือ exit `0` แบบข้อความธรรมดาที่ไม่ใช่ JSON) โดยข้อความ diagnostic ที่ตัดช่องว่างหัวท้ายแล้วตรงกับรูปแบบข้อความยืนยันว่าไม่มี config แบบ **whole-line anchored** เท่านั้น:
+     - `/^\s*no (?:serve|funnel) config(?:uration)?\.?\s*$/i`
+     - `/^\s*(?:nothing|no (?:serve|funnel) handlers?) (?:is )?configured\.?\s*$/i`
+     - `/^\s*serve config is empty\.?\s*$/i`
+     *(ห้ามแมตช์เมื่อ `stdout` เป็น JSON ผิดรูป หรือเมื่อข้อความเป็น error ทั่วไปเช่น `Logged out.` / `failed to connect to local tailscaled` / timeout)*
+
+3. **ข้อมูลผิดรูป / อ่านไม่ได้ / ขาดฟิลด์ที่รู้จัก (Malformed / Unparseable → ต้องได้ `'unknown'` ห้ามถือว่าปิดสำเร็จ):**
+   - `parseTailscaleServeConfig` **ต้องคืน `{ funnel: 'unknown', serve: 'unknown' }`** ในทุกกรณีต่อไปนี้:
+     - `stdout.trim() === ''` แม้ exit `0`
+     - `JSON.parse` ล้มเหลว (และข้อความไม่ตรง whole-line anchored empty diagnostic ในข้อ 2(ค))
+     - ค่าที่ parse ได้ไม่ใช่ plain object (`null`, `[]`, string, number, boolean)
+     - Plain object ที่มี ≥ 1 คีย์ แต่ **ไม่มีคีย์ใดเลยในชุดที่รู้จัก** (`TCP`, `Web`, `AllowFunnel`, `Foreground`, `Services`, `ETag`) เช่น `{"error":"daemon not ready"}` หรือ `{"status":"ok"}`
+     - คีย์ที่รู้จักมีชนิดข้อมูลผิด:
+       - `Web`: ไม่ใช่ `undefined`/`null`/plain object, หรือค่าของ hostPort ใดไม่ใช่ plain object, หรือ `Handlers` (ถ้ามีและไม่ใช่ `null`) ไม่ใช่ plain object (หรือ handler entry ไม่ใช่ plain object)
+       - `TCP`: ไม่ใช่ `undefined`/`null`/plain object, หรือคีย์ไม่ใช่หมายเลขพอร์ต `"1".."65535"` (ตัวเลขล้วน), หรือค่าไม่ใช่ plain object, หรือฟิลด์ย่อยผิดชนิด (`HTTPS`/`HTTP` ไม่ใช่ boolean, `TCPForward`/`TerminateTLS` ไม่ใช่ string)
+       - `AllowFunnel`: ไม่ใช่ `undefined`/`null`/plain object, หรือคีย์ว่าง, หรือค่าใดๆ ไม่ใช่ **boolean แท้** (`true`/`false` — ปฏิเสธ `"true"`, `1`, `0`, `null`, `{}`)
+       - `Foreground` / `Services`: ไม่ใช่ `undefined`/`null`/plain object หรือรายการข้างในผิดรูป
+       - `ETag`: ไม่ใช่ `undefined`/`null`/string
+     - Exit non-zero ที่มีข้อความอื่นนอกเหนือจากข้อ 2(ค)
+   - **สถานะและ Error ที่บังคับเมื่อมีประตูใดเป็น `'unknown'`:**
+     - `RemoteAccessStatus`: ใส่ชื่อประตูนั้นลง `unverifiedDoors` (เช่น `['tailscale-funnel', 'tailscale-serve']`), ตั้ง `mismatch` เป็นข้อความเตือนภาษาไทย (`ตรวจสอบสถานะประตูไม่ได้ (...) — ยืนยันไม่ได้ว่าประตูปิดอยู่`), และตั้ง `options[off].active = false`
+     - `applyRemoteAccessMode` (ทั้งเมื่อ `targetMode === 'off'` และเมื่อสลับไปประตูอื่น):
+       - **Closure Gate:** จะผ่านไปเปิดประตูใหม่หรือยืนยัน `off` ได้ก็ต่อเมื่อ `funnelState === 'closed' && serveState === 'closed' && cloudflareState === 'closed'` (`unverifiedDoors.length === 0`) เท่านั้น
+       - หากยังมีประตู `'open'` หรือ `'unknown'`: **ห้ามเปิดประตูใหม่**, **ห้ามคืน `ok: true`**, **ห้ามตั้ง `updatedRemoteAccess.mode = 'off'`** (ถ้ามีประตูที่ยังเปิดให้คงโหมดนั้น; ถ้ามีเฉพาะ `'unknown'` ให้คงโหมดประตูที่เปิดก่อน teardown หรือโหมดเดิมใน `settings.remoteAccess.mode`), และคืน `{ ok: false, status, updatedRemoteAccess, error }` โดย `error` เป็นข้อความภาษาไทยที่ระบุชัดว่าปิดหรือยืนยันการปิดประตูเดิมไม่ได้
+
+4. **การแยก Funnel vs Serve เมื่อ CLI คืน `ServeConfig` รูปทรงร่วมกัน (Endpoint-Level Classification — ห้ามนับ 1 public listener เป็น 2 ประตู):**
+   เนื่องจาก Tailscale upstream (`serve_v2.go`, `serve_legacy.go`, `serve_status.go`) ลงทะเบียน handler เดียวกันให้ทั้ง `tailscale serve status --json` และ `tailscale funnel status --json` โดยคืน `ServeConfig` ชุดเดียวกันที่ `AllowFunnel` ผูกกับ `HostPort` (`<host>:<port>`) เช่น public Funnel บนพอร์ต 443 จะมีทั้ง `TCP["443"]` และ `Web["pc-home.tailnet.ts.net:443"]` พร้อม `AllowFunnel["pc-home.tailnet.ts.net:443"]: true` — ให้จำแนกระดับ endpoint ตามลำดับนี้เป๊ะๆ:
+   1. ตั้ง `funnelOpen = false`, `serveOpen = false`, `webPorts = new Set<string>()`
+   2. วนทุก `[hostPort, _webCfg]` ใน `Web`:
+      - แยกพอร์ตหลัง `:` ตัวสุดท้าย (ถ้ามี) ใส่ `webPorts`
+      - ถ้า `AllowFunnel[hostPort] === true` → `funnelOpen = true`
+      - มิฉะนั้น (`AllowFunnel[hostPort]` เป็น `false` หรือไม่มี) → `serveOpen = true`
+   3. วนทุก `[port, tcpHandler]` ใน `TCP`:
+      - ถ้า `(tcpHandler.HTTPS === true || tcpHandler.HTTP === true)` และไม่มี `tcpHandler.TCPForward` และไม่มี `tcpHandler.TerminateTLS` และ `webPorts.has(port)` → **ข้าม** (เป็น transport ของ `Web` พอร์ตเดียวกันที่จำแนกแล้วในข้อ 2 — ห้ามนับซ้ำเป็น Serve!)
+      - มิฉะนั้น (เป็น raw `TCPForward` / `TerminateTLS` หรือ `TCP` ที่ไม่มี `Web` บนพอร์ตนั้น): ถ้ามีรายการ `[hp, enabled]` ใน `AllowFunnel` ที่ `enabled === true` และพอร์ตของ `hp` เท่ากับ `port` → `funnelOpen = true` มิฉะนั้น → `serveOpen = true`
+   4. ตรวจ `AllowFunnel` ที่เหลือ (กัน dangling flag หลัง reset ไม่สมบูรณ์): ถ้ามีรายการใดที่ `enabled === true` → `funnelOpen = true`
+   5. ถ้า `Foreground` มีรายการ → จำแนกแต่ละ `ServeConfig` ข้างในด้วยข้อ 2–4 แล้ว OR รวมผล; ถ้า `Services` มีรายการ → จำแนกด้วยข้อ 2–4 หากมีโครงสร้าง `Web`/`TCP`/`AllowFunnel` มิฉะนั้นตั้ง `serveOpen = true`
+   6. **เกณฑ์ยืนยันหลังสลับโหมดสำเร็จ (`ok: true`):**
+      - `tailscale-funnel`: `funnelState === 'open'`, `serveState === 'closed'`, `cloudflare === 'closed'`, `unverifiedDoors.length === 0`, `mismatch === undefined`
+      - `tailscale-serve`: `serveState === 'open'`, `funnelState === 'closed'`, `cloudflare === 'closed'`, `unverifiedDoors.length === 0`, `mismatch === undefined`
+      - `off`: `funnelState === 'closed'`, `serveState === 'closed'`, `cloudflare === 'closed'`, `unverifiedDoors.length === 0`, `mismatch === undefined`, `options[off].active === true`
+
+5. **ตารางตัวอย่าง Input → ผลการจำแนก (Test Fixtures สำหรับ W2):**
+
+| # | คำสั่ง / Exit | ตัวอย่าง Output (`stdout` / `stderr`) | `funnelState` | `serveState` | นับเป็นปิด (`offOK`)? | หมายเหตุการใช้งานในเทสต์ |
+|---|---|---|---|---|---|---|
+| F1 | `version` ENOENT | *(ไม่พบไบนารี `tailscale`)* | `closed` | `closed` | ใช่ (`true`) | `installation: 'not-installed'` |
+| F2 | exit `0` | `{}` | `closed` | `closed` | ใช่ (`true`) | `ServeConfig` ว่างมาตรฐาน |
+| F3 | exit `0` | `{"TCP":{},"Web":{},"AllowFunnel":{}}` | `closed` | `closed` | ใช่ (`true`) | แผนที่ว่างทั้งหมด |
+| F4 | exit `0` | `{"TCP":null,"Web":null,"AllowFunnel":null}` | `closed` | `closed` | ใช่ (`true`) | ฟิลด์ที่รู้จักเป็น `null` |
+| F5 | exit `0` | `{"AllowFunnel":{"pc-home.tailnet.ts.net:443":false}}` | `closed` | `closed` | ใช่ (`true`) | ไม่มี listener และไม่มี `AllowFunnel: true` |
+| F6 | exit `1` | stderr: `No serve config.` (หรือ `No funnel config`) | `closed` | `closed` | ใช่ (`true`) | ตรง anchored empty diagnostic whitelist |
+| F7 | exit `0` (ทั้ง 2 คำสั่งคืนชุดเดียวกัน) | `{"TCP":{"443":{"HTTPS":true}},"Web":{"pc-home.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{"pc-home.tailnet.ts.net:443":true}}` | **`open`** | **`closed`** | ไม่ (`false`) | **1 public Funnel listener — ห้ามนับเป็น Serve, `mismatch === undefined`** |
+| F8 | exit `0` (ทั้ง 2 คำสั่งคืนชุดเดียวกัน) | `{"TCP":{"443":{"HTTPS":true}},"Web":{"pc-home.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}` (หรือ `AllowFunnel[...]: false`) | **`closed`** | **`open`** | ไม่ (`false`) | 1 private Serve listener |
+| F9 | exit `0` | `TCP` พอร์ต `443`+`8443`, `Web` `:443` (`AllowFunnel: true`) + `:8443` (`AllowFunnel: false`) | **`open`** | **`open`** | ไม่ (`false`) | มีทั้งประตูสาธารณะและประตูส่วนตัวพร้อมกัน |
+| F10 | exit `0` | `{"TCP":{"8443":{"TCPForward":"127.0.0.1:3000"}},"AllowFunnel":{"pc-home.tailnet.ts.net:8443":true}}` | **`open`** | **`closed`** | ไม่ (`false`) | Raw TCP Funnel (ไม่มี `Web`) |
+| F11 | exit `0` | `{"TCP":{"8443":{"TCPForward":"127.0.0.1:3000"}}}` | **`closed`** | **`open`** | ไม่ (`false`) | Raw TCP Serve (ไม่มี `AllowFunnel`) |
+| F12 | exit `0` | `{"AllowFunnel":{"pc-home.tailnet.ts.net:443":true}}` | **`open`** | **`closed`** | ไม่ (`false`) | Dangling `AllowFunnel: true` — ห้ามผ่าน Off |
+| F13 | exit `0` | `{"Web":[],"TCP":"none","AllowFunnel":0}` | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | ฟิลด์ที่รู้จักผิดชนิด → `unverifiedDoors` มีทั้ง 2 ประตู, ปฏิเสธ Off/สลับโหมด |
+| F14 | exit `0` | `{"Web":{},"TCP":{},"AllowFunnel":{"pc-home.tailnet.ts.net:443":"true"}}` | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | ค่าใน `AllowFunnel` ไม่ใช่ boolean แท้ |
+| F15 | exit `0` | `{"TCP":{"not-a-port":{}}}` หรือ `{"Web":{"pc-home.tailnet.ts.net:443":null}}` | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | พอร์ต `TCP` ผิดรูป หรือ entry ของ `Web` ไม่ใช่ object |
+| F16 | exit `0` | `{"error":"daemon unavailable"}` หรือ `{"status":"ok"}` | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | Object ไม่มีฟิลด์ `ServeConfig` ที่รู้จักเลย |
+| F17 | exit `0` | `""` (ว่าง), `null`, `[]`, `"No serve config"` (JSON string), หรือ `{"Web":` (JSON ขาดตอน) | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | Output ว่าง / ไม่ใช่ plain object / parse ไม่ได้ |
+| F18 | exit `1` | stderr: `Logged out.` หรือ `failed to connect to local tailscaled` หรือ timeout | **`unknown`** | **`unknown`** | **ไม่ (`false`)** | Error ทั่วไปไม่ใช่หลักฐานว่าปิดแล้ว |
+| F19 | split probes | `serve status --json` คืน `{}` (exit 0), `funnel status --json` คืน `{"Web":[]}` หรือ timeout | **`unknown`** | **`closed`** | **ไม่ (`false`)** | `unverifiedDoors: ['tailscale-funnel']` → ปฏิเสธ Off/เปิดประตูใหม่ |
 
 ### 3.4.3 สัญญาของ W3 (`src/rate-limit.ts` & REST API)
 ```ts
@@ -262,7 +454,7 @@ export interface AuthRateLimiter {
 | `GET /api/remote-access` | Authenticated | - | `{ status: RemoteAccessStatus, canManageRemoteAccess }` | สถานะทั้ง 4 โหมด, URL ที่ใช้งาน, คำแนะนำเมื่อ Tailscale ยังไม่ล็อกอินหรือ Cloudflare ยังไม่ตั้งค่า |
 | `POST /api/remote-access/mode` | **Authenticated + Loopback-direct เท่านั้น** (`403` ถ้าจากมือถือ/proxy) | `{ mode, cloudflareTunnel? }` | `{ ok: true, status: RemoteAccessStatus }` | สลับประตู `off` / `tailscale-funnel` / `tailscale-serve` / `cloudflare-tunnel` โดยไม่แก้โปรแกรม |
 | `POST /api/logout` | Authenticated | `{ allDevices?: boolean }` | `{ ok: true }` | ลบ session ปัจจุบัน (หรือถ้าเป็น per-device pass ให้ลบ cookie/หรือเพิกถอนตามตัวเลือก) |
-| `POST /api/change-password` | Authenticated | `{ currentPassword, newPassword }` | `{ ok: true }` | async `scrypt` + ล้าง password sessions อื่น (`sessions.json`) |
+| `POST /api/change-password` | Authenticated | `{ currentPassword, newPassword, signOutAllDevices? }` *(รองรับ alias `revokePairedDevices` / `allDevices` เพื่อความเข้ากันได้)* | `{ ok: true, revokedDeviceCount }` | async `scrypt` + all-or-nothing ตามสัญญา §3.4.1; W3 แปลง `ChangePasswordResult.code` โดยตรง (ห้ามเดาสาเหตุด้วยการตรวจรหัสซ้ำ): `INVALID_CURRENT_PASSWORD` / `INVALID_NEW_PASSWORD` / `PASSWORD_NOT_SET` / `SETTINGS_INVALID_PATH` → **`400`** `{ error, code }`; `DEVICES_READ_FAILED` / `SETTINGS_WRITE_FAILED` / `DEVICES_REVOKE_FAILED` / `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` / `ROLLBACK_FAILED` → **`500`** `{ error, code, rollback? }`; `SettingsCorruptError` → **`503`** |
 | `GET /api/state` | Authenticated | - | `{ settings, profiles, active, options, optionsError, departments, warnings, quota, remoteAccess, devices, canManageRemoteAccess }` | โหลดสถานะเริ่มต้นทั้งหมดในครั้งเดียว |
 | `POST /api/profiles/new`, `POST /api/profiles`, `DELETE /api/profiles/:id`, `POST /api/active`, `POST /api/warnings` | Authenticated | ตามเดิม | ตามเดิม | ซิงก์ `active-profile.json` แบบ atomic |
 | `POST /api/settings` | Authenticated | `Partial<Settings>` (ห้ามแก้ `remoteAccess` จากระยะไกล → `403`) | `{ ok: true, settings }` | ตรวจ allowed read paths (`400` เมื่อ UNC/นอกขอบเขต) + ซิงก์ `active-profile.json` |
@@ -291,27 +483,39 @@ export interface AuthRateLimiter {
      - `createPairingCode()`: สุ่ม `crypto.randomBytes(15)` แปลงเป็น Crockford Base32 24 ตัว จัดกลุ่ม `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`; เก็บเฉพาะ `{ codeHash: sha256(normalized), expiresAt: now + 600_000, used: false }` ในหน่วยความจำ (เขียนทับรหัสเก่าทันที)
      - `redeemPairingCodeAtomic(code, deviceName, uaSummary)`: normalize (ตัด `-`/space, uppercase) → ตรวจ hash ด้วย `timingSafeEqual`, ตรวจ `!used && now < expiresAt` → **ตั้ง `used = true` และลบรหัสค้างแบบ synchronous ก่อนสร้าง token** (กัน concurrent double-redeem 100%) → สุ่ม 32-byte `base64url` per-device pass → เก็บเฉพาะ `SHA-256(rawToken)` ใน `devices.json` (atomic write)
      - `verifyDeviceToken(rawToken)`: เทียบ `SHA-256(rawToken)` ด้วย `timingSafeEqual`, อัปเดต `lastUsedAt` แบบ throttle ≥ 5 นาที
-     - `listPairedDevices()`, `revokePairedDevice(id)`, `revokeAllPairedDevices()`
+     - `listPairedDevices()`, `revokePairedDevice(id)`, `revokeAllPairedDevices()` — ขณะมี `changePassword` ค้างอยู่ ต้องบันทึก `id` ที่ถูกเพิกถอนลง `tombstoneIds` ตามสัญญา Section 3.4.1
+   - **`changePassword(currentPassword, newPassword, options)`:** ทำตามลำดับ Preflight → Commit 1 (`settings.json`) → Commit 2 (อ่าน `devices.json` สดใหม่หลัง `await` แล้วล้าง) → Commit 3 (`sessions.json`) และ Rollback แบบแยก `try/catch` อิสระ R1 (กู้คืนรหัสผ่านเดิมก่อนเสมอ) → R2 (กู้คืนเฉพาะอุปกรณ์ที่ไม่อยู่ใน `tombstoneIds`) → R3 (คืน `ChangePasswordResult` พร้อม `code` และ `rollback` — ไม่โยน `Error` เปล่า ยกเว้น `SettingsCorruptError`)
    - `exportBackup()` ไม่รวม `sessions.json` และ `devices.json`
 5. สร้าง `src/store.test.ts`:
    - เทสต์เดิมทั้งหมด (migration, 11/12 ตัว, escalation/swarm/quotaGuard, active-profile, sessions 30d, warnings, fail-closed, atomic setup, UNC/symlink path guard, async scrypt)
    - **เทสต์จับคู่มือถือ (ใหม่):** single-use (เรียก `redeemPairingCodeAtomic` พร้อมกัน/ซ้ำด้วยรหัสเดิม → ผ่าน 1 ครั้ง, ครั้งที่ 2 ล้มเหลว), หมดอายุหลัง 10 นาที (ใช้ `nowMs` จำลอง `now + 10m + 1s` → ล้มเหลว), ตรวจไฟล์ `devices.json` บนดิสก์ต้อง **ไม่พบ** raw device token หรือ raw pairing code (เก็บเฉพาะ SHA-256 hash), `verifyDeviceToken` อัปเดต `lastUsedAt`, `revokePairedDevice` ทำให้ `verifyDeviceToken` คืน `null` ทันที, `exportBackup()` ไม่มี tokenHash
+   - **เทสต์ `changePassword` แบบ All-or-Nothing & Rollback (ใหม่ — คัดลอกเป็นเทสต์ได้ตรง):**
+     1. *Preflight rejection (`SETTINGS_INVALID_PATH` / `DEVICES_READ_FAILED` / `INVALID_CURRENT_PASSWORD` / `INVALID_NEW_PASSWORD`):* คืน `{ ok: false, code }` ตรงสาเหตุ และรหัสเดิม + `sessions.json` + `devices.json` คงเดิม 100%
+     2. *Commit failure → Full Rollback (`SESSIONS_REVOKE_FAILED`):* จับคู่มือถือ 2 เครื่อง (`devA`, `devB`) แล้วฉีด error ตอนเขียน `sessions.json` → คืน `{ ok: false, code: 'SESSIONS_REVOKE_FAILED', rollback: { passwordRestored: true, devicesRestored: 'restored', preservedConcurrentRevocations: 0 } }`, รหัสเดิมยังใช้ได้, รหัสใหม่ใช้ไม่ได้, ทั้ง `devA` และ `devB` ยังยืนยันได้
+     3. *Concurrent individual revoke during `settings.json` write:* แทรก `revokePairedDevice(devA)` ระหว่างรอ `writeSettingsAndSync` แล้วฉีด error ตอนเขียน `sessions.json` → Rollback ต้อง **ไม่คืนชีพ `devA`** (`verifyDeviceToken(devA) === null`), ส่วน `devB` และรหัสเดิมยังใช้ได้
+     4. *Concurrent individual revoke during `sessions.json` revoke:* แทรก `revokePairedDevice(devA)` ระหว่างรอ `revokeAllSessionsExcept` (คืน `true`) แล้วฉีด error ตอนเขียน `sessions.json` → `rollback.preservedConcurrentRevocations === 1`, `verifyDeviceToken(devA) === null`, ส่วน `devB` และรหัสเดิมยังใช้ได้
+     5. *Device restore failure still restores OLD password (`ROLLBACK_PARTIAL`):* ฉีด error ตอนเขียน `sessions.json` ตามด้วยฉีด error ตอนเขียนกู้คืน `devices.json` ขณะที่ `settings.json` ยังเขียนได้ → คืน `{ ok: false, code: 'ROLLBACK_PARTIAL', causeCode: 'SESSIONS_REVOKE_FAILED', rollback: { passwordRestored: true, devicesRestored: 'failed', ... } }` (**ไม่โยน Error**), และยืนยันว่า **รหัสเดิมผ่าน ส่วนรหัสใหม่ไม่ผ่าน**
+     6. *Password restore failure (`ROLLBACK_FAILED`):* ฉีด error ตอนเขียน `sessions.json` และตอนเขียนกู้คืน `settings.json` → คืน `{ ok: false, code: 'ROLLBACK_FAILED', causeCode: 'SESSIONS_REVOKE_FAILED', rollback: { passwordRestored: false, ... } }`
 
 ### ชิ้นงาน W2: Orca CLI, Remote Access Doors (4 Modes), Dynamic Departments, Dynamic Quota & Auto-pick
 1. สร้าง `src/adapters/orca-cli.ts`: `execFile` เท่านั้น (`orca bot list --json`, `orca account list --json`)
 2. สร้าง `src/adapters/remote-access.ts`:
    - ใช้ `execFile('tailscale', args, { timeout: 10000, windowsHide: true })` และ `execFile('cloudflared', args, { timeout: 10000, windowsHide: true })` เท่านั้น (**ห้ามใช้ shell string**)
+   - `parseTailscaleServeConfig(outcome)` และ `observeDoors(settings, cliRunner)`:
+     - ทำตามกฎ Section 3.4.2 ครบทุกข้อ: ตรวจ `tailscale version` แยก `installed` / `not-installed` / `unknown`; เรียก `tailscale status --json`, `tailscale serve status --json`, `tailscale funnel status --json`
+     - ตรวจ schema ของ `ServeConfig` อย่างเข้มงวด (ปฏิเสธฟิลด์ `Web`/`TCP`/`AllowFunnel`/`Foreground`/`Services`/`ETag` ที่ผิดชนิด, object ที่ไม่มีคีย์ที่รู้จัก, `stdout` ว่าง, non-object JSON, error ทั่วไป → คืน `'unknown'` ห้ามถือว่า `'closed'`)
+     - จำแนก Funnel vs Serve ระดับ endpoint (`Web` ตรวจ `AllowFunnel[hostPort] === true`; `TCP` พอร์ตที่คู่กับ `Web` ห้ามนับซ้ำ; raw `TCP` ตรวจ `AllowFunnel` ที่ลงท้ายด้วย `:<port>`) เพื่อให้ 1 public Funnel listener ได้ `funnelState: 'open'` และ `serveState: 'closed'` เท่านั้น
    - `getRemoteAccessStatus(settings, cliRunner?)`:
-     - เช็ก Tailscale (`tailscale version`, `tailscale status --json`, `tailscale serve status --json`, `tailscale funnel status --json`): ดึง `Self.DNSName`, สถานะ `BackendState === 'Running'` (logged in vs logged out)
      - เช็ก `cloudflared --version` และฟิลด์ `settings.remoteAccess.cloudflareTunnel` (`configured`, `hostname`, `tunnelName`, `accessConfigured`): ถ้าไม่ครบตั้ง `available: false` พร้อม `setupSteps` ภาษาไทย (ระบุชัดว่าต้องมีโดเมนส่วนตัว ~$11/ปี + Named Tunnel + Cloudflare Access, ไม่ใช้ Quick Tunnel)
-     - คืนรายการครบทั้ง 4 โหมด (`tailscale-funnel`, `tailscale-serve`, `cloudflare-tunnel`, `off`) และ `activeUrl`
+     - คืนรายการครบทั้ง 4 โหมด (`tailscale-funnel`, `tailscale-serve`, `cloudflare-tunnel`, `off`), `activeUrl`, `unverifiedDoors`, `mismatch`, และฟิลด์สังเกตการณ์ (`installation`, `funnelState`, `serveState`)
    - `applyRemoteAccessMode(targetMode, settings, cliRunner?)`:
-     - **Teardown ประตูเดิมก่อนเสมอ:** รัน `tailscale funnel reset` และ `tailscale serve reset` (เมื่อเปลี่ยนออกจาก Tailscale) และหยุดโปรเซส `cloudflared` ที่แอปคุม (ถ้ามี)
+     - รันใต้คิว serial (`switchQueue`) เพื่อกัน 2 คำสั่งสลับประตูพร้อมกัน
+     - **Teardown ประตูเดิม + Closure Gate ก่อนเสมอ:** รัน `tailscale funnel reset` และ `tailscale serve reset` และหยุดโปรเซส `cloudflared` ที่แอปคุม (ถ้ามี) จากนั้นเรียก `observeDoors` ซ้ำ — **ห้ามยืนยัน `off` และห้ามเปิดประตูใหม่** จนกว่าทุกประตูจะเป็น `'closed'` และ `unverifiedDoors.length === 0` (หากมีประตู `'open'` หรือ `'unknown'` คืน `{ ok: false, status, updatedRemoteAccess, error }` โดยไม่บันทึก `mode: 'off'`)
      - เปิดโหมดเป้าหมาย:
-       - `off`: จบหลัง teardown
-       - `tailscale-funnel`: ตรวจว่า Tailscale ติดตั้งและล็อกอินแล้ว (ถ้ายังไม่ล็อกอินคืน `ok: false` พร้อมขั้นตอนภาษาไทย); รัน `tailscale funnel --bg http://127.0.0.1:<port>` (ถ้าติด Funnel ACL คืนข้อความไทย + ลิงก์เปิดสิทธิ์จาก stderr)
-       - `tailscale-serve`: ตรวจล็อกอินแล้วรัน `tailscale serve --bg http://127.0.0.1:<port>`
-       - `cloudflare-tunnel`: ตรวจว่า `cloudflared` ติดตั้งแล้ว และ `hostname`/`tunnelName` ตั้งค่าแล้ว (ปฏิเสธลิงก์ `trycloudflare.com` / Quick Tunnel เด็ดขาด!) → รัน Named Tunnel `cloudflared tunnel run <tunnelName>` (หรือยืนยัน Windows Service)
+       - `off`: จบหลังผ่าน Closure Gate และตรวจยืนยัน `options[off].active === true`
+       - `tailscale-funnel`: ตรวจว่า Tailscale ติดตั้งและล็อกอินแล้ว (ถ้ายังไม่ล็อกอินคืน `ok: false` พร้อมขั้นตอนภาษาไทย); รัน `tailscale funnel --bg http://127.0.0.1:<port>` แล้วเรียก `observeDoors` ยืนยันว่า `funnelState === 'open'`, `serveState === 'closed'`, `mismatch === undefined` (ถ้าติด Funnel ACL คืนข้อความไทย + ลิงก์เปิดสิทธิ์จาก stderr)
+       - `tailscale-serve`: ตรวจล็อกอินแล้วรัน `tailscale serve --bg http://127.0.0.1:<port>` แล้วเรียก `observeDoors` ยืนยันว่า `serveState === 'open'`, `funnelState === 'closed'`, `mismatch === undefined`
+       - `cloudflare-tunnel`: ตรวจว่า `cloudflared` ติดตั้งแล้ว และ `hostname`/`tunnelName`/`accessConfigured` ตั้งค่าแล้ว (ปฏิเสธลิงก์ `trycloudflare.com` / Quick Tunnel เด็ดขาด!) → รัน Named Tunnel `cloudflared tunnel run <tunnelName>` และรอหลักฐาน readiness ก่อนยืนยันสถานะ
 3. สร้าง `src/adapters/departments.ts`: รวมบอทจาก `orca bot list --json` + `departments.json` + custom/overrides/hidden
 4. สร้าง `src/adapters/quota.ts`:
    - `loadSundayThresholds(settings, pathValidator)`: ตรวจ `settings.sundayThresholdsPath` ผ่าน `validateAllowedReadPath` แล้วอ่าน `thresholds.json` — **ห้ามมีตัวเลขเกณฑ์ hardcode (65/75/90/95/98) ในโค้ดเด็ดขาด**
@@ -335,7 +539,10 @@ export interface AuthRateLimiter {
      3. ค่ายใดๆ ที่ `fiveHour = 90`, `weekly = 95`, `monthly = 98`, หรือหน้าต่างใด `= 100` → ได้ `status: 'stop'` และถูกกันออกทุกคน
      4. ค่ายที่ `monthly: null` → ไม่ติดเกณฑ์เดือนและไม่ถูกคำนวณเป็น 0%
      5. เมื่อ `thresholds.json` อ่านไม่ได้ → คงลำดับเดิมไม่สลับ
-   - **เทสต์ Remote Access (ใหม่):** สลับ `off` → `tailscale-funnel` → `tailscale-serve` → `off` ยืนยันการเรียก teardown (`reset`) ก่อนเปิดใหม่; Tailscale logged-out คืนคำแนะนำภาษาไทย; Cloudflare ยังไม่ตั้งค่าหรือส่ง `trycloudflare.com` ถูกปฏิเสธ
+   - **เทสต์ Remote Access & Tailscale Status Fixtures (ใหม่ — คัดลอกจากตาราง F1–F19 ได้ตรง):**
+     1. *Stateful shared-config transition:* สร้าง mock `cliRunner` ที่ให้ทั้ง `tailscale serve status --json` และ `tailscale funnel status --json` คืน `ServeConfig` ชุดเดียวกัน → สลับ `off` → `tailscale-funnel` (ยืนยัน `funnelState === 'open'`, `serveState === 'closed'`, `mismatch === undefined`, `options` เปิดเฉพาะ Funnel ไม่นับเป็น 2 ประตู) → `tailscale-serve` (ยืนยัน `reset` ก่อน, `serveState === 'open'`, `funnelState === 'closed'`) → `off` (ยืนยัน `reset`, ทั้งสองเป็น `'closed'`, `options[off].active === true`)
+     2. *Fixture matrix F1–F19:* รันครบทุกแถวในตาราง Section 3.4.2 ยืนยัน `funnelState`, `serveState`, `unverifiedDoors`, และ `offOK` ตรงทุกแถว โดยเฉพาะ F13–F19 (ฟิลด์ผิดชนิด `{"Web":[],"TCP":"none","AllowFunnel":0}`, `AllowFunnel` ค่าไม่ใช่ boolean, พอร์ต `TCP` ผิดรูป, object ที่ไม่มีคีย์ที่รู้จัก, `""`/`null`/`[]`/JSON ขาดตอน, error ทั่วไป, split probe ล้มเหลว) ต้องได้ `ok: false`, `unverifiedDoors` ไม่ว่าง, และไม่บันทึก `mode: 'off'`
+     3. *Error cases:* Tailscale logged-out คืนคำแนะนำภาษาไทย; Cloudflare ที่ยังไม่ตั้งค่าหรือส่ง `trycloudflare.com` ถูกปฏิเสธ; probe ล้มเหลวหลัง teardown ปฏิเสธการเปิดประตูใหม่
 
 ### ชิ้นงาน W3: HTTP Server v2, Rate Limit & Lockout, Security Middleware, Pairing & Remote Access Routes
 1. สร้าง `src/rate-limit.ts`:
@@ -343,7 +550,7 @@ export interface AuthRateLimiter {
      - ราย IP: ผิดครั้ง 1–2 delay `0ms`, ครั้ง 3 delay `1000ms`, ครั้ง 4 delay `3000ms`, ครั้ง 5 ล็อก `300s` (5 นาที), ล็อกซ้ำใน 30 นาที ล็อก `900s` (15 นาที)
      - Global remote bucket (เฉพาะ `isRemote === true`, **ไม่กระทบ `loopback-direct`**): ผิดรวม `15` ครั้งใน 10 นาที → ล็อกฝั่ง remote `600s` (10 นาที)
      - รองรับ inject `nowMs` / `delayFn` เพื่อเทสต์ได้เร็วและแม่นยำไม่ต้องรอเวลาจริง
-2. สร้าง `src/routes.ts`: implement route handlers ครบตามตาราง Section 3.4.3 (รวม `/api/pairing/*`, `/api/devices*`, `/api/remote-access*`)
+2. สร้าง `src/routes.ts`: implement route handlers ครบตามตาราง Section 3.4.3 (รวม `/api/pairing/*`, `/api/devices*`, `/api/remote-access*`) โดยใน `POST /api/change-password` ให้อ่านผล `ChangePasswordResult` จาก W1 แล้วแปลง `result.code` เป็น HTTP status (`400` / `500`, และ `503` สำหรับ `SettingsCorruptError`) โดยตรง **ห้ามเดาสาเหตุด้วยการตรวจรหัสผ่านซ้ำ**
 3. สร้าง `src/server-v2.ts`:
    - Default `HOST = '127.0.0.1'`
    - `hasProxyHeaders(req)` ตรวจ `x-forwarded-for`, `x-forwarded-proto`, `forwarded`, `tailscale-user-login`, `cf-connecting-ip`, `cf-ray`, `cf-access-jwt-assertion`
@@ -362,6 +569,7 @@ export interface AuthRateLimiter {
      2. **Pairing E2E:** `POST /api/pairing/create` จาก proxy ได้ `403`; จาก loopback ได้รหัส + `expiresAt`; `POST /api/pairing/redeem` ผ่าน proxy ได้ `200` + cookie `Secure; HttpOnly; SameSite=Strict`; ยิง redeem รหัสเดิมซ้ำได้ `401`; ใช้ token ใหม่เรียก `GET /api/state` ได้ `200`; `GET /api/devices` เห็นชื่อและ `lastUsedAt` (ไม่มี `tokenHash`); `DELETE /api/devices/:id` แล้วเรียก `GET /api/state` ด้วย token เดิมได้ `401` ทันที
      3. **Zero unauthenticated endpoints over proxy/Funnel:** จำลองคำขอมี `X-Forwarded-Proto: https` + `X-Forwarded-For: 198.51.100.10` ยิงทุก endpoint (`/api/health`, `/api/state`, `/api/devices`, `/api/quota`, `/api/departments`, `/api/remote-access`, `/api/backup/export`) โดยไม่ล็อกอิน → ต้องได้ **`401`** ทุกตัว; `GET /api/auth-state` คืนเฉพาะฟิลด์ขั้นต่ำไม่รั่วข้อมูล
      4. **Loopback-only Remote Access Mode Switching:** `POST /api/remote-access/mode` จาก proxy ได้ `403`; จาก loopback สลับ `off` ↔ `tailscale-funnel` ↔ `tailscale-serve` สำเร็จ; สลับไป `cloudflare-tunnel` ที่ยังไม่ตั้งค่าได้ `400` พร้อมข้อความไทย
+     5. **Change Password Error Propagation (`POST /api/change-password`):** รหัสเดิมผิดได้ `400` (`INVALID_CURRENT_PASSWORD`), `devices.json` เสียหายได้ `500` (`DEVICES_READ_FAILED` ไม่ตอบหลอกว่ารหัสผิด), `SESSIONS_REVOKE_FAILED` / `ROLLBACK_PARTIAL` ได้ `500` พร้อม `code` และ `rollback`, `SettingsCorruptError` ได้ `503`
 
 ### ชิ้นงาน W4: Frontend UI/UX v2 (Desktop + Mobile, ภาษาไทย), 4 Remote Modes, Pairing Modal & Offline QR
 ทำตาม wireframe และข้อความไทยใน [06-ux-ui.md](./06-ux-ui.md) ทุกประการ:
