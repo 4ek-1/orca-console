@@ -38,7 +38,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJFN0VCN0M4MjNDOTY1MUQKUldRZFpja2p5TGQrdmcwOS9VN05DSHp5NzMrL2VnSW53cjE2T2dqZnZYR1VYWnA4WTArZE9Qd3oK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVEREYwRTE4NzQxRTI3RUMKUldUc0p4NTBHQTdmN1RVVkpRWXRqMXdlcDdYVi9zWk5lck9pVVowUkt3V013V0RpUWZabVUzOGQK",
       "endpoints": [
         "https://github.com/4ek-1/orca-console/releases/latest/download/latest.json"
       ],
