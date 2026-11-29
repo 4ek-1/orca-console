@@ -27,7 +27,7 @@ Installer ต้องรวม [`THIRD_PARTY_NOTICES.txt`](../../THIRD_PARTY_NO
   (`#label` ของ `gh release upload` เปลี่ยนแค่ป้ายแสดงผล ไม่ใช่ชื่อ asset)
 - สร้าง `latest.json` (static manifest: `version`, `notes`, `pub_date`, `platforms["windows-x86_64"].{signature,url}`);
   `signature` = **เนื้อหา** ไฟล์ `.sig`, `url` = `https://github.com/4ek-1/orca-console/releases/download/v<version>/Orca-Console_<version>_x64-setup.exe`
-- `gh release create v<version>` อัปโหลด 3 ไฟล์ (setup.exe, .sig, latest.json) เข้า Release `v<version>`
+- รัน `gh release create v<version> -R 4ek-1/orca-console <3 ไฟล์>` **จากโฟลเดอร์ staging** (ใช้ชื่อไฟล์เปล่า; ไม่ใช่จาก checkout) อัปโหลด 3 ไฟล์ (setup.exe, .sig, latest.json) เข้า Release `v<version>`
   — endpoint ใน `tauri.conf.json` คือ `https://github.com/4ek-1/orca-console/releases/latest/download/latest.json`
 - ทดสอบ H5-5 (เซ็นแล้ว→เซ็นแล้ว และไฟล์ถูกแก้/ลายเซ็นผิดถูกปฏิเสธ) **ทำไม่ได้จนกว่าจะมี 2.0.1** จึงทำตอน release ถัดไป;
   สำหรับ 2.0.0 เจ้าของตรวจเพียงว่า “Check for updates” แสดงว่าเป็นรุ่นล่าสุด

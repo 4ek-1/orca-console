@@ -121,7 +121,8 @@ all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจ
    `{ "version": "<version>", "notes": "<notes>", "pub_date": "<ISO-8601 UTC>", "platforms": { "windows-x86_64": { "signature": "<เนื้อหาในไฟล์ .sig>", "url": "https://github.com/<owner>/<repo>/releases/download/v<version>/Orca-Console_<version>_x64-setup.exe" } } }`
    - `signature` คือ **เนื้อหา** ของไฟล์ `.sig` (ข้อความ base64 ไม่ใช่ URL และไม่ใช่ path)
    - `url` ชี้ไปที่ asset `…-setup.exe` โดยตรง
-9. `gh release create v<version> Orca-Console_<version>_x64-setup.exe Orca-Console_<version>_x64-setup.exe.sig latest.json`
+9. **รันจากโฟลเดอร์ staging** (นอก checkout เช่น `C:\Users\<you>\orca\release\orca-console-<version>`) เพราะใช้ชื่อไฟล์เปล่า:
+   `gh release create v<version> -R 4ek-1/orca-console Orca-Console_<version>_x64-setup.exe Orca-Console_<version>_x64-setup.exe.sig latest.json`
    — อัปโหลด 3 ไฟล์นี้เข้า Release `v<version>` (แอปตรวจ endpoint `https://github.com/4ek-1/orca-console/releases/latest/download/latest.json` ตาม `tauri.conf.json`)
 10. ทดสอบ H5-5 (อัปเดตจากรุ่นที่เซ็นแล้วไปรุ่นที่เซ็นแล้วต้องไม่ลบ `console-data` และไฟล์ที่ถูกดัดแปลงหรือลายเซ็นผิดต้องถูกปฏิเสธ)
     ต้องมีรุ่นใหม่กว่าให้อัปเดต จึง **ยังทดสอบไม่ได้จนกว่าจะมี 2.0.1** — ทำตอน release ถัดไป
