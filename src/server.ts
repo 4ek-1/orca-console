@@ -3,6 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { defaultProfile, passwordRecord, Store, validateOptions, verifyPassword, warnings, type Profile } from './app';
+import { Store as StoreV2, defaultDataDir } from './store';
+import { startServerV2 } from './server-v2';
 
 const SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const sessions = new Map<string, number>();
@@ -126,7 +128,16 @@ export function createAppServer(store: Store) { return createServer(async (req, 
   }
 }); }
 
+// Entry point: the Windows/web app runs the v2 server and always binds loopback.
+// `createAppServer` above is kept as the legacy surface used by src/app.test.ts.
 if (require.main === module) {
-  const store = new Store(process.env.DATA_DIR || path.resolve('data'));
-  store.init().then(() => createAppServer(store).listen(port, '0.0.0.0', () => console.log(`Orca Console: http://localhost:${port}`)));
+  const store = new StoreV2(defaultDataDir());
+  void (async () => {
+    await store.init();
+    const started = await startServerV2(store, { port, publicDir });
+    console.log(`Orca Console: http://${started.host}:${started.port}`);
+  })().catch((error) => {
+    console.error(error instanceof Error ? error.message : 'เริ่มเซิร์ฟเวอร์ไม่สำเร็จ');
+    process.exitCode = 1;
+  });
 }

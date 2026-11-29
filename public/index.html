@@ -1,9 +1,128 @@
 <!doctype html>
-<html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orca Console</title><link rel="stylesheet" href="/style.css"></head>
-<body><main><header><div><p class="eyebrow">ORCA CONSOLE</p><h1>โปรไฟล์โมเดลแผนก</h1></div><button id="logout" class="quiet hidden">ออกจากระบบ</button></header>
-<section id="auth" class="panel hidden"><h2 id="authTitle"></h2><p id="authHint"></p><form id="authForm"><label>รหัสผ่าน<input id="password" type="password" minlength="8" required autocomplete="current-password"></label><button id="authSubmit">เข้าสู่ระบบ</button></form></section>
-<section id="app" class="hidden">
-<div class="panel toolbar"><label>โปรไฟล์<select id="profileSelect"></select></label><button id="newProfile">โปรไฟล์ใหม่</button><button id="copyProfile" class="quiet">ทำสำเนา</button><button id="deleteProfile" class="danger quiet">ลบ</button><button id="activate">ใช้โปรไฟล์นี้</button></div>
-<div id="optionsError" class="warnings hidden"></div><div id="warnings" class="warnings hidden"></div><div id="departments"></div><div class="actions"><button id="save">บันทึกโปรไฟล์</button></div>
-<details class="panel"><summary>การตั้งค่า</summary><div class="settings"><label>ไฟล์รายการตัวเลือก<input id="optionsPath"></label><label>ค่ายของผู้ประสาน<select id="coordinator"></select></label><button id="saveSettings">บันทึกการตั้งค่า</button></div></details>
-</section><div id="toast" role="status"></div></main><script src="/app.js"></script></body></html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0f141c">
+<title>Orca Console</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<a class="skip-link" href="#view">ข้ามไปยังเนื้อหาหลัก</a>
+
+<div id="boot" class="boot" role="status">กำลังโหลด Orca Console…</div>
+
+<main id="auth" class="auth hidden" aria-labelledby="authBrand">
+  <div class="auth-brand">
+    <div class="logo" aria-hidden="true">OC</div>
+    <h1 id="authBrand">Orca Console</h1>
+    <p>จัดการโปรไฟล์โมเดลของทีมบอท</p>
+  </div>
+
+  <div id="settingsErrorBox" class="alert danger hidden" role="alert">
+    ไฟล์ตั้งค่า settings.json เสียหายหรือไม่สามารถอ่านได้ เพื่อความปลอดภัยระบบจึงล็อกการเข้าถึงชั่วคราว
+    กรุณาตรวจสอบหรือกู้คืนไฟล์จากโฟลเดอร์ backups บนเครื่องคอมหลัก
+    (%USERPROFILE%\.orca\console-data\backups\)
+  </div>
+
+  <div class="card auth-card">
+    <div class="auth-tabs" role="tablist" aria-label="วิธีเข้าสู่ระบบ">
+      <button type="button" role="tab" id="tabPair" data-authtab="pair" aria-controls="pairPane" aria-selected="true">จับคู่มือถือด้วยรหัส</button>
+      <button type="button" role="tab" id="tabPassword" data-authtab="password" aria-controls="passwordPane" aria-selected="false">รหัสผ่าน (สำรอง)</button>
+    </div>
+
+    <div id="authNotice" class="alert hidden" role="status"></div>
+    <div id="authLockout" class="lockout hidden" role="alert"></div>
+
+    <form id="pairForm" class="auth-pane" role="tabpanel" aria-labelledby="tabPair" novalidate>
+      <p class="hint">รหัสจับคู่ (จากปุ่ม “จับคู่มือถือ” บนเครื่องคอม) — ไม่ต้องพิมพ์รหัสผ่าน</p>
+      <label class="field">
+        <span>รหัสจับคู่</span>
+        <input id="pairCode" name="code" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" maxlength="64" required>
+      </label>
+      <label class="field">
+        <span>ชื่ออุปกรณ์นี้ (แสดงในหน้าตั้งค่าบนคอม)</span>
+        <input id="pairDeviceName" name="deviceName" type="text" autocomplete="off" maxlength="80" placeholder="มือถือหลัก">
+      </label>
+      <button id="pairSubmit" class="primary block" type="submit">ยืนยันจับคู่อุปกรณ์นี้</button>
+      <p id="pairError" class="form-error hidden" role="alert"></p>
+    </form>
+
+    <form id="passwordForm" class="auth-pane hidden" role="tabpanel" aria-labelledby="tabPassword" novalidate>
+      <label class="field">
+        <span>รหัสผ่าน</span>
+        <span class="input-with-button">
+          <input id="password" name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" required>
+          <button type="button" id="passwordToggle" class="ghost small" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </span>
+      </label>
+      <label id="rememberRow" class="check">
+        <input id="rememberMe" type="checkbox" checked>
+        <span>จำการเข้าสู่ระบบบนเครื่องนี้ไว้ 30 วัน</span>
+      </label>
+      <label id="confirmRow" class="field hidden">
+        <span>ยืนยันรหัสผ่าน</span>
+        <input id="passwordConfirm" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+      </label>
+      <label id="setupPcNoPasswordRow" class="check hidden">
+        <input id="setupPcNoPassword" type="checkbox">
+        <span>ไม่ต้องถามรหัสผ่านเมื่อเปิดบนเครื่องคอมนี้<br><span class="hint">(มือถือและช่องทางระยะไกลยังบังคับยืนยันตัวตนเสมอ)</span></span>
+      </label>
+      <p id="passwordRules" class="hint">รหัสผ่าน 8–128 ตัวอักษร</p>
+      <button id="passwordSubmit" class="primary block" type="submit">เข้าสู่ระบบ</button>
+      <p id="forgotPasswordWrap" class="hint hidden" style="text-align:center;margin-top:8px">
+        <button type="button" id="forgotPasswordLink" class="ghost small">ลืมรหัสผ่าน?</button>
+      </p>
+      <p id="passwordError" class="form-error hidden" role="alert"></p>
+    </form>
+  </div>
+
+  <p class="auth-foot">ทำงานในเครื่อง 100% · ไม่ใช้ CDN · ไม่ส่งข้อมูลออกนอกเครื่อง</p>
+</main>
+
+<div id="shell" class="shell hidden">
+  <header class="topbar">
+    <div class="brand-mini">
+      <span class="logo small" aria-hidden="true">OC</span>
+      <span class="brand-name">Orca Console</span>
+      <span id="remoteBadge" class="pill hidden" aria-live="polite"></span>
+    </div>
+    <nav id="topnav" class="topnav" aria-label="เมนูหลัก">
+      <button type="button" data-tab="profile">โปรไฟล์</button>
+      <button type="button" data-tab="blocked">รายการห้ามใช้</button>
+      <button type="button" data-tab="departments">แผนก</button>
+      <button type="button" data-tab="settings">การตั้งค่า</button>
+    </nav>
+    <div class="topbar-actions">
+      <button id="pcAutoLoginBadge" type="button" class="pill ok hidden" title="คลิกเพื่อตั้งค่าความปลอดภัย">เข้าอัตโนมัติบนคอมนี้</button>
+      <button id="logout" type="button" class="ghost">ออกจากระบบ</button>
+    </div>
+  </header>
+
+  <section id="quotaStrip" class="quota-strip" aria-label="โควตาปัจจุบัน"></section>
+
+  <div id="view" class="view" tabindex="-1"></div>
+
+  <nav id="bottomnav" class="bottomnav" aria-label="เมนูหลัก (มือถือ)">
+    <button type="button" data-tab="profile"><span aria-hidden="true">▤</span>โปรไฟล์</button>
+    <button type="button" data-tab="blocked"><span aria-hidden="true">⊘</span>ห้ามใช้</button>
+    <button type="button" data-tab="departments"><span aria-hidden="true">▦</span>แผนก</button>
+    <button type="button" data-tab="settings"><span aria-hidden="true">⚙</span>ตั้งค่า</button>
+  </nav>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<div id="modalRoot" class="modal-root"></div>
+
+<script src="/components/qr-svg.js"></script>
+<script src="/components/choice-list.js"></script>
+<script src="/components/department-card.js"></script>
+<script src="/components/blocked-panel.js"></script>
+<script src="/components/departments-panel.js"></script>
+<script src="/components/settings-panel.js"></script>
+<script src="/components/pairing-modal.js"></script>
+<script src="/components/quota-strip.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
