@@ -109,7 +109,7 @@ npm run tauri:build            # release build เปิด updater artifacts (�
 - ไฟล์ที่ bundle: `../dist/` → `server/dist/`, `../public/` → `server/public/`, `../package.json` → `server/package.json`
   และ `../THIRD_PARTY_NOTICES.txt` → `THIRD_PARTY_NOTICES.txt`
 - ผลลัพธ์ (unsigned หรือ signed): `src-tauri/target/release/bundle/nsis/`
-  (ตัวติดตั้ง `.exe`; signed build มี `.nsis.zip` และ `.nsis.zip.sig` เพิ่ม)
+  (ตัวติดตั้ง `.exe`; signed build มี `…-setup.exe.sig` เพิ่ม; ไม่มี `.nsis.zip`)
 
 ## 6. แก้ปัญหาที่พบบ่อย
 

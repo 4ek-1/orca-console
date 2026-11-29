@@ -30,6 +30,9 @@ npm test                  # build + node --test 4 ไฟล์ (203 เทสต
 cd src-tauri && cargo test           # 32 เทสต์
 npm run tauri:build:unsigned   # local installer, no signing key
 npm run tauri:build            # signed release, needs TAURI_SIGNING_PRIVATE_KEY
+# Release: output is Orca Console_<v>_x64-setup.exe + .exe.sig (no .nsis.zip). Copy to a no-space name
+# (GitHub turns spaces into dots), latest.json platforms["windows-x86_64"] = {signature: .sig CONTENT, url: .../releases/download/v<v>/Orca-Console_<v>_x64-setup.exe}.
+# Upload 3 files to Release v<v>. H5-5 signed->signed test needs a later version (2.0.1). See docs/handbook/release.md
 ```
 
 Smoke test แบบไม่แตะข้อมูลจริง: ตั้ง `DATA_DIR` เป็นโฟลเดอร์ temp และ `PORT` อื่น

@@ -22,10 +22,16 @@ Installer ต้องรวม [`THIRD_PARTY_NOTICES.txt`](../../THIRD_PARTY_NO
 ทำตามหัวข้อ **“Owner: signing a release” ใน `README.md`** เท่านั้น (ไม่คัดลอก secret มาที่นี่):
 
 - ตั้ง `TAURI_SIGNING_PRIVATE_KEY` และ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` จาก key ที่เก็บ **นอก repo**
-- build, เก็บ `.exe` + `.nsis.zip` + `.sig`
-- สร้าง `latest.json` ที่มี `signature` และ URL ของ artifact
-- `gh release create v<version> ...` (แอปตรวจ `releases/latest/download/latest.json`)
-- ทดสอบอัปเดตจากรุ่นเซ็นแล้วไปรุ่นเซ็นแล้ว และทดสอบว่าไฟล์ที่ถูกแก้/ลายเซ็นผิดถูกปฏิเสธ
+- build ได้ `Orca Console_<version>_x64-setup.exe` + `….exe.sig` (Tauri v2 เซ็น `.exe` โดยตรง **ไม่มี `.nsis.zip`**); ห้ามแก้/ย้ายต้นฉบับ
+- GitHub แทนช่องว่างในชื่อ asset ด้วยจุด จึงคัดลอกเป็น `Orca-Console_<version>_x64-setup.exe` (+ `.sig`) ที่ไม่มีช่องว่าง ตรวจ SHA-256 ตรงต้นฉบับ แล้วใช้ชื่อนี้ใน URL
+  (`#label` ของ `gh release upload` เปลี่ยนแค่ป้ายแสดงผล ไม่ใช่ชื่อ asset)
+- สร้าง `latest.json` (static manifest: `version`, `notes`, `pub_date`, `platforms["windows-x86_64"].{signature,url}`);
+  `signature` = **เนื้อหา** ไฟล์ `.sig`, `url` = `https://github.com/4ek-1/orca-console/releases/download/v<version>/Orca-Console_<version>_x64-setup.exe`
+- `gh release create v<version>` อัปโหลด 3 ไฟล์ (setup.exe, .sig, latest.json) เข้า Release `v<version>`
+  — endpoint ใน `tauri.conf.json` คือ `https://github.com/4ek-1/orca-console/releases/latest/download/latest.json`
+- ทดสอบ H5-5 (เซ็นแล้ว→เซ็นแล้ว และไฟล์ถูกแก้/ลายเซ็นผิดถูกปฏิเสธ) **ทำไม่ได้จนกว่าจะมี 2.0.1** จึงทำตอน release ถัดไป;
+  สำหรับ 2.0.0 เจ้าของตรวจเพียงว่า “Check for updates” แสดงว่าเป็นรุ่นล่าสุด
+- staging (สำเนา + `latest.json`) อยู่นอก repo เช่น `orca-console-<version>` ใต้โฟลเดอร์ release ส่วนตัวของเจ้าของ
 - ตรวจ public key id ใน `src-tauri/tauri.conf.json` กับไฟล์ `.pub` ของ keypair จริงก่อนปล่อยทุกครั้ง
 
 ห้ามเก็บ private key, passphrase หรือไฟล์ `.sig` ที่ยังไม่ publish ลง repo

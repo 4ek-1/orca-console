@@ -112,13 +112,20 @@ all-or-nothing: ถ้าขั้นใดล้มเหลว ระบบจ
 3. `$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"` (ถ้ารันผ่าน `npm run tauri:build` สคริปต์ตั้งค่านี้ให้แล้ว)
 4. `npm run build`
 5. `cargo tauri build` (หรือ `npm run tauri:build` ซึ่งเปิด `createUpdaterArtifacts`)
-6. ไฟล์ผลลัพธ์อยู่ใน `src-tauri/target/release/bundle/nsis/`: ตัวติดตั้ง `.exe`, `.nsis.zip` และ `.nsis.zip.sig`
-7. สร้าง `latest.json` ในรูปแบบ
-   `{ "version": "<version>", "notes": "<notes>", "pub_date": "<ISO-8601>", "platforms": { "windows-x86_64": { "signature": "<contents of .sig>", "url": "https://github.com/<owner>/<repo>/releases/download/v<version>/<artifact>.nsis.zip" } } }`
-8. `gh release create v<version> <setup>.exe <artifact>.nsis.zip <artifact>.nsis.zip.sig latest.json`
-   (แอปตรวจ `releases/latest/download/latest.json`)
-9. ทดสอบ H5-5: อัปเดตจากรุ่นที่เซ็นแล้วไปรุ่นที่เซ็นแล้วต้องไม่ลบ `console-data`
-   และไฟล์ที่ถูกดัดแปลงหรือลายเซ็นผิดต้องถูกปฏิเสธ
+6. ไฟล์ผลลัพธ์อยู่ใน `src-tauri/target/release/bundle/nsis/`: `Orca Console_<version>_x64-setup.exe` และ `Orca Console_<version>_x64-setup.exe.sig`
+   (Tauri v2 เซ็นไฟล์ `.exe` โดยตรง จึง **ไม่มี** `.nsis.zip`) — อย่าแก้/ย้ายไฟล์ต้นฉบับ ให้ **คัดลอก** ไปโฟลเดอร์ staging นอก repo
+7. **ชื่อ asset:** GitHub เปลี่ยนช่องว่างในชื่อไฟล์ที่อัปโหลดเป็นจุด (`Orca Console_…` → `Orca.Console_…`) ดังนั้นให้ตั้งชื่อสำเนาแบบไม่มีช่องว่าง
+   `Orca-Console_<version>_x64-setup.exe` และ `Orca-Console_<version>_x64-setup.exe.sig` แล้วตรวจ SHA-256 ของสำเนาให้ตรงกับต้นฉบับ
+   (`gh release upload "<file>#<label>"` เปลี่ยนแค่ป้ายแสดงผล ไม่เปลี่ยนชื่อ asset จึงไม่ใช้วิธีนั้น)
+8. สร้าง `latest.json` ใน staging ในรูปแบบ (แอปอ่านรูปแบบ static manifest ของ Tauri v2 และหา key `windows-x86_64`):
+   `{ "version": "<version>", "notes": "<notes>", "pub_date": "<ISO-8601 UTC>", "platforms": { "windows-x86_64": { "signature": "<เนื้อหาในไฟล์ .sig>", "url": "https://github.com/<owner>/<repo>/releases/download/v<version>/Orca-Console_<version>_x64-setup.exe" } } }`
+   - `signature` คือ **เนื้อหา** ของไฟล์ `.sig` (ข้อความ base64 ไม่ใช่ URL และไม่ใช่ path)
+   - `url` ชี้ไปที่ asset `…-setup.exe` โดยตรง
+9. `gh release create v<version> Orca-Console_<version>_x64-setup.exe Orca-Console_<version>_x64-setup.exe.sig latest.json`
+   — อัปโหลด 3 ไฟล์นี้เข้า Release `v<version>` (แอปตรวจ endpoint `https://github.com/4ek-1/orca-console/releases/latest/download/latest.json` ตาม `tauri.conf.json`)
+10. ทดสอบ H5-5 (อัปเดตจากรุ่นที่เซ็นแล้วไปรุ่นที่เซ็นแล้วต้องไม่ลบ `console-data` และไฟล์ที่ถูกดัดแปลงหรือลายเซ็นผิดต้องถูกปฏิเสธ)
+    ต้องมีรุ่นใหม่กว่าให้อัปเดต จึง **ยังทดสอบไม่ได้จนกว่าจะมี 2.0.1** — ทำตอน release ถัดไป
+    สำหรับ 2.0.0 เจ้าของตรวจเพียงว่า “Check for updates” แสดงว่าเป็นรุ่นล่าสุดแล้ว
 
 build ท้องถิ่นที่ไม่ต้องใช้ key ใช้ `npm run tauri:build:unsigned` (ตั้ง `createUpdaterArtifacts: false`)
 
