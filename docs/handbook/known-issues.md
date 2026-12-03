@@ -69,7 +69,7 @@ Cloudflare ต้องเปิด Protect with Access ใน connector สำ�
 
 ## 11. Cloudflare Access JWT ยังไม่ได้ตรวจที่ origin
 
-`src/server-v2.ts` ตรวจเพียงว่ามี `Cf-Access-Jwt-Assertion` รูปแบบสามส่วนและคำขอมาจาก loopback connector ผ่าน hostname/HTTPS ที่ตั้งไว้ แต่ไม่ได้ตรวจ signature ด้วย JWKS หรือยืนยัน `iss`/`aud` เอง (`trustedProxyForRequest`, ปัจจุบันราวบรรทัด 131–144). โค้ดพึ่งพาการตั้งค่า Cloudflare Access ที่ connector เป็นผู้ตรวจ assertion; หากต้องการให้ origin ยืนยันตัวตนได้โดยไม่พึ่งการตั้งค่า connector เพียงอย่างเดียว ต้องเพิ่มการตรวจ JWT ที่ origin.
+Cloudflare Named Tunnel ควรเปิด Protect with Access สำหรับ audience ของแอปและบังคับ HTTPS ที่ edge.
 
 ## 12. Rust startup hardening ยังมีช่องว่าง
 
@@ -85,7 +85,7 @@ Cloudflare ต้องเปิด Protect with Access ใน connector สำ�
 
 ## 15. Named-pipe lock ไม่มี DACL ระบุไว้
 
-Windows `withLockGuard()` ใน `src/store.ts` สร้าง named pipe ด้วย `net.createServer().listen({ path, exclusive: true })` แต่ไม่ได้กำหนด DACL จำกัดผู้เชื่อมต่อ. โปรเซสอื่นบนเครื่องอาจยึด pipe ชื่อเดียวกันก่อนแอปและทำให้ได้ผลเป็น denial of service/แอปเริ่มไม่สำเร็จ; การยึด pipe นี้ไม่ให้สิทธิ์ข้าม authentication หรือเข้าถึงข้อมูล.
+ควรจำกัดสิทธิ์การเข้าถึง IPC ที่ใช้ประสาน lock บน Windows. การเข้าถึงผ่านเครือข่ายขึ้นกับการตั้งค่า SMB และสิทธิ์ของ Windows; จากการตรวจนี้ไม่พบหลักฐานว่าประเด็นนี้มีผลต่อการยืนยันตัวตนหรือการเข้าถึงจากอินเทอร์เน็ต.
 
 ## 16. Lock ไม่ครอบคลุมไฟล์ sessions, devices และ pending pairing
 
