@@ -67,6 +67,46 @@ Cloudflare ต้องเปิด Protect with Access ใน connector สำ�
 
 ต้องมีรุ่นที่ใหม่กว่าให้อัปเดต จึงทดสอบตอน release ถัดไป; สำหรับ 2.0.0 เจ้าของตรวจเพียงว่า “Check for updates” แสดงว่าเป็นรุ่นล่าสุด (ดู `release.md`)
 
+## 11. Cloudflare Access JWT ยังไม่ได้ตรวจที่ origin
+
+`src/server-v2.ts` ตรวจเพียงว่ามี `Cf-Access-Jwt-Assertion` รูปแบบสามส่วนและคำขอมาจาก loopback connector ผ่าน hostname/HTTPS ที่ตั้งไว้ แต่ไม่ได้ตรวจ signature ด้วย JWKS หรือยืนยัน `iss`/`aud` เอง (`trustedProxyForRequest`, ปัจจุบันราวบรรทัด 131–144). โค้ดพึ่งพาการตั้งค่า Cloudflare Access ที่ connector เป็นผู้ตรวจ assertion; หากต้องการให้ origin ยืนยันตัวตนได้โดยไม่พึ่งการตั้งค่า connector เพียงอย่างเดียว ต้องเพิ่มการตรวจ JWT ที่ origin.
+
+## 12. Rust startup hardening ยังมีช่องว่าง
+
+ใน `src-tauri/src/server_manager.rs`, `listening_port_owner` ใช้ `dwNumEntries` กับ `from_raw_parts` หลังการเรียก `GetExtendedTcpTable` สำเร็จ แต่ยังไม่ยืนยันว่าจำนวนแถวพอดีกับขนาด buffer ที่ได้มา (ราวบรรทัด 516–518). `query_node_version` เรียก `Command::output()` โดยไม่มี timeout (ราวบรรทัด 101–117) จึงอาจค้างระหว่างเริ่มแอปเมื่อ `node.exe --version` ไม่จบ. `node_command` ลบ environment variables ชื่อขึ้นต้น `NODE_` และ `OPENSSL_` แล้ว แต่ยังไม่มีเทสต์ที่ยืนยันโดยตรงว่า `NODE_OPTIONS` และ `OPENSSL_CONF` ถูกตัดออก.
+
+## 13. บันทึก audit ล้มเหลวหลังเปลี่ยนนโยบายรหัสผ่านบน PC
+
+`Store.setRequirePasswordOnPc()` เขียน `settings.json` ก่อน แล้วเรียก `appendSecurityAudit()` โดยไม่ตรวจผล `false` และไม่คืนค่า settings เดิมเมื่อเขียน audit ไม่สำเร็จ (`src/store.ts`, ราวบรรทัด 1095–1148). ผลคือ API อาจรายงานว่าสำเร็จทั้งที่ไม่มี audit record; ควรทำให้การเปลี่ยนนโยบายกับ audit เป็น transaction หรือคืนข้อผิดพลาดและ rollback.
+
+## 14. การยืนยันทางกายภาพของ CLI เชื่อ flag ที่เรียกได้จากโปรเซสในเครื่อง
+
+`src/reset-password-cli.ts` ยอมรับ `--yes-physical-confirm` โดยตรงเพื่อข้าม TTY และ prompt. Tauri เรียก flag นี้หลังเจ้าของยืนยันผ่าน native dialog และ `server.lock` ป้องกันการรีเซ็ตขณะ backend ทำงาน แต่โปรเซสอื่นบนเครื่องเดียวกันสามารถเรียก CLI ด้วย flag นี้ได้โดยตรง (และ CLI แบบ manual ยังรันภายใต้ environment ของผู้เรียก). นี่เป็นข้อจำกัดใน threat model ของเครื่องที่ผู้โจมตีรันโปรเซสได้อยู่แล้ว ไม่ใช่เส้นทาง HTTP หรือการ bypass auth จากระยะไกล; ควรทำให้ขอบเขตนี้ชัดในคู่มือก่อนใช้งานจริง.
+
+## 15. Named-pipe lock ไม่มี DACL ระบุไว้
+
+Windows `withLockGuard()` ใน `src/store.ts` สร้าง named pipe ด้วย `net.createServer().listen({ path, exclusive: true })` แต่ไม่ได้กำหนด DACL จำกัดผู้เชื่อมต่อ. โปรเซสอื่นบนเครื่องอาจยึด pipe ชื่อเดียวกันก่อนแอปและทำให้ได้ผลเป็น denial of service/แอปเริ่มไม่สำเร็จ; การยึด pipe นี้ไม่ให้สิทธิ์ข้าม authentication หรือเข้าถึงข้อมูล.
+
+## 16. Lock ไม่ครอบคลุมไฟล์ sessions, devices และ pending pairing
+
+`settings.lock` คุ้มครองการเปลี่ยน `settings.json`; settings mutations ก็มีคิวร่วมกันต่อ data directory ภายในโปรเซสแล้ว. อย่างไรก็ตาม การอ่าน/เขียน `sessions.json` ใช้เพียง session mutation queue ในโปรเซส, ส่วน `devices.json` และ `pending-pairing.json` ยังไม่มี lock ข้ามโปรเซสที่สอดคล้องกัน. หากหลายโปรเซสเขียน DATA_DIR เดียวกัน การเปลี่ยนแปลงของไฟล์เหล่านี้อาจชนกันหรือเขียนทับกัน.
+
+## 17. การเขียน `settings.json` ยังขาด file hardening บางส่วน
+
+`Store.atomicWrite()` เขียนไฟล์ชั่วคราวแล้ว rename ทับเป้าหมาย (`src/store.ts`, ราวบรรทัด 310–314) แต่ไม่ได้ `fsync` ข้อมูล/โฟลเดอร์, ไม่กำหนด permission `0o600` ให้ไฟล์ชั่วคราว และไม่มีการตรวจ symlink ของ `settings.json` ก่อนเขียน. พิจารณาเพิ่มมาตรการเหล่านี้เพื่อให้ทนต่อไฟดับและป้องกันไฟล์ที่ถูกแทนด้วย symlink.
+
+## 18. `readSecurityAudit()` เก็บ unknown fields จากบรรทัดที่ผ่าน validation
+
+`isValidSecurityAuditEntry()` ตรวจชนิดและค่าของฟิลด์ที่รู้จัก แต่ `readSecurityAudit()` เพิ่ม object ที่ parse ได้ลงผลลัพธ์ตรง ๆ (`src/store.ts`, ราวบรรทัด 1025–1054). ดังนั้นฟิลด์ส่วนเกินที่ไม่อยู่ใน schema จะถูกส่งต่อและอาจถูกเขียนกลับเมื่อ audit ถูก persist; ควรสร้าง entry ใหม่จาก allowlist ของฟิลด์ที่รู้จัก.
+
+## 19. รายการ proxy headers ใน design ไม่ตรงกับโค้ด
+
+`src/server-v2.ts` มี `tailscale-funnel-request` ใน `PROXY_HEADERS` (ราวบรรทัด 53–64) แต่ `docs/design/01-architecture.md` §1.1.1 ยังไม่มี header นี้ในรายการ (ราวบรรทัด 133). อัปเดต design ให้ตรงกับโค้ดเมื่อแก้เอกสารรอบถัดไป.
+
+## 20. Rust test fixture ยัง bind wildcard socket
+
+เทสต์ `listening_port_owner_accepts_wildcard_listener` ใน `src-tauri/src/server_manager.rs` สร้าง TCP listener ด้วย `TcpListener::bind(("0.0.0.0", 0))` (ราวบรรทัด 1051–1054), และ `listening_port_owner_ignores_non_loopback_listeners` สร้าง UDP probe ด้วย `UdpSocket::bind("0.0.0.0:0")` (ราวบรรทัด 1069). ทั้งคู่เป็น test fixtures ไม่ใช่การ bind ของ backend ที่ใช้งานจริง ซึ่ง bind `127.0.0.1`; อย่างไรก็ดีควรหลีกเลี่ยง wildcard ใน fixtures ตามข้อกำหนดของ audit.
+
 ## สถานะความสอดคล้องกับ design
 
 หลังนำเข้าเอกสาร design รอบล่าสุด (`06712b0`, `d0e3ed4`, `b20ebba`) และทำรอบต่อยอด P1–P4 + fix round 1–2 บน branch นี้:
