@@ -29,5 +29,5 @@ This skill (audit-ai-design-slop) is adapted from the upstream skill at agent-sk
 - Copyright (c) 2026 Meng To
 - Source: https://github.com/MengTo/Skills
 - Upstream commit: 2f8cb46167bec49ee3c4a6ca37972fc065b6b47e
-- Status: this skill was adapted (modified) from the upstream version and is not the original. Added a project-specific checks section and pointed its pattern-library link at the sibling no-ai-design-slop skill.
+- Status: this skill was adapted (modified) from the upstream version and is not the original. The adaptation adds a project-specific checks section and this attribution/notice; the pattern-library link already matched upstream and was not changed.
 - The MIT license text above applies to the upstream material and must accompany any copy of the adapted material.

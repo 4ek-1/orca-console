@@ -13,4 +13,4 @@
 - https://www.nngroup.com/articles/ten-usability-heuristics/
 - https://m3.material.io/foundations/accessible-design/overview
 - https://developer.apple.com/design/human-interface-guidelines/typography
-- https://design-system.service.gov.uk/styles/typography/
+- https://design-system.service.gov.uk/styles/type-scale/
